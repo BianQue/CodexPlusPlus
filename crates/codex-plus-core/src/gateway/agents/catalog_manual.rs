@@ -41,5 +41,6 @@ pub const TRAE_CN: AgentSpec = AgentSpec {
     write: |_, _, _| Ok(()),
     // 接入指引由界面的卡片提供，不在详情里再放一个复制入口。
     hint: "",
+    preferences: super::Preferences::ReadOnly,
     manual: Some(&TRAE_CN_MANUAL),
 };

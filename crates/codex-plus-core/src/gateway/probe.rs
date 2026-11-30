@@ -218,8 +218,6 @@ async fn run(
         user_agent: None,
         session_headers: ProxySessionHeaders::default(),
         live_request_id: None,
-        // 不做「请求避震」重试：测试要看上游第一次的真实答复。
-        auto_retry: false,
         is_stream: true,
         upstream_path: "/responses",
         client: None,
@@ -372,6 +370,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
+        RelayProtocol::Gemini => "gemini",
     }
 }
 
@@ -379,6 +378,7 @@ fn wire_label(wire: UpstreamWireApi) -> &'static str {
     match wire {
         UpstreamWireApi::ChatCompletions => "chat",
         UpstreamWireApi::AnthropicMessages => "anthropic",
+        UpstreamWireApi::Gemini => "gemini",
         _ => "responses",
     }
 }

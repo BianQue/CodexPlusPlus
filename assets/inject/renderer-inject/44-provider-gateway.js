@@ -22,6 +22,11 @@
     fetchedModels: [],
     disconnect: null,
     signature: "",
+    // 聚合列表是否也列别的 Agent（Claude）的供应商；和管理器一样默认不列。
+    showOthers: false,
+    // 「Codex 登录身份」：get_native_auth_state 的结果。
+    login: null,
+    loginBusy: false,
   };
 
   function codexPlusGatewayCall(command, args = {}) {
@@ -30,6 +35,12 @@
 
   function codexPlusGatewayEntries() {
     return codexPlusGatewayPageState.payload?.pool || [];
+  }
+
+  /** 聚合列表要列的：不勾「显示其他 Agent 的供应商」时去掉别的 Agent 的（和管理器 entriesForPage 一致）。 */
+  function codexPlusGatewayVisibleEntries() {
+    const others = codexPlusGatewayPageState.showOthers;
+    return codexPlusGatewayEntries().filter((entry) => others || !entry.owner || entry.owner === "codex");
   }
 
   function codexPlusGatewaySelected() {
@@ -46,14 +57,6 @@
   function codexPlusGatewaySetStatus(message, tone = "") {
     codexPlusGatewayPageState.status = String(message || "");
     codexPlusGatewayPageState.statusTone = tone;
-    // 同步底部状态栏（如果当前是本地服务页签）
-    if (codexPlusProviderPageState.tab === "gateway") {
-      const footer = document.querySelector("[data-codex-provider-footer]");
-      if (footer) {
-        footer.textContent = codexPlusGatewayPageState.status;
-        footer.dataset.tone = tone;
-      }
-    }
   }
 
   function codexPlusGatewaySelect(id) {
@@ -72,7 +75,7 @@
     if (result?.gateway && Array.isArray(result.pool)) {
       state.payload = result;
       state.signature = codexPlusGatewaySignature(result);
-      const ids = result.pool.map((entry) => entry.id);
+      const ids = codexPlusGatewayVisibleEntries().map((entry) => entry.id);
       const keep = keepSelection && ids.includes(state.selectedId) ? state.selectedId : ids[0] || "";
       if (!state.isNew) codexPlusGatewaySelect(keep);
     }
@@ -82,6 +85,8 @@
     return JSON.stringify([
       (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled, entry.models, entry.keys]),
       payload?.gateway?.bindings?.codex?.enabled,
+      payload?.gateway?.bindings?.codex?.model,
+      payload?.gateway?.bindings?.codex?.poolExclude,
     ]);
   }
 
@@ -91,7 +96,7 @@
       state.busy = "load";
       renderCodexPlusProviderPage();
     }
-    const result = await codexPlusGatewayCall("load_gateway");
+    const [result] = await Promise.all([codexPlusGatewayCall("load_gateway"), codexPlusLoginIdentityLoad()]);
     state.busy = "";
     if (result?.status !== "ok" || !result.gateway) {
       codexPlusGatewaySetStatus(result?.message || "读取共享供应商失败", "error");
@@ -164,15 +169,6 @@
     });
     if (!answer) return;
     await codexPlusGatewayMutate("delete_gateway_provider", { id: entry.id }, { busy: "delete", success: `已删除「${entry.name}」。` });
-  }
-
-  async function codexPlusGatewayMove(id, offset) {
-    const ids = codexPlusGatewayEntries().map((entry) => entry.id);
-    const index = ids.indexOf(id);
-    const target = index + offset;
-    if (index < 0 || target < 0 || target >= ids.length) return;
-    [ids[index], ids[target]] = [ids[target], ids[index]];
-    await codexPlusGatewayMutate("reorder_gateway_providers", { ids }, { busy: "reorder", success: "顺序已更新（排在前面的先用）。" });
   }
 
   async function codexPlusGatewayReplaceKey(entry, keyId) {
@@ -294,56 +290,135 @@
       </div></div>`;
   }
 
-  function renderCodexPlusGatewayModeBar() {
-    const gatewayMode = codexPlusProviderPageState.data?.gatewayMode === true;
-    const busy = Boolean(codexPlusGatewayPageState.busy);
-    const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
-    // 选中的这一家能不能直接「使用」：有模型、开着、不是正在用的那家。
-    const entry = codexPlusGatewayPageState.isNew ? null : codexPlusGatewaySelected();
-    const entryModel = entry?.models?.[0] || "";
-    const active = gatewayMode && entry && model.toLowerCase().startsWith(`${entry.id}/`.toLowerCase());
-    const useButton = entry && entryModel && entry.enabled !== false && !active
-      ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="use-selected" ${busy ? "disabled" : ""}>${codexPlusGatewayPageState.busy === "connect" ? "正在切换…" : "让 Codex 用这家"}</button>`
-      : "";
-    return gatewayMode
-      ? `<div class="codex-plus-provider-mode-bar" data-codex-gateway-mode="gateway">
-          <span>Codex 正经 Codex++ 本地服务接入${model ? `，默认模型 ${escapeHtml(model)}` : ""}。已打开的对话下一条请求就生效。</span>
-          ${useButton}
-          <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="disconnect" ${busy ? "disabled" : ""}>断开并还原为直连</button>
-        </div>`
-      : `<div class="codex-plus-provider-mode-bar" data-codex-gateway-mode="direct">
-          <span>Codex 现在是直连。在这里「使用」一家，Codex 就经本地服务、默认用这家的模型。</span>
-          ${useButton}
-        </div>`;
+  /**
+   * 供应商列表页标题行的连接方式（和管理器同一个「聚合 / 直连」切换）。aggregate 是列表看的模式，gatewayMode 是 Codex 实际的连接方式。
+   * 和管理器一样：点「直连」只把列表换成直连视图，点某家「使用」才真的切过去（自动断开本地服务）；
+   * 点「聚合」时已经经本地服务就只换视图，没接入就接入。
+   */
+  function renderCodexPlusProviderModeSwitch(aggregate, gatewayMode = aggregate) {
+    const busy = Boolean(codexPlusGatewayPageState.busy || codexPlusProviderPageState.busy);
+    const canSwitch = codexPlusProviderPageState.settings?.relayProfilesEnabled !== false;
+    const button = (mode, label, title, active, enabled) => `<button type="button" role="radio" aria-checked="${active}" aria-selected="${active}" data-codex-gateway-action="mode-${mode}" title="${escapeHtml(title)}" ${active || busy || !enabled ? "disabled" : ""}>${escapeHtml(label)}</button>`;
+    return `<div class="codex-plus-provider-tabs codex-plus-provider-mode-switch">
+      <div class="codex-plus-provider-tab-group" role="radiogroup" aria-label="Codex 的连接方式">
+        ${button("aggregate", "聚合", canSwitch ? "聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行" : "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换", aggregate, canSwitch)}
+        ${button("direct", "直连", gatewayMode ? "查看直连供应商列表，点任一家「使用」即可直接切换过去" : "直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」", !aggregate, true)}
+      </div>
+    </div>`;
   }
 
-  function renderCodexPlusGatewayList() {
-    const state = codexPlusGatewayPageState;
-    const entries = codexPlusGatewayEntries();
-    const gatewayMode = codexPlusProviderPageState.data?.gatewayMode === true;
-    // 当前 Codex 绑定的模型（格式 "providerId/model"），用来标出活跃供应商。
-    const activeModel = state.payload?.gateway?.bindings?.codex?.model || "";
-    const activeProviderId = gatewayMode && activeModel.includes("/") ? activeModel.split("/")[0] : "";
-    const rows = entries.map((entry, index) => {
-      const selected = entry.id === state.selectedId && !state.isNew && codexPlusProviderPageState.tab === "gateway";
-      const enabled = entry.enabled !== false;
-      const isActive = gatewayMode && entry.id === activeProviderId;
-      const tag = entry.account ? (entry.plan || "账号") : String(entry.source || "").startsWith("extension:") ? "拓展" : String(entry.source || "").startsWith("native:") ? "原生登录" : ({ responses: "Responses", chatCompletions: "Chat", anthropicMessages: "Anthropic" }[entry.protocol] || entry.protocol);
-      return `<div class="codex-plus-provider-item" role="listitem" data-selected="${selected}" data-disabled="${!enabled}" data-codex-gateway-select="${escapeHtml(entry.id)}">
-        <div class="codex-plus-provider-item-main">
-          <div class="codex-plus-provider-item-name">${isActive ? '<span class="codex-plus-provider-item-dot" aria-hidden="true"></span>' : ""}${escapeHtml(entry.name || entry.id)}</div>
-          <div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge">${escapeHtml(tag)}</span><span class="codex-plus-provider-badge">${entry.models?.length || 0} 个模型</span>${!enabled ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : isActive ? '<span class="codex-plus-provider-badge" data-tone="active">使用中</span>' : ""}</div>
-        </div>
-        <div class="codex-plus-provider-item-actions">
-          <button type="button" title="上移" aria-label="上移" data-codex-gateway-move="-1" data-id="${escapeHtml(entry.id)}" ${index === 0 ? "disabled" : ""}>↑</button>
-          <button type="button" title="下移" aria-label="下移" data-codex-gateway-move="1" data-id="${escapeHtml(entry.id)}" ${index === entries.length - 1 ? "disabled" : ""}>↓</button>
-        </div>
-      </div>`;
+  /** 当前连接方式的一句说明（供应商列表页的副标题）。 */
+  function codexPlusProviderModeHint(gatewayMode) {
+    const connecting = codexPlusGatewayPageState.busy === "connect" || codexPlusGatewayPageState.busy === "disconnect";
+    return connecting
+      ? "正在切换…"
+      : gatewayMode
+        ? "打开的供应商合在一起给 Codex 用，模型都列进模型选择器。需要 Codex++ 在后台运行。"
+        : "Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外）；换一家点「使用」。";
+  }
+
+  /** 当前连接方式的一句说明；聚合时上面再放「默认模型」。 */
+  function renderCodexPlusProviderModeInfo(gatewayMode) {
+    const busy = Boolean(codexPlusGatewayPageState.busy || codexPlusProviderPageState.busy);
+    const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+    const hint = codexPlusProviderModeHint(gatewayMode);
+    return `<div class="codex-plus-provider-mode-info">
+      ${gatewayMode && codexPlusGatewayPageState.payload ? renderCodexPlusGatewayDefaultModel(model, busy) : ""}
+      <div class="codex-plus-provider-help">${escapeHtml(hint)}</div>
+    </div>`;
+  }
+
+  /**
+   * 聚合时的「默认模型」：和管理器顶部同一份候选（打开、没排除的供应商的模型 + 模型组），选了就改 Codex 绑定的默认模型。
+   * 候选跟列表一致：不勾「显示其他 Agent 的供应商」时不列别的 Agent 的供应商的模型；已选的模型能不能用仍按真实排除名单判断。
+   */
+  function renderCodexPlusGatewayDefaultModel(model, busy) {
+    const payload = codexPlusGatewayPageState.payload;
+    const exclude = payload?.gateway?.bindings?.codex?.poolExclude || [];
+    const visible = new Set(codexPlusGatewayVisibleEntries().map((entry) => entry.id));
+    const hidden = codexPlusGatewayEntries().filter((entry) => !visible.has(entry.id)).map((entry) => entry.id);
+    const models = codexPlusGatewayModel.agentModels(payload, [...exclude, ...hidden]);
+    const options = [
+      ...(model ? [] : [["", "选择默认模型"]]),
+      // 「供应商 id/模型」这种带前缀的写法不在候选里，但能路由就照常显示。
+      ...(model && !models.some((item) => item.toLowerCase() === model.toLowerCase())
+        ? [[model, codexPlusGatewayModel.modelRoutable(payload, model, exclude) ? model : `${model}（不可用）`]]
+        : []),
+      ...models.map((item) => [item, item]),
+    ];
+    if (!options.length || (!model && !models.length)) return "";
+    const current = models.find((item) => item.toLowerCase() === model.toLowerCase()) || model;
+    return `<div class="codex-plus-provider-default-model"><span>默认模型</span>${codexPlusProviderMenu("default-model", current, options, "Codex 默认模型", busy ? "disabled" : "")}</div>`;
+  }
+
+  /** 浏览器登录、能在 Codex 里直接加账号的种类；Copilot（验证码）和各订阅（要先选登录方式）去管理器加。 */
+  const codexPlusGatewayBrowserLogins = { chatgpt: "login_gateway_chatgpt", "chatgpt-api": "login_gateway_chatgpt_api", grok: "login_gateway_grok" };
+
+  /** 额度的一句话：每个窗口「5 小时 32%」，用逗号分开。 */
+  function codexPlusGatewayQuotaText(quota) {
+    const windows = quota?.windows || [];
+    return windows.map((window) => {
+      const minutes = window.windowMinutes;
+      const name = minutes === 300 ? "5 小时" : minutes === 10080 ? "每周" : minutes ? `${Math.round(minutes / 60)} 小时` : "本期";
+      return `${name}已用 ${Math.round(Number(window.usedPercent) || 0)}%`;
+    }).join("，");
+  }
+
+  /** 一家里的多个账号 / 多个 Key：分配方式、逐个停用、移除和「添加账号」。账号只有一个、Key 不到两个时不显示。 */
+  function codexPlusGatewayCredentialsCard(entry) {
+    const credentials = entry?.credentials || [];
+    const accounts = Boolean(entry?.account);
+    if (!entry || (!accounts && credentials.length < 2)) return "";
+    const busy = Boolean(codexPlusGatewayPageState.busy);
+    const model = codexPlusGatewayModel;
+    const globalRotation = codexPlusGatewayPageState.payload?.gateway?.keyPolicy?.mode === "roundRobin" ? "rotate" : "inOrder";
+    const rotation = entry.rotationSet && entry.rotation ? entry.rotation : "";
+    const rotationOptions = [["", `跟随全局（${model.credentialRotationLabel(globalRotation)}）`], ...model.CREDENTIAL_ROTATIONS.map((value) => [value, model.credentialRotationLabel(value)])];
+    const removable = accounts && credentials.length > 1;
+    const rows = credentials.map((item) => {
+      const on = !item.settings?.disabled;
+      const settings = item.settings || {};
+      const meta = [
+        item.plan,
+        codexPlusGatewayQuotaText(item.quota),
+        settings.usedPercentLimit ? `用到 ${settings.usedPercentLimit}% 先不用` : "",
+        settings.weight && settings.weight !== 1 ? `权重 ${settings.weight}` : "",
+        settings.models?.length ? `只给 ${settings.models.join("、")}` : "",
+        on ? "" : "已停用",
+      ].filter(Boolean).join(" · ");
+      const label = item.kind === "key" ? `<code>${escapeHtml(item.label)}</code>` : escapeHtml(item.label);
+      return `<div class="codex-plus-provider-line" data-kind="action" data-codex-gateway-credential="${escapeHtml(item.id)}"><span class="codex-plus-provider-line-copy"><span class="codex-plus-provider-line-title">${label}</span>${meta ? `<span class="codex-plus-provider-line-help">${escapeHtml(meta)}</span>` : ""}</span><span class="codex-plus-provider-line-control">
+        ${credentials.length > 1 ? codexPlusProviderToggleHtml(on, `使用「${item.label}」`, `data-codex-gateway-credential-toggle="${escapeHtml(item.id)}" ${busy ? "disabled" : ""}`) : ""}
+        ${removable ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-account-remove="${escapeHtml(item.id)}" data-label="${escapeHtml(item.label)}" ${busy ? "disabled" : ""}>移除</button>` : ""}
+      </span></div>`;
     }).join("");
-    const draftRow = state.isNew
-      ? `<div class="codex-plus-provider-item" role="listitem" data-selected="true"><div class="codex-plus-provider-item-main"><div class="codex-plus-provider-item-name">${escapeHtml(state.draft?.name || "新供应商")}</div><div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge" data-tone="new">未保存</span></div></div></div>`
+    const loggingIn = codexPlusGatewayPageState.busy === "add-account";
+    const addLine = accounts
+      ? codexPlusProviderActionLine("添加账号", codexPlusGatewayBrowserLogins[entry.account]
+        ? "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。"
+        : "这种账号要在 Codex++ 管理器里登录（验证码或选登录方式），登录后加进这一家。",
+        loggingIn
+          ? '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="cancel-login">取消登录</button>'
+          : `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="add-account" ${busy ? "disabled" : ""}>${codexPlusGatewayBrowserLogins[entry.account] ? "添加账号" : "在 Codex++ 中添加"}</button>`)
       : "";
-    return `<div class="codex-plus-provider-list" role="list" aria-label="共享供应商">${rows}${draftRow}${rows || draftRow ? "" : '<div class="codex-plus-provider-help">共享供应商是空的。</div>'}</div>`;
+    const rotationLine = credentials.length > 1
+      ? codexPlusProviderActionLine("分配方式", model.credentialRotationDescription(rotation || globalRotation) + "；同一个对话固定用一个，它答不了才换。",
+        codexPlusProviderMenu("gw-rotation", rotation, rotationOptions, "分配方式", busy ? "disabled" : ""))
+      : "";
+    return codexPlusProviderCard(accounts ? "账号" : "Key 分配", `${rotationLine}${rows}${addLine}`,
+      credentials.length < 2 ? "" : accounts
+        ? "权重、只给哪些模型、额度用到多少先不用，在 Codex++ 管理器的「分配方式」里设。"
+        : "权重、只给哪些模型，在 Codex++ 管理器的「分配方式」里设。");
+  }
+
+  async function codexPlusGatewayAddAccount(entry) {
+    const command = codexPlusGatewayBrowserLogins[entry.account];
+    if (!command) {
+      void postJson("/manager/open", { page: "gatewayProviders" });
+      return;
+    }
+    showToast("已在浏览器打开登录页，登录完成后回到这里。", { type: "info" });
+    await codexPlusGatewayMutate(command, { providerId: entry.id }, { busy: "add-account" });
   }
 
   function renderCodexPlusGatewayDetail() {
@@ -362,6 +437,10 @@
         ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="test" ${busy ? "disabled" : ""}>${state.busy === "test" ? "测试中…" : "测试"}</button>` : ""}
         ${state.isNew ? '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="cancel-new">取消</button>' : ""}
       </div></div>`;
+    // 结果提示贴在标题行下面（和直连供应商的详情一样），不再只在底部状态栏的小字里。
+    const statusBanner = state.status
+      ? `<div class="codex-plus-provider-banner" data-tone="${escapeHtml(state.statusTone || "info")}" role="${state.statusTone === "error" ? "alert" : "status"}">${escapeHtml(state.status)}</div>`
+      : "";
     // 删除放到页面底部的「危险操作」卡片，与直连页一致。
     const dangerCard = entry ? codexPlusProviderCard("危险操作", codexPlusProviderActionLine("从共享供应商删除", "它的 Key 和模型配置会一起删掉；只想暂时不用可以点右上角「停用」。",
       `<button type="button" class="codex-plus-action-button" data-danger="true" data-codex-gateway-action="delete" ${busy ? "disabled" : ""}>删除</button>`)) : "";
@@ -373,12 +452,13 @@
     const managerRow = (title, help) => codexPlusProviderCard("更多设置", codexPlusProviderActionLine(title, help,
       '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="open-manager">在 Codex++ 中打开</button>'));
     if (!editable) {
-      return `${header}
+      return `${header}${statusBanner}
+        ${codexPlusGatewayCredentialsCard(entry)}
         ${codexPlusProviderCard("模型", [
           codexPlusProviderActionLine("模型列表", (entry.models || []).join("、") || "（无）", ""),
           testRow,
         ].join(""), entry.account
-          ? "登录得到的账号（订阅额度、Token 刷新都由本地服务维护），在 Codex 里只能启停、排序和测试。"
+          ? "登录得到的账号（订阅额度、Token 刷新都由本地服务维护）；模型列表在 Codex++ 管理器里改。"
           : "这一项由 Codex 原生登录或拓展提供，在 Codex 里只能启停、排序和测试。")}
         ${managerRow("账号与订阅", "登录、额度和刷新在 Codex++ 管理器里管理。")}
         ${dangerCard}`;
@@ -391,7 +471,7 @@
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="fill-models">全部填入</button>`
       : "";
-    return `${header}
+    return `${header}${statusBanner}
       ${codexPlusProviderCard("连接", [
         codexPlusProviderLine("名称", `<input type="text" class="codex-plus-provider-input" data-codex-gateway-field="name" value="${escapeHtml(draft.name)}">`),
         codexPlusProviderActionLine("协议", "", codexPlusProviderMenu("gw-protocol", draft.protocol, codexPlusProviderProtocolOptions, "协议")),
@@ -403,6 +483,7 @@
             <div class="codex-plus-provider-key-add"><input type="password" class="codex-plus-provider-input" data-codex-gateway-new-key="true" placeholder="sk-..." autocomplete="off" spellcheck="false">
             <button type="button" class="codex-plus-action-button" data-codex-gateway-action="add-key" ${busy ? "disabled" : ""}>添加 Key</button></div>`,
         "Key 只显示首尾几位；多个 Key 会自动轮换。")}
+      ${state.isNew ? "" : codexPlusGatewayCredentialsCard(entry)}
       ${codexPlusProviderCard("模型", [
         codexPlusProviderLine("默认模型", `<input type="text" class="codex-plus-provider-input" data-codex-gateway-field="model" value="${escapeHtml(draft.model)}" spellcheck="false">`),
         codexPlusProviderLine("模型列表", `<textarea class="codex-plus-provider-input codex-plus-provider-code" rows="5" data-codex-gateway-field="modelList" spellcheck="false" placeholder="一行一个">${escapeHtml(draft.modelList)}</textarea>`, "一行一个模型名。", true),
@@ -412,24 +493,6 @@
       ].join(""))}
       ${managerRow("价格、代理、限速、窗口、模型组", "这些高级项和订阅登录在 Codex++ 管理器里设置。")}
       ${dangerCard}`;
-  }
-
-  function renderCodexPlusGatewayPane() {
-    const state = codexPlusGatewayPageState;
-    if (!state.payload) {
-      return `<div class="codex-plus-provider-empty">${state.busy === "load" ? "正在读取共享供应商…" : escapeHtml(state.status || "还没有读取共享供应商")}
-        <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="reload">重试</button></div>`;
-    }
-    return `<div class="codex-plus-provider-layout">
-      <aside class="codex-plus-provider-sidebar">
-        <div class="codex-plus-provider-sidebar-header"><span>共享供应商</span>
-          <button type="button" class="codex-plus-action-button" data-codex-gateway-action="new" ${state.busy ? "disabled" : ""}>+ 新建</button></div>
-        ${renderCodexPlusGatewayList()}
-      </aside>
-      <section class="codex-plus-provider-detail">
-        ${renderCodexPlusGatewayModeBar()}
-        ${renderCodexPlusGatewayDetail()}
-      </section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
   }
 
   async function codexPlusGatewayConfirmDiscard() {
@@ -454,23 +517,42 @@
   /** 本地服务页签的点击；处理了返回 true。 */
   async function codexPlusGatewayHandleClick(target) {
     const state = codexPlusGatewayPageState;
-    const move = target.closest("[data-codex-gateway-move]");
-    if (move) {
-      if (move.disabled || !(await codexPlusGatewayConfirmDiscard())) return true;
-      await codexPlusGatewayMove(move.dataset.id, Number(move.dataset.codexGatewayMove));
-      return true;
-    }
-    const select = target.closest("[data-codex-gateway-select]");
-    if (select) {
-      const id = select.dataset.codexGatewaySelect;
-      if ((id !== state.selectedId || state.isNew) && (await codexPlusGatewayConfirmDiscard())) {
-        codexPlusGatewaySelect(id);
-        codexPlusGatewaySetStatus("");
-        renderCodexPlusProviderPage();
+    const member = target.closest("[data-codex-gateway-member]");
+    if (member) {
+      const id = member.dataset.codexGatewayMember;
+      const entry = codexPlusGatewayEntries().find((item) => item.id === id);
+      if (!member.disabled && entry) {
+        const used = member.getAttribute("aria-checked") !== "true";
+        await codexPlusGatewayMutate("set_gateway_pool_member", { agents: ["codex"], id, used }, {
+          busy: `member:${id}`,
+          success: used ? `Codex 开始用「${entry.name}」。` : `Codex 不再用「${entry.name}」。`,
+        });
       }
       return true;
     }
     const entry = codexPlusGatewaySelected();
+    const credentialToggle = target.closest("[data-codex-gateway-credential-toggle]");
+    if (credentialToggle && entry) {
+      if (credentialToggle.disabled) return true;
+      const id = credentialToggle.dataset.codexGatewayCredentialToggle;
+      const item = (entry.credentials || []).find((credential) => credential.id === id);
+      if (item) {
+        const disabled = !item.settings?.disabled;
+        await codexPlusGatewayMutate("set_gateway_credential_settings", { id: entry.id, credentialId: id, settings: { ...item.settings, disabled } }, {
+          busy: `credential:${id}`,
+          success: disabled ? `已停用「${item.label}」。` : `已启用「${item.label}」。`,
+        });
+      }
+      return true;
+    }
+    const removeAccount = target.closest("[data-codex-gateway-account-remove]");
+    if (removeAccount && entry) {
+      if (removeAccount.disabled) return true;
+      const label = removeAccount.dataset.label || "";
+      const answer = await codexPlusAsk({ title: "移除账号？", message: `从「${entry.name}」移除账号「${label}」。`, options: [{ value: "remove", label: "移除" }] });
+      if (answer) await codexPlusGatewayMutate("remove_gateway_provider_account", { id: entry.id, credentialId: removeAccount.dataset.codexGatewayAccountRemove }, { success: `已移除「${label}」。` });
+      return true;
+    }
     const replaceKey = target.closest("[data-codex-gateway-key-replace]");
     if (replaceKey && entry) {
       await codexPlusGatewayReplaceKey(entry, replaceKey.dataset.codexGatewayKeyReplace);
@@ -515,13 +597,24 @@
         if (entry && key) await codexPlusGatewayMutate("add_gateway_provider_key", { id: entry.id, key }, { success: "Key 已添加。" });
         break;
       }
+      case "add-account": if (entry) await codexPlusGatewayAddAccount(entry); break;
+      case "cancel-login": void codexPlusGatewayCall("cancel_gateway_login"); break;
       case "connect": await codexPlusGatewayConnect(); break;
-      case "use-selected": {
-        const model = entry?.models?.[0] || "";
-        if (entry && model) await codexPlusGatewayConnect(`${entry.id}/${model}`);
-        break;
-      }
       case "disconnect": await codexPlusGatewayOpenDisconnect(); break;
+      case "mode-aggregate":
+        // 已经经本地服务：只把列表换回聚合视图；还没接入：接入。
+        if (codexPlusProviderPageState.data?.gatewayMode === true) {
+          codexPlusProviderPageState.viewMode = "aggregate";
+          renderCodexPlusProviderPage();
+        } else if (await codexPlusProviderConfirmDiscard()) await codexPlusGatewayConnect();
+        break;
+      case "mode-direct":
+        // 只换成直连视图；点某家「使用」才真的切过去（codexPlusProviderSwitchDirect）。
+        codexPlusProviderPageState.viewMode = "direct";
+        renderCodexPlusProviderPage();
+        break;
+      // 本地账号的名字、用户名、邮箱在管理器里改（和管理器「编辑资料」同一处）。
+      case "edit-local-profile": void postJson("/manager/open", { page: "relay" }); break;
       case "disconnect-cancel":
         state.disconnect = null;
         renderCodexPlusProviderPage();
@@ -531,6 +624,80 @@
       default: return false;
     }
     return true;
+  }
+
+  /** 下拉的值：local 本地账号、none 不登录、account:<id> ChatGPT 账号、"" 尚未指定（和管理器 nativeAuthSelection 一致）。 */
+  function codexPlusLoginIdentityValue(login) {
+    if (login?.localLogin) return "local";
+    if (login?.selection?.mode === "none") return "none";
+    if (login?.selection?.mode === "account") return `account:${login.selection.accountRef}`;
+    return "";
+  }
+
+  async function codexPlusLoginIdentityLoad() {
+    const result = await codexPlusGatewayCall("get_native_auth_state");
+    if (result?.status === "ok") codexPlusGatewayPageState.login = result;
+  }
+
+  /** 选了就写：后端一起改原生登录选择和解锁开关（先还原假登录再写真账号），重启 Codex 后生效。 */
+  async function codexPlusLoginIdentityChoose(value) {
+    const state = codexPlusGatewayPageState;
+    if (state.loginBusy || value === codexPlusLoginIdentityValue(state.login) || !value) return;
+    const args = value.startsWith("account:")
+      ? { kind: "account", accountRef: value.slice("account:".length) }
+      : { kind: value === "local" ? "local" : "none", accountRef: null };
+    state.loginBusy = true;
+    renderCodexPlusProviderPage();
+    const result = await codexPlusGatewayCall("set_codex_login_identity", args);
+    state.loginBusy = false;
+    if (result?.status === "ok") {
+      state.login = result;
+      showToast("登录身份已保存，重启 Codex 后生效", { type: "success" });
+    } else {
+      await codexPlusLoginIdentityLoad();
+      showToast(result?.message || "保存登录身份失败", { type: "error" });
+    }
+    renderCodexPlusProviderPage();
+  }
+
+  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号 / 本地账号 / 不登录，和管理器同一个选择。 */
+  function renderCodexPlusLoginIdentity() {
+    const state = codexPlusGatewayPageState;
+    const login = state.login;
+    if (!login) return "";
+    const value = codexPlusLoginIdentityValue(login);
+    const blocked = login.localLoginBlockedReason || "";
+    const accounts = login.accounts || [];
+    const options = [
+      ...(value ? [] : [["", login.actualLabel || "尚未指定"]]),
+      ...accounts.map((account) => [`account:${account.id}`, account.name || account.email || account.id]),
+      ...(value.startsWith("account:") && !accounts.some((account) => `account:${account.id}` === value) ? [[value, "已选账号不可用"]] : []),
+      // 官方登录供应商下模型请求要用真实登录：虚拟账号置灰，原因写在下面。
+      ["local", "虚拟账号", Boolean(blocked) && value !== "local"],
+      ["none", "不登录"],
+    ];
+    const help = value === "local"
+      ? `代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。${login.localLoginLaunchHint ? "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。" : ""}<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>`
+      : escapeHtml(login.drift || login.restartBlockedReason || (blocked ? `虚拟账号暂不可用：${blocked}` : "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。"));
+    return `<div class="codex-plus-provider-login">
+      <div class="codex-plus-provider-sidebar-header"><span>Codex 登录身份</span></div>
+      ${codexPlusProviderMenu("login-identity", value, options, "Codex 登录身份", state.loginBusy ? "disabled" : "")}
+      <div class="codex-plus-provider-help">${state.loginBusy ? "正在保存…" : help}${state.loginBusy ? "" : " 改完重启 Codex 后生效。"}</div>
+    </div>`;
+  }
+
+  /** 别处（管理器）改了登录身份：变了才重绘；正在保存或菜单开着时不打断。 */
+  function codexPlusLoginIdentityPoll() {
+    const state = codexPlusGatewayPageState;
+    if (state.loginBusy || document.hidden) return;
+    void codexPlusGatewayCall("get_native_auth_state").then((result) => {
+      if (result?.status !== "ok" || state.loginBusy) return;
+      const pick = (login) => JSON.stringify([login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint, login?.drift, login?.restartBlockedReason, login?.actualLabel, (login?.accounts || []).map((account) => account.id)]);
+      if (pick(result) === pick(state.login)) return;
+      state.login = result;
+      if (document.querySelector(".codex-plus-provider-menu-popover")) return;
+      renderCodexPlusProviderPage();
+    });
   }
 
   /** 别处改了池子：没有未保存修改、也没有弹窗时静默刷新。 */

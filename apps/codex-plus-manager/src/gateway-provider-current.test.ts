@@ -53,7 +53,7 @@ test("自带同名模型不遮住按共享供应商路由的当前选择", () =>
     pickerSections, ownPickerSection, withOwnSection, isFavoriteModel, modelDisplay, qualifiedProvider, servingProviders, modelSlugFromRowName,
     avatarOf: (name: string) => name, loadFavorites: () => [], persistFavorites: () => {},
     t: (value: string) => value, tf: (value: string) => value,
-    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints",
+    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints", LayoutGrid: "LayoutGrid",
     Shuffle: "Shuffle", ChevronRight: "ChevronRight", Check: "Check", GROUP_MODEL_PREFIX: "group/",
   });
   const tree = exports.ModelList({
@@ -94,7 +94,7 @@ test("默认模型带窗口后缀时仍勾选对应供应商，而非同名供�
     pickerSections, ownPickerSection, withOwnSection, isFavoriteModel, modelDisplay, qualifiedProvider, servingProviders, modelSlugFromRowName,
     avatarOf: (name: string) => name, loadFavorites: () => [], persistFavorites: () => {},
     t: (value: string) => value, tf: (value: string) => value,
-    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints",
+    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints", LayoutGrid: "LayoutGrid",
     Shuffle: "Shuffle", ChevronRight: "ChevronRight", Check: "Check", GROUP_MODEL_PREFIX: "group/",
   });
   const render = (model: string, upstreamModel?: string, providerRemoved = false, data = payload, ownModels?: OwnModels) => {
@@ -109,7 +109,8 @@ test("默认模型带窗口后缀时仍勾选对应供应商，而非同名供�
     const section = elements(render("a/example-model", "example-model")).find((element) => element.props?.["data-section"] === key);
     const heading = elements(section).find((element) => element.props?.className === "gw-mp-heading-toggle");
     assert.ok(heading, key);
-    heading.props.onClick();
+    // 选中的那一组默认已展开（#3263），只点开还折叠着的。
+    if (!heading.props["aria-expanded"]) heading.props.onClick();
   }
   const selected = (model: string, upstreamModel?: string, providerRemoved = false, data = payload, ownModels?: OwnModels) =>
     elements(render(model, upstreamModel, providerRemoved, data, ownModels))
@@ -345,6 +346,7 @@ test("选择模型或修改详情保存失败时保持已保存的显示", async
     CxStatusIcon: "CxStatusIcon", AgentIcon: "AgentIcon", CxBadge: "CxBadge",
     ModelPicker: "ModelPicker", Switch: "Switch", ChevronRight: "ChevronRight",
     ResetModelSelections: "ResetModelSelections",
+    AgentConfigButton: "AgentConfigButton",
     AgentDetail: "AgentDetail", AgentDisconnectDialog: "AgentDisconnectDialog",
   });
   const render = () => {
@@ -410,6 +412,7 @@ test("已接入和已断开的 Agent 都能确认重置历史模型选择", asyn
     CxStatusIcon: "CxStatusIcon", AgentIcon: "AgentIcon", CxBadge: "CxBadge",
     ModelPicker: "ModelPicker", Switch: "Switch", ChevronRight: "ChevronRight",
     AgentDetail: "AgentDetail", AgentDisconnectDialog: "AgentDisconnectDialog", RotateCcw: "RotateCcw",
+    AgentConfigButton: "AgentConfigButton",
   });
   const render = (enabled: boolean, hasBinding = true, busy: string | null = null) => exports.AgentRow({
     agent: { agent: "codex", name: "Codex", enabled },

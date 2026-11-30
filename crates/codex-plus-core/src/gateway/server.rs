@@ -372,13 +372,19 @@ async fn handle_images(
     let mut last_error = String::new();
     for (index, target) in targets.into_iter().enumerate() {
         let has_more = index + 1 < count;
-        let (keys, _) = crate::gateway::key_pool::order_keys_with(
+        let no_credentials = crate::gateway::store::ProviderCredentials::default();
+        let keys = crate::gateway::key_pool::order_credentials(
             &target.relay,
+            "",
+            gateway
+                .provider(&target.relay.id)
+                .map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
             None,
             std::time::Instant::now(),
             true,
-        );
+        )
+        .available;
         // 主动限速：跳过名额满了的 Key（不排队），占到的名额持有到这一家的答复读完。
         let limits = gateway
             .provider(&target.relay.id)
@@ -545,7 +551,6 @@ pub(crate) async fn open_responses_for_agent(
             user_agent,
             session_headers,
             live_request_id,
-            auto_retry: true,
             is_stream: false,
             upstream_path: if request_path.ends_with("/responses/compact") {
                 "/responses/compact"
@@ -973,8 +978,6 @@ async fn handle_claude_messages(
                 client_identity: &[],
             },
             live_request_id: Some(live_request_id.as_str()),
-            // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
-            auto_retry: true,
             is_stream: wants_stream,
             upstream_path: "/responses",
             client: Some(&*stream),
@@ -1274,8 +1277,19 @@ async fn write_native(
     let mut chunks = upstream.bytes_stream();
     let mut failure = None;
     use futures_util::StreamExt;
-    while let Some(chunk) = chunks.next().await {
-        match chunk {
+    while let Some(next) = tokio::select! {
+        chunk = chunks.next() => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        _ = tokio::time::sleep(crate::launcher::UPSTREAM_STREAM_IDLE) => {
+            Some(Err(format!(
+                "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
+                crate::launcher::UPSTREAM_STREAM_IDLE.as_secs()
+            )))
+        }
+        // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
+        // InFlight 标记和本地限速名额一起泄漏（#3265）。
+        _ = pipeline::client_gone(Some(&*stream)) => None,
+    } {
+        match next {
             Ok(bytes) => {
                 if !bytes.is_empty() {
                     if !observer.started {
@@ -1286,8 +1300,8 @@ async fn write_native(
                     stream.write_all(&bytes).await?;
                 }
             }
-            Err(error) => {
-                failure = Some(error.without_url().to_string());
+            Err(reason) => {
+                failure = Some(reason);
                 break;
             }
         }

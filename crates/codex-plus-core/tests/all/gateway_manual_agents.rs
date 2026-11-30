@@ -273,6 +273,8 @@ fn answered_at(time: u64) -> ActivitySnapshot {
                 result: "answered".into(),
                 cooling_ms: None,
                 finished_at_ms: time,
+                context_window: None,
+                truncated: false,
                 elapsed_ms: 1,
             }),
             ..AgentActivity::default()

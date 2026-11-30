@@ -259,7 +259,30 @@ pub struct RelayProfile {
     /// 网关与直连模式的供应商 id 各自独立，按 id 查会误用同名直连供应商的代理。
     #[serde(skip)]
     pub gateway_proxy: Option<String>,
+    /// 同一家供应商登录的其余账号（网关轮着用它们的额度）。第一个账号仍是 `auth_contents` 本身，
+    /// 只有一个账号时这里为空，和以前完全一样。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<RelayAccount>,
+    /// 运行时标记：这份 relay 是 `accounts` 里哪个账号的视图（`auth_contents` 已换成它的）。
+    /// 空串是第一个账号 / 供应商本身。只在内存里，不落盘。
+    #[serde(skip)]
+    pub account_id: String,
 }
+
+/// 供应商里的又一个登录账号，见 [`RelayProfile::accounts`]。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAccount {
+    pub id: String,
+    /// 显示用的名字（套餐 · 邮箱 / 用户名），和单独登录时供应商的名字一样。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub auth_contents: String,
+}
+
+/// 凭据引用里供应商 id 与账号 id 的分隔符：`<供应商 id>~<账号 id>`。也用在订阅的本地地址里，要 URL 安全。
+pub const ACCOUNT_REF_SEPARATOR: char = '~';
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -450,11 +473,76 @@ impl Default for RelayProfile {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            account_id: String::new(),
         }
     }
 }
 
 impl RelayProfile {
+    /// 凭据引用：供应商本身 / 第一个账号是 `id`，其余账号是 `id~账号 id`。
+    pub fn credential_ref(&self) -> String {
+        if self.account_id.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{}{ACCOUNT_REF_SEPARATOR}{}", self.id, self.account_id)
+        }
+    }
+
+    /// 某个账号的视图：`auth_contents` 换成它的，`account_id` 标上。空 id 是供应商本身（第一个账号）。
+    /// 视图里不带 `accounts`，免得被当成又一家多账号供应商展开。
+    pub fn account_view(&self, account_id: &str) -> Option<RelayProfile> {
+        let mut view = self.clone();
+        view.accounts = Vec::new();
+        if account_id.is_empty() {
+            view.account_id = String::new();
+            return Some(view);
+        }
+        let account = self.accounts.iter().find(|account| account.id == account_id)?;
+        view.auth_contents = account.auth_contents.clone();
+        view.account_id = account.id.clone();
+        // 登录型账号的 token 在 `auth_contents` 里，`api_key` 在请求前由凭据现推，不能沿用第一个账号的。
+        view.api_key = String::new();
+        Some(view)
+    }
+
+    /// 全部账号的视图：第一个账号在前，其余按添加顺序。没有其余账号时只有自己。
+    pub fn credential_views(&self) -> Vec<RelayProfile> {
+        if !self.account_id.is_empty() || self.accounts.is_empty() {
+            return vec![self.clone()];
+        }
+        std::iter::once(String::new())
+            .chain(self.accounts.iter().map(|account| account.id.clone()))
+            .filter_map(|id| self.account_view(&id))
+            .collect()
+    }
+
+    /// 某个账号的登录凭据（空 id 是第一个账号）。
+    pub fn account_auth(&self, account_id: &str) -> Option<&str> {
+        if account_id.is_empty() {
+            return Some(&self.auth_contents);
+        }
+        self.accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.auth_contents.as_str())
+    }
+
+    /// 改某个账号的登录凭据；找不到这个账号返回 false。
+    pub fn set_account_auth(&mut self, account_id: &str, auth_contents: String) -> bool {
+        if account_id.is_empty() {
+            self.auth_contents = auth_contents;
+            return true;
+        }
+        match self.accounts.iter_mut().find(|account| account.id == account_id) {
+            Some(account) => {
+                account.auth_contents = auth_contents;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn selected_api_key(&self) -> Option<&RelayApiKey> {
         self.api_keys.iter().find(|entry| entry.id == self.active_api_key_id)
             .or_else(|| self.api_keys.first())
@@ -569,7 +657,9 @@ impl RelayProfile {
     pub fn requires_protocol_proxy_conversion(&self) -> bool {
         matches!(
             self.protocol,
-            RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages
+            RelayProtocol::ChatCompletions
+                | RelayProtocol::AnthropicMessages
+                | RelayProtocol::Gemini
         )
     }
 
@@ -627,6 +717,8 @@ pub enum RelayProtocol {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`）：由本地协议代理转成 Responses 供 Codex 使用。
     AnthropicMessages,
+    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：由本地协议代理转成 Responses。
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -836,6 +928,16 @@ pub const AGENT_PET_KIND_WHALE_WIDGET: &str = "whaleWidget";
 /// 余额相关的 `codexAppWhaleBalance*` 仍是大肥鱼的配置，照常保留。
 const LEGACY_PET_WIDGET_KEY: &str = "codexAppWhaleWidgetEnabled";
 const LEGACY_PET_WIDGET_KEYS: [&str; 1] = [LEGACY_PET_WIDGET_KEY];
+/// 已移除的「请求避震」（本地协议代理自动重试）设置项：旧 settings.json 里的这几项读入时忽略，
+/// 保存时不再写回。
+const RETIRED_PROTOCOL_PROXY_AUTO_RETRY_KEYS: [&str; 6] = [
+    "protocolProxyAutoRetry",
+    "protocolProxyAutoRetryMaxAttempts",
+    "protocolProxyAutoRetryIntervalSeconds",
+    "protocolProxyAutoRetryStatusCodes",
+    "protocolProxyAutoRetryMode",
+    "protocolProxyAutoRetryCommitDelayMs",
+];
 
 /// Agent 桌宠设置。反序列化是宽松的：任一字段类型不对只回落该字段默认值，
 /// 不能因为桌宠配置写坏就让整份 settings.json 解析失败。
@@ -1157,6 +1259,18 @@ pub struct BackendSettings {
     /// 打开后启动前把容器挪走、项目留在顶层，切回官方登录时再放回。默认关闭。
     #[serde(rename = "keepProjectsWithoutAccount", default)]
     pub keep_projects_without_account: bool,
+    /// 纯 API Key 下解锁 ChatGPT 登录专属入口（代码审查、图像、资料库等）：启动时在
+    /// `https://localhost:8000` 起本地 ChatGPT 兼容服务，并改写 `~/.codex` 的配置和登录，
+    /// 关闭时还原。默认关闭。
+    #[serde(rename = "chatgptCompatEnabled", default)]
+    pub chatgpt_compat_enabled: bool,
+    /// 上面那个本地账号显示的名字、用户名、邮箱。留空用默认值（Local / local / local@codexplus.invalid）。
+    #[serde(rename = "chatgptCompatName", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_name: String,
+    #[serde(rename = "chatgptCompatUsername", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_username: String,
+    #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_email: String,
     /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
     /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
@@ -1521,54 +1635,6 @@ pub struct BackendSettings {
     pub active_aggregate_relay_id: String,
     #[serde(rename = "relayTestModel", default = "default_relay_test_model")]
     pub relay_test_model: String,
-    /// 协议代理自动重试：200 流内的过载/容量错误，以及用户在
-    /// `protocolProxyAutoRetryStatusCodes` 里勾选的 HTTP 错误，先在本地代理内部
-    /// 退避重试，不立刻把错误交给 Codex。只影响经过本地协议代理的请求。
-    /// 默认开启：用户看到的失败横幅会显著减少；关闭后恢复「失败立即返回」行为。
-    #[serde(rename = "protocolProxyAutoRetry", default = "default_true")]
-    pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
-    #[serde(
-        rename = "protocolProxyAutoRetryMaxAttempts",
-        default = "default_protocol_proxy_auto_retry_max_attempts"
-    )]
-    pub protocol_proxy_auto_retry_max_attempts: u32,
-    /// 首次重试等待秒数；之后按 2 倍指数退避，单次上限 30 秒。
-    #[serde(
-        rename = "protocolProxyAutoRetryIntervalSeconds",
-        default = "default_protocol_proxy_auto_retry_interval_seconds"
-    )]
-    pub protocol_proxy_auto_retry_interval_seconds: u64,
-    /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数、总等待预算共用。默认空列表：HTTP 错误一律直接交给 Codex，
-    /// 需要的用户自行加入 429 等（issue #2653）。
-    #[serde(
-        rename = "protocolProxyAutoRetryStatusCodes",
-        default = "default_protocol_proxy_auto_retry_status_codes",
-        deserialize_with = "deserialize_protocol_proxy_auto_retry_status_codes"
-    )]
-    pub protocol_proxy_auto_retry_status_codes: Vec<u16>,
-    /// 过载错误处理模式：
-    /// - `streaming`（默认，流式；推理/工具调用参数先缓冲，首段可见输出后再等
-    ///   `protocolProxyAutoRetryCommitDelayMs`，窗口内仍由代理重试）；
-    /// - `streaming-legacy`（旧流式：遇到第一个输出事件立即提交，不再为工具
-    ///   参数或首字窗口缓冲）；
-    /// - `buffered`（整段缓冲后转发；任何时点的过载都由代理重试，但失去流式）。
-    #[serde(
-        rename = "protocolProxyAutoRetryMode",
-        default = "default_protocol_proxy_auto_retry_mode"
-    )]
-    pub protocol_proxy_auto_retry_mode: String,
-    /// 流式避震的「首字提交延迟」：出现第一段可见输出后，代理继续缓冲多少毫秒
-    /// 再交给 Codex。窗口内遇到容量/过载错误仍可丢弃重试；0 表示一出现可见输出
-    /// 就提交。推理与工具调用参数阶段本来就不向客户端提交，不占这个延迟，所以
-    /// 工具调用可以整项缓冲到完成后再提交。注意 `streaming-legacy` 模式忽略该
-    /// 字段，始终保持旧行为。
-    #[serde(
-        rename = "protocolProxyAutoRetryCommitDelayMs",
-        default = "default_protocol_proxy_auto_retry_commit_delay_ms"
-    )]
-    pub protocol_proxy_auto_retry_commit_delay_ms: u64,
     /// 目录外模型名映射（#1183 / #1446 / #1457）：Codex 客户端的自动审查
     /// （codex-auto-review）与标题/摘要等后台任务固定使用 gpt-* 等内部模型名，
     /// 不经用户选模；第三方上游没有这些名字，原样转发只会得到
@@ -1612,6 +1678,10 @@ impl Default for BackendSettings {
             session_index_repair_enabled: default_session_index_repair_enabled(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
+            chatgpt_compat_enabled: false,
+            chatgpt_compat_name: String::new(),
+            chatgpt_compat_username: String::new(),
+            chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
@@ -1725,16 +1795,6 @@ impl Default for BackendSettings {
             aggregate_relay_profiles: Vec::new(),
             active_aggregate_relay_id: String::new(),
             relay_test_model: default_relay_test_model(),
-            protocol_proxy_auto_retry: true,
-            protocol_proxy_auto_retry_max_attempts:
-                default_protocol_proxy_auto_retry_max_attempts(),
-            protocol_proxy_auto_retry_interval_seconds:
-                default_protocol_proxy_auto_retry_interval_seconds(),
-            protocol_proxy_auto_retry_status_codes:
-                default_protocol_proxy_auto_retry_status_codes(),
-            protocol_proxy_auto_retry_mode: default_protocol_proxy_auto_retry_mode(),
-            protocol_proxy_auto_retry_commit_delay_ms:
-                default_protocol_proxy_auto_retry_commit_delay_ms(),
             protocol_proxy_map_unlisted_models: false,
             helper_max_request_body_mib: default_helper_max_request_body_mib(),
             tools: BTreeMap::new(),
@@ -1817,6 +1877,8 @@ impl BackendSettings {
                 anthropic_impersonate_claude_code: false,
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
+                accounts: Vec::new(),
+                account_id: String::new(),
             };
         }
 
@@ -1894,6 +1956,8 @@ impl BackendSettings {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            account_id: String::new(),
         }
     }
 
@@ -2220,92 +2284,6 @@ pub fn default_active_relay_id() -> String {
 
 pub fn default_relay_test_model() -> String {
     "gpt-5.4-mini".to_string()
-}
-
-/// 协议代理默认最多自动重试 5 次：2+4+8+16+30 秒封顶，合计约 60 秒。
-pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
-    5
-}
-
-pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
-    value.min(20)
-}
-
-pub fn default_protocol_proxy_auto_retry_interval_seconds() -> u64 {
-    2
-}
-
-pub fn clamp_protocol_proxy_auto_retry_interval_seconds(value: u64) -> u64 {
-    value.min(30)
-}
-
-/// 默认不重试任何 HTTP 状态码：HTTP 错误重试曾按使用反馈整体下线（bd4e90d1），
-/// 现在改为由用户按需选择，升级不改变既有行为。
-pub fn default_protocol_proxy_auto_retry_status_codes() -> Vec<u16> {
-    Vec::new()
-}
-
-/// 只保留 400~599 的错误码，去重排序，最多 20 个；成功码与非法值直接丢弃。
-pub fn normalize_protocol_proxy_auto_retry_status_codes(values: &[u64]) -> Vec<u16> {
-    let mut codes: Vec<u16> = values
-        .iter()
-        .filter(|code| (400..=599).contains(*code))
-        .map(|code| *code as u16)
-        .collect();
-    codes.sort_unstable();
-    codes.dedup();
-    codes.truncate(20);
-    codes
-}
-
-/// 手改的 settings.json 可能写进字符串、负数或超出 u16 的值；
-/// 这里逐项容错，不能让一个坏值把整份设置读失败。
-fn deserialize_protocol_proxy_auto_retry_status_codes<'de, D>(
-    deserializer: D,
-) -> Result<Vec<u16>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let Some(Value::Array(items)) = Option::<Value>::deserialize(deserializer)? else {
-        return Ok(default_protocol_proxy_auto_retry_status_codes());
-    };
-    Ok(normalize_protocol_proxy_auto_retry_status_codes(
-        &status_code_values(&items),
-    ))
-}
-
-fn status_code_values(items: &[Value]) -> Vec<u64> {
-    items
-        .iter()
-        .filter_map(|item| {
-            item.as_u64()
-                .or_else(|| item.as_str().and_then(|text| text.trim().parse().ok()))
-        })
-        .collect()
-}
-
-pub fn default_protocol_proxy_auto_retry_mode() -> String {
-    "streaming".to_string()
-}
-
-pub fn normalize_protocol_proxy_auto_retry_mode(value: &str) -> String {
-    match value.trim() {
-        "buffered" => "buffered".to_string(),
-        // 旧版「流式」行为保留为独立选项，方便随时退回。
-        "streaming-legacy" => "streaming-legacy".to_string(),
-        _ => default_protocol_proxy_auto_retry_mode(),
-    }
-}
-
-/// 流式避震默认在首段可见输出后再缓冲 1 秒：能覆盖「刚开始吐字上游就过载」
-/// 这一大类，首字延迟仍控制在 1 秒内；短回复在 response.completed 到达时
-/// 立即提交，不会白等满 1 秒。
-pub fn default_protocol_proxy_auto_retry_commit_delay_ms() -> u64 {
-    1000
-}
-
-pub fn clamp_protocol_proxy_auto_retry_commit_delay_ms(value: u64) -> u64 {
-    value.min(10_000)
 }
 
 /// 本地协议代理请求体默认上限：128 MiB。
@@ -2995,6 +2973,10 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
     target.remove("codexAppPluginAutoExpand");
     target.remove("computerUseGuardEnabled");
+    // 「请求避震」已移除：旧设置里的这几项不再保留。
+    for key in RETIRED_PROTOCOL_PROXY_AUTO_RETRY_KEYS {
+        target.remove(key);
+    }
     if let Some(value) = source.get("codexAppPath").and_then(Value::as_str) {
         target.insert("codexAppPath".to_string(), Value::String(value.to_string()));
     }
@@ -3053,6 +3035,17 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("keepProjectsWithoutAccount".to_string(), Value::Bool(value));
     }
+    if let Some(value) = source
+        .get("chatgptCompatEnabled")
+        .and_then(Value::as_bool)
+    {
+        target.insert("chatgptCompatEnabled".to_string(), Value::Bool(value));
+    }
+    for key in ["chatgptCompatName", "chatgptCompatUsername", "chatgptCompatEmail"] {
+        if let Some(value) = source.get(key).and_then(Value::as_str) {
+            target.insert(key.to_string(), Value::String(value.trim().to_string()));
+        }
+    }
     if let Some(value) = source.get("ccsDbPath").and_then(Value::as_str) {
         target.insert(
             "ccsDbPath".to_string(),
@@ -3073,58 +3066,8 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.trim().to_string()),
         );
     }
-    merge_bool_setting(target, source, "protocolProxyAutoRetry");
-    // 目录外模型映射开关同上：漏登记会让 /settings/set 补丁「保存了但没生效」。
+    // 目录外模型映射开关：漏登记会让 /settings/set 补丁「保存了但没生效」。
     merge_bool_setting(target, source, "protocolProxyMapUnlistedModels");
-    if let Some(value) = source
-        .get("protocolProxyAutoRetryMaxAttempts")
-        .and_then(Value::as_u64)
-    {
-        target.insert(
-            "protocolProxyAutoRetryMaxAttempts".to_string(),
-            Value::from(clamp_protocol_proxy_auto_retry_max_attempts(
-                value as u32,
-            )),
-        );
-    }
-    if let Some(value) = source
-        .get("protocolProxyAutoRetryIntervalSeconds")
-        .and_then(Value::as_u64)
-    {
-        target.insert(
-            "protocolProxyAutoRetryIntervalSeconds".to_string(),
-            Value::from(clamp_protocol_proxy_auto_retry_interval_seconds(value)),
-        );
-    }
-    if let Some(items) = source
-        .get("protocolProxyAutoRetryStatusCodes")
-        .and_then(Value::as_array)
-    {
-        target.insert(
-            "protocolProxyAutoRetryStatusCodes".to_string(),
-            serde_json::json!(normalize_protocol_proxy_auto_retry_status_codes(
-                &status_code_values(items)
-            )),
-        );
-    }
-    if let Some(value) = source
-        .get("protocolProxyAutoRetryMode")
-        .and_then(Value::as_str)
-    {
-        target.insert(
-            "protocolProxyAutoRetryMode".to_string(),
-            Value::String(normalize_protocol_proxy_auto_retry_mode(value)),
-        );
-    }
-    if let Some(value) = source
-        .get("protocolProxyAutoRetryCommitDelayMs")
-        .and_then(Value::as_u64)
-    {
-        target.insert(
-            "protocolProxyAutoRetryCommitDelayMs".to_string(),
-            Value::from(clamp_protocol_proxy_auto_retry_commit_delay_ms(value)),
-        );
-    }
     // 请求体上限也走同一份 settings.json；漏登记会让「保存了但没生效」。
     if let Some(value) = source.get("helperMaxRequestBodyMib").and_then(Value::as_u64) {
         let clamped = value.min(u64::from(MAX_HELPER_MAX_REQUEST_BODY_MIB)) as u32;
@@ -3132,6 +3075,21 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             "helperMaxRequestBodyMib".to_string(),
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
+    }
+    // 流式请求等上游响应头的上限（#3130 / #3260）：null 表示用默认 120，数值按 120~3600 夹取。
+    // 同样漏登记会让「保存了但没生效」。
+    if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
+        if value.is_null() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::Null,
+            );
+        } else if let Some(secs) = value.as_u64() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::from(secs.clamp(120, 3600)),
+            );
+        }
     }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
@@ -3748,6 +3706,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicPromptCache",
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
+    "accounts",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -3852,6 +3811,7 @@ fn preserve_unknown_settings_fields(
     ]
     .into_iter()
     .chain(LEGACY_PET_WIDGET_KEYS)
+    .chain(RETIRED_PROTOCOL_PROXY_AUTO_RETRY_KEYS)
     {
         known[key] = Value::Null;
     }
@@ -3977,28 +3937,13 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         clamp_stepwise_max_output_tokens(settings.codex_app_stepwise_max_output_tokens);
     settings.codex_app_stepwise_timeout_ms =
         clamp_stepwise_timeout_ms(settings.codex_app_stepwise_timeout_ms);
-    settings.protocol_proxy_auto_retry_max_attempts =
-        clamp_protocol_proxy_auto_retry_max_attempts(settings.protocol_proxy_auto_retry_max_attempts);
-    settings.protocol_proxy_auto_retry_interval_seconds =
-        clamp_protocol_proxy_auto_retry_interval_seconds(
-            settings.protocol_proxy_auto_retry_interval_seconds,
-        );
-    settings.protocol_proxy_auto_retry_mode =
-        normalize_protocol_proxy_auto_retry_mode(&settings.protocol_proxy_auto_retry_mode);
-    settings.protocol_proxy_auto_retry_status_codes =
-        normalize_protocol_proxy_auto_retry_status_codes(
-            &settings
-                .protocol_proxy_auto_retry_status_codes
-                .iter()
-                .map(|code| u64::from(*code))
-                .collect::<Vec<_>>(),
-        );
-    settings.protocol_proxy_auto_retry_commit_delay_ms =
-        clamp_protocol_proxy_auto_retry_commit_delay_ms(
-            settings.protocol_proxy_auto_retry_commit_delay_ms,
-        );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
+    // 上游首字等待上限：下限 120 兜底真正卡死的连接（与 protocol_proxy::UPSTREAM_STREAM_HEADER_TIMEOUT
+    // 一致），上限 3600（与运行时 stream_header_timeout 的收口一致）。
+    settings.upstream_stream_header_timeout_secs = settings
+        .upstream_stream_header_timeout_secs
+        .map(|secs| secs.clamp(120, 3600));
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
@@ -6073,6 +6018,40 @@ experimental_bearer_token = "sk-existing""#
         assert!(saved.get("codexAppPluginAutoExpand").is_none());
         assert!(saved.get("computerUseGuardEnabled").is_none());
         assert_eq!(saved["customField"], json!(1));
+    }
+
+    #[test]
+    fn settings_store_drops_retired_protocol_proxy_auto_retry_fields() {
+        // 「请求避震」已移除：旧 settings.json 里的六项照常能读，保存（save / update）后不再写回。
+        let old = r#"{"providerSyncEnabled":false,"protocolProxyAutoRetry":true,"protocolProxyAutoRetryMaxAttempts":5,"protocolProxyAutoRetryIntervalSeconds":2,"protocolProxyAutoRetryStatusCodes":[429],"protocolProxyAutoRetryMode":"buffered","protocolProxyAutoRetryCommitDelayMs":1000,"customField":1}"#;
+        let assert_dropped = |saved: &Value| {
+            for key in RETIRED_PROTOCOL_PROXY_AUTO_RETRY_KEYS {
+                assert!(saved.get(key).is_none(), "{key}: {saved}");
+            }
+            assert_eq!(saved["customField"], json!(1));
+        };
+
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        std::fs::write(&path, old).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(!loaded.provider_sync_enabled);
+        store.save(&loaded).unwrap();
+        assert_dropped(&serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap());
+
+        std::fs::write(&path, old).unwrap();
+        // 旧版管理器还可能把这几项放进补丁里发来：同样不写回。
+        store
+            .update(json!({
+                "providerSyncEnabled": true,
+                "protocolProxyAutoRetry": false,
+                "protocolProxyAutoRetryMaxAttempts": 3
+            }))
+            .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["providerSyncEnabled"], json!(true));
+        assert_dropped(&saved);
     }
 
     #[test]

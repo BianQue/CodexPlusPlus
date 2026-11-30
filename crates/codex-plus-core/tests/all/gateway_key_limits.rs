@@ -83,6 +83,8 @@ async fn mock_upstream() -> (String, Arc<Mutex<Vec<String>>>) {
 
 fn provider(id: &str, base_url: &str, keys: &[&str], limits: KeyLimits) -> GatewayProvider {
     GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -98,6 +100,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str], limits: KeyLimits) -> Gatew
         newapi_access: None,
             subscription_policy: None,
         upstream_meta: Default::default(),
+        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -119,6 +122,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str], limits: KeyLimits) -> Gatew
             ..RelayProfile::default()
         },
         extra: Default::default(),
+        credentials: Default::default(),
     }
 }
 
@@ -166,7 +170,6 @@ async fn send(
                 client_identity: &[],
             },
             live_request_id: None,
-            auto_retry: false,
             is_stream: false,
             upstream_path: "/responses",
             client: None,

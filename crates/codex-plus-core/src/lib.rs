@@ -23,6 +23,7 @@ mod claude_ion_asar;
 pub mod claude_hooks;
 pub mod claude_local_backend;
 pub mod claude_localization;
+pub mod claude_page_host;
 pub mod claude_page_market;
 pub mod claude_provider_sources;
 pub mod codex_app_state;
@@ -59,6 +60,9 @@ pub mod dream_skin_runtime;
 pub mod env_conflicts;
 pub mod foreign_reasoning;
 pub mod gateway;
+pub mod gemini_bridge;
+pub mod chatgpt_compat;
+pub mod chatgpt_compat_apply;
 pub mod grok_config;
 pub mod global_dictation;
 pub mod history_turn_recovery;
@@ -122,6 +126,9 @@ pub mod stepwise;
 pub mod newapi;
 pub mod sub2api;
 pub mod task_board;
+#[doc(hidden)]
+pub mod test_sandbox;
+pub mod user_dirs;
 pub mod tools;
 pub mod update;
 pub mod extension_backend;
@@ -193,4 +200,11 @@ pub fn windows_apply_codexplusplus_icon_to_process_window(
 #[cfg(windows)]
 pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessInfo> {
     windows_integration::enumerate_processes()
+}
+
+/// 单元测试也进家目录沙箱：测试不许碰用户的真实目录（见 [`test_sandbox`]）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    test_sandbox::enter();
 }

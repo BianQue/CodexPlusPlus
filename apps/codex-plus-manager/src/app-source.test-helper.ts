@@ -20,9 +20,9 @@ export const APP_SOURCE_FILES = [
   "SessionRepairPanel.tsx",
   "SettingsScreens.tsx",
   "HomeScreen.tsx",
-  "OverviewScreen.tsx",
   "AppDialogs.tsx",
   "RelayScreen.tsx",
+  "CodexConnectionMode.tsx",
   "AppSidebar.tsx",
 ] as const;
 

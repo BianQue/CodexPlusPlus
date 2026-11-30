@@ -273,7 +273,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const bundles = require(process.argv[1]);
 assert.throws(() => new vm.Script(bundles.original), SyntaxError);
-const window = { location: { href: 'app://-/index.html' }, electronBridge: {} };
+const window = { location: { href: 'app://-/index.html' }, electronBridge: {}, codexPlus: { extension() {} } };
 window.top = window.self = window;
 const context = vm.createContext({ window, process, console });
 // 单独检查：有语法错的报 SyntaxError；没错的只是得到 undefined，脚本一行也不执行。
@@ -374,6 +374,85 @@ fn an_unreadable_config_is_never_overwritten_with_defaults() {
     assert!(!fs::read_dir(temp.path()).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("fresh.json.corrupt-")));
 }
 
+/// 管理器、启动器、拓展 MCP、钩子进程各有各的管理器实例（各有各的进程内互斥锁），都会读改写同一份配置。
+/// 跨实例靠文件锁互斥：两边同时改不同的项，一项都不能丢。
+#[test]
+fn concurrent_updates_from_separate_managers_do_not_overwrite_each_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let user = temp.path().join("user");
+    fs::create_dir_all(&user).unwrap();
+    let config_path = temp.path().join("config.json");
+    let workers = (0..4)
+        .map(|worker| {
+            let manager = UserScriptManager::new(temp.path().join("builtin"), &user, &config_path);
+            std::thread::spawn(move || {
+                for index in 0..25 {
+                    manager.set_script_enabled(&format!("user:w{worker}-{index}.js"), false).unwrap();
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let config = UserScriptManager::new(temp.path().join("builtin"), &user, &config_path).load_config();
+    let missing = (0..4)
+        .flat_map(|worker| (0..25).map(move |index| format!("user:w{worker}-{index}.js")))
+        .filter(|key| config.scripts.get(key) != Some(&false))
+        .collect::<Vec<_>>();
+    assert!(missing.is_empty(), "并发更新丢了 {} 项：{missing:?}", missing.len());
+}
+
+#[test]
+fn config_update_waits_while_another_writer_holds_the_lock() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.json");
+    let lock = fs::File::create_new(temp.path().join("config.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let manager = UserScriptManager::new(
+        temp.path().join("builtin"),
+        temp.path().join("user"),
+        &config_path,
+    );
+    let (started, starting) = mpsc::channel();
+    let (done, completion) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        done.send(manager.set_global_enabled(false)).unwrap();
+    });
+    starting.recv().unwrap();
+    // 超过旧版两秒的等待期，更新也不能在锁释放前写入。
+    let early = completion.recv_timeout(Duration::from_millis(2500));
+    let wrote_without_lock = config_path.exists();
+    drop(lock);
+    writer.join().unwrap();
+
+    assert!(matches!(early, Err(RecvTimeoutError::Timeout)));
+    assert!(!wrote_without_lock);
+    assert!(!completion.recv().unwrap().unwrap().enabled);
+}
+
+#[test]
+fn config_writes_fail_without_an_openable_file_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.json");
+    let original = r#"{"enabled":false}"#;
+    fs::write(&config_path, original).unwrap();
+    fs::create_dir(temp.path().join("config.json.lock")).unwrap();
+    let manager = UserScriptManager::new(
+        temp.path().join("builtin"),
+        temp.path().join("user"),
+        &config_path,
+    );
+
+    assert!(manager.set_global_enabled(true).is_err());
+    assert!(manager.save_config(&Default::default()).is_err());
+    assert_eq!(fs::read_to_string(config_path).unwrap(), original);
+}
+
 #[test]
 fn global_switch_preserves_individual_script_choices_after_reload() {
     let temp = tempfile::tempdir().unwrap();
@@ -469,7 +548,8 @@ window.__codexPlusUserScripts.registerCleanup(() => { window.active--; });
     let empty_initial = manager.build_initial_bundle().unwrap();
     let input = json!({"first": first, "updated": updated, "disabled": disabled,
         "globallyDisabled": globally_disabled, "legacy": legacy, "deleted": deleted,
-        "bootstrap": BOOTSTRAP_SCRIPT, "initial": initial, "emptyInitial": empty_initial});
+        "bootstrap": BOOTSTRAP_SCRIPT, "renderer": codex_plus_core::assets::renderer_script(),
+        "initial": initial, "emptyInitial": empty_initial});
     let fixture = temp.path().join("bundles.json");
     fs::write(&fixture, input.to_string()).unwrap();
     let output = Command::new("node").arg("-e").arg(r#"
@@ -512,12 +592,25 @@ assert.equal(window.active, 0);
 
 // 新页面启动只请求一次当前脚本，且不在子框架执行。
 let requests = 0;
-const fresh = { location: window.location, electronBridge: {},
-  __codexSessionDeleteBridge(path) { assert.equal(path, '/user-scripts/load'); requests++; return Promise.resolve({}); } };
+const fresh = Object.assign(new EventTarget(), { location: window.location, electronBridge: {},
+  __codexSessionDeleteBridge(path) {
+    assert.equal(path, '/user-scripts/load');
+    assert.equal(typeof fresh.codexPlus.extension, 'function');
+    requests++;
+    return Promise.resolve({});
+  } });
 fresh.self = fresh.top = fresh;
-const startup = vm.createContext({window: fresh, document: {readyState: 'complete'}, console});
+const startup = vm.createContext({window: fresh, document: {readyState: 'complete'}, console,
+  Event, buildCodexPlusExtensionApi: () => ({ extension() {} })});
 vm.runInContext(bundles.bootstrap, startup);
 vm.runInContext(bundles.bootstrap, startup);
+assert.equal(requests, 0);
+const apiStart = bundles.renderer.indexOf('window.codexPlus = buildCodexPlusExtensionApi();');
+const ready = 'window.dispatchEvent(new Event("codex-plus-extension-api-ready"));';
+const apiEnd = bundles.renderer.indexOf(ready, apiStart);
+assert.ok(apiStart >= 0 && apiEnd > apiStart);
+vm.runInContext(bundles.renderer.slice(apiStart, apiEnd + ready.length), startup);
+fresh.dispatchEvent(new Event('codex-plus-extension-api-ready'));
 assert.equal(requests, 1);
 fresh.__codexPlusUserScriptsBootstrap = false;
 fresh.top = {};
@@ -533,6 +626,9 @@ for (let page = 0; page < 3; page++) {
     setTimeout(fn) { scheduled.push(fn); } };
   pageWindow.top = pageWindow.self = pageWindow;
   const pageContext = vm.createContext({window: pageWindow, console});
+  assert.equal(JSON.parse(vm.runInContext(bundles.initial, pageContext)).ran, false);
+  assert.equal(pageWindow.__codexPlusUserScripts.initialized, undefined);
+  pageWindow.codexPlus = { extension() {} };
   for (let repeat = 0; repeat < 20; repeat++) vm.runInContext(bundles.initial, pageContext);
   assert.equal(pageWindow.legacy, 1);
   assert.equal(scheduled.length, 0);
@@ -545,7 +641,7 @@ for (let page = 0; page < 3; page++) {
 }
 
 // 即便第一次无脚本，自动初始化也不能随重复请求变成隐式热重载。
-const emptyWindow = {};
+const emptyWindow = { codexPlus: { extension() {} } };
 const emptyContext = vm.createContext({window: emptyWindow, console});
 vm.runInContext(bundles.emptyInitial, emptyContext);
 vm.runInContext(bundles.initial, emptyContext);
@@ -618,7 +714,7 @@ fn extension_packages_are_scanned_bundled_and_exposed_with_manifest() {
             r#"
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const window = { location: { href: 'app://-/index.html' }, electronBridge: {} };
+const window = { location: { href: 'app://-/index.html' }, electronBridge: {}, codexPlus: { extension() {} } };
 window.top = window.self = window;
 const status = JSON.parse(vm.runInContext(process.argv[1], vm.createContext({ window, process, console })));
 assert.equal(JSON.stringify(window.order), '["a","b"]'); // vm 里的数组跨 realm，按文本比较

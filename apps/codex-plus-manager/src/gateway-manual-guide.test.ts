@@ -43,7 +43,7 @@ const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url
 test("手动接入的行用「接入指引」代替模型下拉，关开关不走断开预览，详情不显示改动的配置文件", () => {
   const agents = read("GatewayAgents.tsx");
   const controls = agents.slice(agents.indexOf('<div className="cx-row-controls">'));
-  assert.match(controls, /\{manual \? \(\s*<button[^>]*gw-manual-guide-button[\s\S]*?\) : \(\s*<ModelPicker/);
+  assert.match(controls, /\{manual \? \(\s*<button[^>]*gw-manual-guide-button[\s\S]*?\) : <AgentConfigButton[^\r\n]*\}\s*\{!manual && \(<ModelPicker/);
   assert.match(agents, /if \(connected && manual\) \{[\s\S]*?"disable_gateway_binding", \{ agent: agent\.agent \}/, "手动接入关开关不带 previewToken");
   assert.match(agents, /\{agent\.manual \? null : \(\s*<div className="gw-detail-row gw-detail-foot">/);
 });

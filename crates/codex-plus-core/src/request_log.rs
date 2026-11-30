@@ -6,12 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[path = "request_log_context.rs"]
+mod context;
+pub use context::RequestContextSummary;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REQUEST_LOG_FILE: &str = "request-log.jsonl";
 pub const FINAL_RESPONSE_EVIDENCE_V1: &str = "final-response-v1";
+pub const FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1: &str = "final-response-supplier-v1";
 /// 日志文件达到该大小后裁剪到约一半，避免无限增长。
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_LOG_BYTES: u64 = 1024 * 1024;
@@ -90,6 +94,9 @@ pub struct RequestTrace {
     /// 上游第一段输出到达的 unix 毫秒时间（用于计算首字耗时）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_output_at_ms: Option<u64>,
+    /// 成功那次上游请求真正发出的 unix 毫秒时间：首字耗时里转发前的排队/重试可据此单独统计（#3267）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
     #[serde(default)]
     pub retry_reasons: Vec<String>,
     /// 每次自动重试前的失败尝试摘要。
@@ -131,6 +138,9 @@ pub struct RequestLogEntry {
     /// 首字耗时（从请求开始到第一段上游输出），毫秒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
+    /// 成功那次上游请求真正发出的 unix 毫秒时间：首字耗时 - (它 - started_at_ms) 即上游真实首字（#3267）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_started_at_ms: Option<u64>,
     /// 请求进行中按流式 delta 粗估的输出 token，完成后清空并写入准确 usage。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_output_tokens: Option<u64>,
@@ -144,10 +154,15 @@ pub struct RequestLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RequestUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<RequestContextSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<crate::gateway::activity::RouteRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_ratio: Option<f64>,
-    /// `final-response-v1`：内置原生 Responses 链路已写出完整成功响应，
+    /// `final-response-v1`：内置 Responses 或 Chat 转换链路已写出完整成功响应，
     /// input/output/cached 均显式存在，路由与模型绑定最后一次 middleware 后发送。
-    /// 未验证的响应改写、转换/压缩链路不发此标记；不证明失败尝试的计费。
+    /// `final-response-supplier-v1`：同样已送达且响应 ID、路由与模型明确，但缓存计数未知。
+    /// 未验证的响应改写、压缩链路不发此标记；不证明失败尝试的计费。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_response_evidence: Option<String>,
     /// 已校验并送达客户端的最终响应 ID，不是本地请求日志的 id。
@@ -238,12 +253,34 @@ pub fn start_request(entry: &RequestLogEntry) {
     }
 }
 
+pub(crate) fn record_running_route(id: &str, route: crate::gateway::activity::RouteRecord) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.route = Some(route);
+    }
+}
+
+pub(crate) fn update_running_context(id: &str, body: &Value) {
+    let summary = RequestContextSummary::from_responses(body);
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.context_summary = summary;
+    }
+}
+
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
-    if let Ok(mut live) = live_requests().lock() {
-        live.remove(&entry.id);
-    }
-    if let Err(error) = append_request_log(entry)
+    let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
+    let logged = recorded.and_then(|recorded| {
+        if recorded.context_summary.is_none() && recorded.route.is_none() { return None; }
+        let mut logged = entry.clone();
+        logged.context_summary = recorded.context_summary;
+        logged.route = recorded.route;
+        Some(logged)
+    });
+    if let Err(error) = append_request_log(logged.as_ref().unwrap_or(entry))
         && let Err(diagnostic_error) = crate::diagnostic_log::append_diagnostic_log(
             "request_log.write_or_trim_failed",
             serde_json::json!({ "error": error.to_string() }),
@@ -273,6 +310,8 @@ pub fn update_running(entry: &RequestLogEntry) {
         if current.first_token_ms.is_some() {
             updated.phase = current.phase.clone();
         }
+        updated.route = current.route.take().or(updated.route);
+        updated.context_summary = current.context_summary.take().or(updated.context_summary);
         *current = updated;
     }
 }
@@ -730,15 +769,40 @@ pub(crate) fn final_response_usage(value: &Value) -> Option<FinalResponseUsage> 
         return None;
     }
     let usage = response.get("usage")?;
-    let cached = usage.pointer("/input_tokens_details/cached_tokens")?.as_u64()?;
     let parsed = usage_from_responses_usage(usage)?;
-    (cached <= parsed.input_tokens && parsed.reasoning_tokens <= parsed.output_tokens)
-        .then(|| FinalResponseUsage {
-            usage: parsed,
-            response_id: response.get("id").and_then(Value::as_str)
-                .filter(|id| !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic()))
-                .map(str::to_owned),
-        })
+    let response_id = response.get("id").and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
+    (parsed.cached_tokens <= parsed.input_tokens
+        && parsed.reasoning_tokens <= parsed.output_tokens
+        && (parsed.cached_tokens_known || response_id.is_some()))
+        .then_some(FinalResponseUsage { usage: parsed, response_id })
+}
+
+/// Chat 转换的输入不含缓存；先对齐实际送达用量，日志仍保留上游含缓存口径。
+pub(crate) fn converted_final_response_usage(
+    response: &Value,
+    usage: Option<RequestUsage>,
+) -> Option<FinalResponseUsage> {
+    let usage = usage?;
+    if response["status"] != "completed"
+        || response.get("error").is_some_and(|value| !value.is_null())
+        || response.get("incomplete_details").is_some_and(|value| !value.is_null())
+    {
+        return None;
+    }
+    let delivered = usage_from_response_json(response)?;
+    if delivered.input_tokens.checked_add(usage.cached_tokens) != Some(usage.input_tokens)
+        || delivered.cached_tokens != usage.cached_tokens
+        || delivered.output_tokens != usage.output_tokens
+        || delivered.reasoning_tokens != usage.reasoning_tokens
+        || usage.reasoning_tokens > usage.output_tokens
+    {
+        return None;
+    }
+    let response_id = response["id"].as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic()))?;
+    Some(FinalResponseUsage { usage, response_id: Some(response_id.to_owned()) })
 }
 
 /// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage。
@@ -816,8 +880,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn context_summary_stays_with_the_exact_live_request() {
+        let request = entry("context-summary-exact");
+        let other = entry("context-summary-concurrent");
+        start_request(&request);
+        start_request(&other);
+        update_running_context(&request.id, &serde_json::json!({"input": "never persist this text"}));
+        update_running(&request);
+        let mut live = live_requests().lock().unwrap();
+        let saved = live.remove(&request.id).unwrap();
+        let other = live.remove(&other.id).unwrap();
+        assert!(saved.context_summary.is_some());
+        assert!(other.context_summary.is_none());
+        assert!(!serde_json::to_string(&saved.context_summary).unwrap().contains("never persist"));
+    }
+
     fn entry(id: &str) -> RequestLogEntry {
         RequestLogEntry {
+            route: None,
+            context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
             started_at_ms: 0,
@@ -839,6 +921,7 @@ mod tests {
             attempt_details: Vec::new(),
             state: None,
             first_token_ms: Some(120),
+            upstream_started_at_ms: None,
             estimated_output_tokens: None,
             phase: None,
             error: None,
@@ -865,14 +948,16 @@ mod tests {
         let mut row: RequestLogEntry = serde_json::from_value(legacy).unwrap();
         assert!(row.final_response_evidence.is_none());
         assert!(row.final_response_id.is_none());
-        row.final_response_evidence = Some(FINAL_RESPONSE_EVIDENCE_V1.to_string());
-        row.final_response_id = Some("resp_delivered".to_string());
-        let raw = serde_json::to_value(row).unwrap();
-        assert_eq!(raw["finalResponseEvidence"], "final-response-v1");
-        assert_eq!(raw["finalResponseId"], "resp_delivered");
-        let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
-        assert_eq!(parsed.final_response_id.as_deref(), Some("resp_delivered"));
-        assert_eq!(parsed.final_response_evidence.as_deref(), Some("final-response-v1"));
+        for marker in [FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1] {
+            row.final_response_evidence = Some(marker.to_string());
+            row.final_response_id = Some("resp_delivered".to_string());
+            let raw = serde_json::to_value(&row).unwrap();
+            assert_eq!(raw["finalResponseEvidence"], marker);
+            assert_eq!(raw["finalResponseId"], "resp_delivered");
+            let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
+            assert_eq!(parsed.final_response_id.as_deref(), Some("resp_delivered"));
+            assert_eq!(parsed.final_response_evidence.as_deref(), Some(marker));
+        }
     }
 
     #[test]
@@ -911,6 +996,25 @@ mod tests {
         let mut failed = complete;
         failed["error"] = json!({"code":"server_error"});
         assert!(final_response_usage(&failed).is_none());
+    }
+
+    #[test]
+    fn final_response_supplier_receipt_preserves_unknown_cache() {
+        let mut response = json!({"id":"resp_supplier","status":"completed",
+            "usage":{"input_tokens":12,"output_tokens":3}});
+        let terminal = final_response_usage(&response).unwrap();
+        assert_eq!(terminal.response_id.as_deref(), Some("resp_supplier"));
+        assert!(!terminal.usage.cached_tokens_known);
+        assert_eq!(terminal.usage.cache_hit_ratio(), None);
+        for id in ["", "two words"] {
+            response["id"] = json!(id);
+            assert!(final_response_usage(&response).is_none());
+        }
+        response["id"] = json!("resp_supplier");
+        for status in ["in_progress", "incomplete", "failed"] {
+            response["status"] = json!(status);
+            assert!(final_response_usage(&response).is_none());
+        }
     }
 
     #[test]
@@ -1090,6 +1194,12 @@ mod tests {
             json!("server_is_overloaded")
         );
         assert_eq!(raw["attemptDetails"][0]["delayMs"], json!(250));
+        retried.upstream_started_at_ms = Some(1_700_000_000_123);
+        retried.started_at_ms = 1_700_000_000_123 - 9_000;
+        let raw = serde_json::to_value(&retried).unwrap();
+        assert_eq!(raw["upstreamStartedAtMs"], json!(1_700_000_000_123u64));
+        let parsed: RequestLogEntry = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(parsed.upstream_started_at_ms, retried.upstream_started_at_ms);
         let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.attempt_details, retried.attempt_details);
 

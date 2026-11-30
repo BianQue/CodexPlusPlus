@@ -13,7 +13,7 @@ const code=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,jsxF
 const ctx=vm.createContext({
   jsx:(type:any,props:any,...children:any[])=>({type,props,children}),
   useSensors:(...v:any[])=>v,useSensor:()=>null,PointerSensor:0,KeyboardSensor:0,sortableKeyboardCoordinates:0,
-  DndContext:"dnd",SortableContext:"sortable",SortableRelayProfileCard:"card",verticalListSortingStrategy:0,closestCenter:0,
+  DndContext:"dnd",SortableContext:"sortable",CxCard:"cx-card",SortableRelayProfileCard:"card",verticalListSortingStrategy:0,closestCenter:0,
   isAggregateRelayProfile:(p:any)=>p.relayMode==="aggregate",normalizeAggregateRelayProfile:(p:any)=>p,
   normalizeAggregateDefaultRelayId,normalizeAggregateMembers,normalizeAggregateRoutes:(v:any)=>v??[],clampAggregateWeight:(v:any)=>v,clampAggregateRoutePriority:(v:any)=>v,
   aggregateStrategyOptions:[{value:"failover"},{value:"conversationRoundRobin"},{value:"requestRoundRobin"},{value:"weightedRoundRobin"}],normalizeRelayModelRoutes:(v:any)=>v??[],
@@ -24,9 +24,9 @@ vm.runInContext(code,ctx);
 const fixture=():any=>({activeRelayId:"agg",relayProfiles:[{id:"default",relayMode:"pureApi"},{id:"member",relayMode:"pureApi"},{id:"unused",relayMode:"pureApi"},{id:"agg",relayMode:"aggregate",aggregate:{members:[{profileId:"member",weight:1},{profileId:"unused",weight:1}],routes:[]}}]});
 test("provider page passes complete settings to mutations and filters only visible cards",()=>{
   const parent=appDeclarationSource("RelayScreen");
-  const list=parent.slice(parent.indexOf("<RelayProfileList"),parent.indexOf("/>",parent.indexOf("<RelayProfileList")));
-  assert.match(list,/form=\{normalized\}/);assert.match(list,/visibleProfiles=\{visibleProfiles\}/);
-  assert.match(list,/onFormChange=\{saveRelaySettings\}/);assert.match(list,/onReorder=\{reorderRelaySettings\}/);
+  const list=parent.slice(parent.indexOf("<CodexProviderList"),parent.indexOf("/>",parent.indexOf("<CodexProviderList")));
+  assert.match(list,/form=\{normalized\}/);assert.match(list,/profiles=\{visibleProfiles\}/);
+  assert.match(list,/onFormChange=\{saveRelaySettings\}/);
   const form=fixture(),visible=form.relayProfiles.slice(0,3);let saved:any;let savedViaFormChange=false;
   const tree=ctx.RelayProfileList({form,visibleProfiles:visible,onFormChange:()=>{savedViaFormChange=true},onReorder:(v:any)=>{saved=v}});
   const sortable=tree.children[0],cards=sortable.children[0].children[0];
