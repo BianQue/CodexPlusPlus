@@ -4602,8 +4602,7 @@ async fn open_responses_proxy_request_once(
             wire_api == UpstreamWireApi::Responses && upstream_rejects_custom_tools(&relay);
         let mut forced_adaptation = crate::responses_exec::ToolAdaptation::default();
         if !xai_upstream && wire_api == UpstreamWireApi::Responses
-            && !relay.id.is_empty()
-            && std::env::var("CODEX_PLUS_AGENT_TEXT_RELAY_ID").as_deref() == Ok(relay.id.as_str())
+            && relay.subagent_compat
         {
             normalize_plaintext_agent_tasks(&mut upstream_body);
         }

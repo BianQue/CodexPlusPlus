@@ -3146,6 +3146,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        subagent_compat: None,
         disable_tool_search: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -3205,6 +3206,7 @@ pub fn copy_grok_profile(
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        subagent_compat: None,
         disable_tool_search: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -3521,6 +3523,7 @@ pub struct ProviderInput {
     /// 转发前移除顶层 `include` 里的 `output.encrypted_content`；不传表示不改。
     #[serde(default)]
     pub strip_responses_output_encrypted_content: Option<bool>,
+    pub subagent_compat: Option<bool>,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
@@ -3583,6 +3586,7 @@ fn build_relay(
     relay.relay_mode = RelayMode::PureApi;
     relay.strip_image_generation_tool = input.strip_image_generation_tool.unwrap_or(false);
     relay.strip_responses_image_detail = input.strip_responses_image_detail.unwrap_or(false);
+    relay.subagent_compat = input.subagent_compat.unwrap_or(false);
     relay.strip_responses_output_encrypted_content = input
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
@@ -3785,6 +3789,7 @@ fn update_provider_in(
         if let Some(value) = input.strip_responses_image_detail {
             provider.relay.strip_responses_image_detail = value;
         }
+        if let Some(value) = input.subagent_compat { provider.relay.subagent_compat = value; }
         if let Some(value) = input.strip_responses_output_encrypted_content {
             provider.relay.strip_responses_output_encrypted_content = value;
         }
@@ -3853,6 +3858,7 @@ fn update_provider_in(
         relay.strip_responses_image_detail = provider.relay.strip_responses_image_detail;
     }
     // 没传「不发 output.encrypted_content」时沿用原来的选择。
+    if input.subagent_compat.is_none() { relay.subagent_compat = provider.relay.subagent_compat; }
     if input.strip_responses_output_encrypted_content.is_none() {
         relay.strip_responses_output_encrypted_content =
             provider.relay.strip_responses_output_encrypted_content;
@@ -5174,6 +5180,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                subagent_compat: None,
                 disable_tool_search: None,
                 custom_headers: None,
             },
@@ -5223,6 +5230,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                subagent_compat: None,
                 disable_tool_search: None,
                 custom_headers: None,
             },

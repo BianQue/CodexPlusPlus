@@ -201,6 +201,8 @@ pub struct RelayProfile {
     /// 默认关闭；Kimi 等已知上游仍由自动识别处理。
     #[serde(default, skip_serializing_if = "is_false")]
     pub strip_responses_output_encrypted_content: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subagent_compat: bool,
     /// 不向该上游发送 `tool_search` 托管工具：部分第三方 Responses 上游不认识
     /// 它，供应商测试能过但实际聊天整单 400（#2868 / #2871）。Kimi 官方自动处理。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -463,6 +465,7 @@ impl Default for RelayProfile {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
+            subagent_compat: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -1933,6 +1936,7 @@ impl BackendSettings {
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
                 strip_responses_output_encrypted_content: false,
+                subagent_compat: false,
                 disable_tool_search: false,
                 pure_api_image_generation: false,
                 auto_review_model: String::new(),
@@ -2012,6 +2016,7 @@ impl BackendSettings {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
+            subagent_compat: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -2088,6 +2093,7 @@ impl BackendSettings {
             || self.active_relay_profile().enables_pure_api_image_generation()
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
+        || self.active_relay_profile().subagent_compat
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -3924,6 +3930,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
+    "subagentCompat",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",
@@ -6565,6 +6572,7 @@ experimental_bearer_token = "sk-existing""#
             active_relay_id: "on".to_string(),
             relay_profiles: vec![RelayProfile {
                 strip_responses_output_encrypted_content: false,
+                subagent_compat: false,
                 ..enabled
             }],
             ..BackendSettings::default()

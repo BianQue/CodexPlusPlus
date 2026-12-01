@@ -1268,6 +1268,8 @@ export const EN_PLAIN: Record<string, string> = {
   "仅当目标上游接受当前账号的加密历史时启用。混合推理只发送可识别的加密信封；占位或无效密文会明确报错。本地记录不变。": "Enable only when the upstream accepts encrypted history for this account. Mixed reasoning sends only recognized encrypted envelopes; placeholders fail explicitly. Local history is unchanged.",
   "移除请求里的托管生图工具（image_generation）": "Remove the hosted image tool (image_generation) from requests",
   "不发送 output.encrypted_content（上游不支持时开启）": "Do not send output.encrypted_content (enable when the upstream does not support it)",
+  "子代理兼容": "Subagent compatibility",
+  "当 Responses 上游无法读取子代理任务时，将可识别的明文任务转换为普通消息。": "Convert recognized plaintext tasks to regular messages for Responses providers that cannot read subagent assignments.",
   "不发送 tool_search（上游不支持时开启）": "Do not send tool_search (enable when the upstream does not support it)",
   "纯 API 启用 Codex 原生生图（实验）": "Native Codex image generation for Pure API (experimental)",
   "Codex 默认只在登录 ChatGPT 时注册 image_gen 工具。开启后 Codex++ 在 config.toml 里写入占位请求头让 Codex 注册该工具，生图请求经本地代理发给本供应商的 /images/generations、/images/edits，占位头不会发往上游。上游需支持 OpenAI 图片接口；依赖 Codex 内部判据，Codex 更新后可能失效。默认关闭。": "Codex only registers the image_gen tool when signed in to ChatGPT. When enabled, Codex++ writes a placeholder request header into config.toml so Codex registers the tool; image requests go through the local proxy to this provider's /images/generations and /images/edits, and the placeholder header is never sent upstream. The upstream must support the OpenAI Images API. This relies on Codex internals and may stop working after a Codex update. Off by default.",

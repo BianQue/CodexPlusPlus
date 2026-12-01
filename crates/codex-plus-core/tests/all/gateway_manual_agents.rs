@@ -36,6 +36,7 @@ fn provider(name: &str, models: &str) -> ProviderInput {
         disable_tool_search: None,
         custom_headers: None,
         strip_responses_output_encrypted_content: None,
+        subagent_compat: None,
     }
 }
 
