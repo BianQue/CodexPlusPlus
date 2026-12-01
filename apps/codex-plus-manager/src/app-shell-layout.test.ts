@@ -34,9 +34,12 @@ test("本地服务在主侧栏只占一个入口，页内两个页签（服务�
   assert.doesNotMatch(sidebar, /className=\{`cx-side-card[^`]*`\} data-tour="hub"/);
   // 主侧栏没有本地服务（原聚合网关）一组。
   assert.doesNotMatch(sidebar, /data-group="gateway"|const gatewayEntries/);
-  // 一个「本地服务」入口，两个页签（服务与接入、路由）都算选中；服务设置已并入「服务与接入」，不再单辟供应商或设置页。
-  assert.match(sidebar, /\{ key: "localService", route: "gateway", label: t\("本地服务"\), icon: Waypoints, match: \["hub", "gatewaySettings", \.\.\.localServiceRoutes\] \}/);
+  // 总览独立在主侧栏「首页」下面；「本地服务」保留一个入口、页内两个页签（服务与接入、路由），两者互不抢选中态。
+  assert.match(sidebar, /\{ key: "hub", route: "hub", label: t\("总览"\), icon: LayoutDashboard, match: \["hub"\] \}/);
+  assert.ok(sidebar.indexOf('key: "home"') < sidebar.indexOf('key: "hub"') && sidebar.indexOf('key: "hub"') < sidebar.indexOf('key: "customize"'));
+  assert.match(sidebar, /\{ key: "localService", route: "gateway", label: t\("本地服务"\), icon: Waypoints, match: \["gatewaySettings", \.\.\.localServiceRoutes\] \}/);
   assert.match(text, /export const localServiceRoutes: Route\[\] = \["gateway", "gatewayRouting"\];/);
+  assert.match(text, /export const isLocalServiceRoute = \(route: Route\) => route === "gatewaySettings" \|\| localServiceRoutes\.includes\(route\);/);
   assert.match(functionSource("App"), /isLocalServiceRoute\(route\) \? <LocalServiceTabs onChange=\{\(next\) => void navigate\(next\)\} value=\{route\} \/> : null/);
   // 旧深链跳到 gatewayProviders 时直接导向对应 Agent 的供应商页，不再进独立共享供应商页。
   assert.match(functionSource("App"), /if \(target === "gatewayProviders"\) \{/);
@@ -98,7 +101,7 @@ test("Agent 一行一个始终可见（与设计图一致）；点开 Agent 后�
   assert.doesNotMatch(text, /id: "overview"/);
   for (const id of ["providers", "enhance"]) assert.match(sections, new RegExp(`id: "${id}"`));
   assert.doesNotMatch(sections, /"agentSettings"|"relayEnvironment"/);
-  assert.match(text, /const settingsModeRoutes = new Set<Route>\(\["settings", "agentSettings", "agentCache", "computerUse", "agentCollaboration"\]\);/);
+  assert.match(text, /const settingsModeRoutes = new Set<Route>\(\["settings", "agentSettings", "agentCache", "agentCollaboration"\]\);/);
   assert.doesNotMatch(text, /key: "codexConnection"|key: "legacyProxy"|key: "legacyRelay"/);
   assert.match(text, /id: "relay", get label\(\) \{ return t\("连接与供应商"\); \}/);
   // 内容区顶部不再画 Agent 页签。
@@ -204,7 +207,7 @@ test("请求日志、会话、MCP、Skills 拎成「全局管理」，管理所�
   // 万物皆拓展按 Agent 拆开（Codex 的 userScripts、Claude Desktop 的 claudeExtensions），不在全局管理里。
   assert.match(text, /id: "userScripts", get label\(\) \{ return t\("万物皆拓展"\); \}/);
   // 「用量」入口在全局管理里：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
-  assert.match(text, /const managementNavigationRoutes: Route\[\] = \["gatewayUsage", "sessions", "context", "skills"\]/);
+  assert.match(text, /const managementNavigationRoutes: Route\[\] = \["gatewayUsage", "sessions", "context", "skills", "computerUse"\]/);
   assert.match(text, /const navAliasRoute: Partial<Record<Route, Route>> = \{ requestLog: "gatewayUsage" \};/);
   for (const id of ["requestLog", "sessions", "context", "skills"]) {
     const line = text.split("\n").find((row) => row.includes(`{ id: "${id}",`));
@@ -213,7 +216,7 @@ test("请求日志、会话、MCP、Skills 拎成「全局管理」，管理所�
   }
   const sections = text.slice(text.indexOf("const navigationSections"), text.indexOf("const globalNavigationRoutes"));
   assert.doesNotMatch(sections, /"requestLog"|"sessions"|"context"|"skills"/);
-  // 侧栏第一组：首页、MCP 与 Skills（两个胶囊）、会话、用量、本地服务；万物皆拓展不在侧栏，在各 Agent 的页签里。
+  // 侧栏第一组：首页、MCP 与 Skills（两个胶囊）、Computer Use（仅 macOS）、会话、用量、本地服务；万物皆拓展不在侧栏，在各 Agent 的页签里。
   const sidebar = functionSource("AppSidebar");
   assert.doesNotMatch(sidebar, /key: "extensions"|route: "userScripts"/);
   assert.match(sidebar, /\{ key: "customize", route: "context", label: t\("MCP 与 Skills"\), icon: Network, match: customizeRoutes, tour: "management" \}/, "导览的「全局管理」一步指到 MCP 与 Skills");
@@ -402,21 +405,28 @@ test("导入供应商弹窗：只有文字那块占满宽度，头像（也是 s
   assert.match(css, /\.gw-import-item > \.gw-avatar \{[^}]*flex: none/);
 });
 
-test("代理设置按归属拆开：本地服务移到网关设置（新旧共用），旧版页只留旧版专用的两项", () => {
+test("代理设置按归属拆开：本地服务与请求避震移到网关设置（新旧共用），旧版页只留旧版专用的两项", () => {
   // 旧版代理设置不再是单独的路由，旧 id 打开「连接与供应商」并展开「高级」。
   assert.doesNotMatch(text, /id: "relayEnvironment", get label/);
   const shared = functionSource("SharedServiceSettings");
-  // 只有本地服务一节；标题悬停说明新旧共用。
+  // 本地服务一节；标题悬停说明新旧共用。
   assert.match(shared, /t\("本地服务"\)/);
   assert.match(shared, /t\("本地服务和旧版本地协议代理共用这些设置"\)/);
   assert.match(shared, /<CxSection /);
   assert.match(shared, /helperMaxRequestBodyMib/);
+  // 「请求避震」（#3336 恢复，默认关闭）单独一节，放在本地服务选项下面；说明里写清与 Codex 原生重试的分工。
+  const retry = functionSource("RequestRetrySettings");
+  assert.match(retry, /<CxSection title=\{<span title=\{t\("本地服务和旧版本地协议代理共用这些设置"\)\}>\{t\("请求避震"\)\}<\/span>\}>/);
+  assert.match(retry, /protocolProxyAutoRetry: !retry/);
+  assert.match(retry, /request_max_retries \/ stream_max_retries/);
+  assert.match(retry, /protocolProxyAutoRetryStatusCodes/);
+  assert.match(functionSource("App"), /extraSections=\{\s*<Suspense fallback=\{null\}>\s*<RequestRetrySettings form=\{settingsForm\} onFormChange=\{setSettingsForm\} \/>/);
   const legacy = functionSource("ProxySettingsScreen");
-  assert.doesNotMatch(legacy, /helperMaxRequestBodyMib/);
+  assert.doesNotMatch(legacy, /helperMaxRequestBodyMib|protocolProxyAutoRetryMaxAttempts/);
   assert.match(legacy, /const takenOverByGateway = form\.activeRelayId === CODEX_GATEWAY_RELAY_ID;/);
   assert.match(legacy, /t\("目录外模型映射（旧版）"\)/);
   // 跳去网关设置的那一行没用，删掉；环境检测全部正常时只占一行。
-  assert.doesNotMatch(legacy, /onOpenGatewaySettings/);
+  assert.doesNotMatch(legacy, /本地服务与请求避震|onOpenGatewaySettings/);
   const env = functionSource("RelayEnvironmentScreen");
   assert.match(env, /const failed = result \? checks\.filter\(\(check\) => !check\.passed\) : \[\];/);
   assert.match(env, /\{failed\.map\(\(check\) => \(/);
@@ -639,13 +649,19 @@ test("「关于」并进「设置」：侧栏底部只留齿轮，设置模式�
   for (const id of ids) assert.match(sections, new RegExp(`id="${id}"`));
 });
 
-test("Computer Use 工作原理图与网关总览同一套三列拓扑", () => {
+test("Computer Use 的客户端列表同「本地服务」的 Agent 列表：已接入 / 未接入两节，每行图标 + 开关，不再画三列拓扑", () => {
   const page = readSource("./ComputerUsePage.tsx");
-  assert.match(page, /<HubTopology links=\{links\}>/);
-  assert.match(page, /data-node="cu-core"/);
-  assert.match(page, /data-node=\{`cu-client:\$\{id\}`\}/);
-  const hub = readSource("./HubOverview.tsx");
-  assert.match(hub, /export function HubTopology\(/);
+  assert.doesNotMatch(page, /HubTopology|data-node="cu-core"/);
+  assert.match(page, /count=\{connectedClients\.length\} title=\{t\("已接入"\)\}/);
+  assert.match(page, /className="cx-section-toggle" onClick=\{\(\) => setOthersOpen\(!othersShown\)\}/);
+  // 一个都没接入时「未接入」直接展开。
+  assert.match(page, /const othersShown = othersOpen \?\? connectedClients\.length === 0;/);
+  // 每行：客户端图标、配置路径，右侧开关接入 / 移除；自定义目录的添加行在「未接入」末尾。
+  assert.match(page, /icon=\{<AgentGlyph agent=\{cuAgentIcon\[kind\]\} \/>\}/);
+  assert.match(page, /onToggle=\{\(\) => void mutateTarget\(id, registered \? "uninstall" : "install"\)\}/);
+  assert.match(page, /\{othersShown \? <CxCard>\{otherClients\.map\(renderClient\)\}\{renderCustomAdd\(\)\}<\/CxCard> : null\}/);
+  // 配置路径不再在「高级」里把客户端再列一遍。
+  assert.doesNotMatch(page, /配置路径与自定义目录/);
 });
 
 test("启动引导是挂在应用顶层的两步向导，进度卡投到侧栏；导览单独打开，旧用户可从设置重开", () => {
@@ -917,7 +933,7 @@ test("Claude 的「供应商」页和 Codex 的「连接与供应商」同一副
   // 统一供应商列表（和 Codex 页一致）：去掉旧协议分页，Claude Code 有「聚合 / 直连」模式切换 + 底部折叠仅支持聚合的条目。
   assert.doesNotMatch(list, /<CxFilters/);
   assert.match(claude, /<ConnectionModeSwitch[\s\S]*?label=\{t\("Claude Code 的连接方式"\)\}/);
-  assert.match(claude, /const primaryPool = mode === "direct" \? pool\.filter\(directCapable\) : pool;/);
+  assert.match(claude, /const primaryPool = mode === "direct"\s*\? enabledProvidersFirst\(pool\.filter\(directCapable\),[\s\S]*?\n\s*: pool;/);
   assert.match(claude, /const foldedPool = mode === "direct" \? pool\.filter\(\(entry\) => !directCapable\(entry\)\) : \[\];/);
   assert.match(list, /\{0\} 家仅支持聚合模式/);
   // 「模型组」独立分组（对应 Codex 的模型组）：三点菜单设为当前 Agent 的默认模型。
@@ -927,7 +943,7 @@ test("Claude 的「供应商」页和 Codex 的「连接与供应商」同一副
   // 开关只改当前 Agent 自己的排除名单（Claude Code 和 Claude Desktop 互不影响），不再走 save_gateway_binding。
   assert.match(claude, /run\(`exclude:\$\{providerId\}`, "set_gateway_pool_member", \{ agents: \[agentId\], id: providerId, used \}/);
   assert.doesNotMatch(claude, /poolExcludeToggle/);
-  assert.match(claude, /const on = enabled && !exclude\.includes\(entry\.id\);/);
+  assert.match(claude, /const on = poolProviderOn\(entry, exclude\);/);
   assert.match(readSource("../src-tauri/src/lib.rs"), /gateway_commands::set_gateway_pool_member,/);
 });
 

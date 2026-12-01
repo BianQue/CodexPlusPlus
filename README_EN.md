@@ -32,6 +32,7 @@ There is also session management, Codex UI enhancements, Claude Desktop enhancem
 Download the latest installer from [GitHub Releases](https://github.com/BigPizzaV3/CodexPlusPlus/releases):
 
 - Windows: `CodexPlusPlus-*-windows-x64-setup.exe`
+- Windows on ARM (from 2.9.1): `CodexPlusPlus-*-windows-arm64-setup.exe`
 - macOS Intel and Apple Silicon: `CodexPlusPlus-*-macos-universal.dmg`
 
 After installation, one `Codex++` entry is available. Double-click it to open the window, then:
@@ -60,7 +61,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 
 | Agent | What Codex++ does |
 | --- | --- |
-| **Codex desktop** | Providers in Aggregate (through the local service) or Direct mode, protocol conversion, session management, UI enhancements, Codex plugins, multi-launch, extensions, and the Agent pet |
+| **Codex desktop** | Providers in Aggregate (through the local service) or Direct mode, protocol conversion, request shock absorption (off by default), session management, UI enhancements, Codex plugins, multi-launch, extensions, and the Agent pet |
 | **Claude Code** | In Aggregate mode, providers of any protocol through the local service (Anthropic requests are converted to Chat / Responses / Gemini); in Direct mode, Anthropic-protocol providers are written straight into its own settings; Computer Use connection |
 | **Claude Desktop** | Always through the local service; full-feature mode (Chinese UI, dictation, Cowork), a patched copy, extensions, and Computer Use connection |
 | **Grok CLI** | Connected under **Local service → Service & Agents**, including SuperGrok subscriptions |

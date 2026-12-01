@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::activity::{self, ActivitySnapshot};
 use codex_plus_core::gateway::agents::editor::{self, ConfigSnapshot, ConfigView};
-use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, ProviderInput};
+use codex_plus_core::gateway::apply::{
+    self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput,
+};
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
@@ -102,6 +104,8 @@ pub struct GatewayPoolEntry {
     pub linked_codex_relay: Option<String>,
     /// 这家的全部 Key / 登录账号（打码），各自的设置和额度。
     pub credentials: Vec<codex_plus_core::gateway::credentials::CredentialView>,
+    /// 标出计费探测所用的当前 Key，列表只展示对应的打码值。
+    pub active_key_id: String,
     /// 这家实际用的分法；`rotation_set` 为 false 时是跟着全局的 Key 策略。
     pub rotation: codex_plus_core::gateway::store::CredentialRotation,
     pub rotation_set: bool,
@@ -313,6 +317,7 @@ fn pool_entry(
         owner: None,
         linked_codex_relay: None,
         credentials: Vec::new(),
+        active_key_id: relay.active_api_key_id.clone(),
         rotation: Default::default(),
         rotation_set: false,
     }
@@ -931,6 +936,45 @@ fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
     apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
+}
+
+fn notify_codex_model_catalog_changed() {
+    tauri::async_runtime::spawn(async {
+        let instances = crate::commands::list_codex_multi_instances().await;
+        if instances.status != "ok" {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "gateway.catalog_notification_failed",
+                serde_json::json!({ "message": instances.message }),
+            );
+            return;
+        }
+        for instance in instances.payload.instances.into_iter().filter(|instance| instance.running) {
+            tauri::async_runtime::spawn(async move {
+                let port = instance.debug_port;
+                let notify = async {
+                    for target in codex_plus_core::cdp::list_targets(port).await? {
+                        if !matches!(codex_plus_core::cdp::extension_cdp_kind(&target), Some("main" | "quick-chat")) {
+                            continue;
+                        }
+                        let url = target.web_socket_debugger_url.as_deref().expect("injectable target");
+                        codex_plus_core::cdp::validate_cdp_websocket_url(url, port)?;
+                        codex_plus_core::bridge::evaluate_script(
+                            url,
+                            "void window.__codexPlusModelCatalogRuntime?.refresh?.()",
+                        ).await?;
+                    }
+                    anyhow::Ok(())
+                };
+                let result = tokio::time::timeout(Duration::from_secs(3), notify).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "gateway.catalog_notification_failed",
+                        serde_json::json!({ "debugPort": port, "message": format!("{result:?}") }),
+                    );
+                }
+            });
+        }
+    });
 }
 
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
@@ -1586,6 +1630,38 @@ pub fn save_gateway_auto_group(
 }
 
 #[tauri::command]
+pub fn save_gateway_auto_group_settings(
+    model: String,
+    settings: apply::AutoGroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组已保存。",
+        "自动组更新未完全完成",
+        refresh_group_agents(apply::save_auto_group_settings(
+            &GatewayStore::default(),
+            &model,
+            &settings,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_auto_group_members(
+    model: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_auto_group_members(
+            &GatewayStore::default(),
+            &model,
+            &models,
+        )),
+    )
+}
+
+#[tauri::command]
 pub fn set_gateway_auto_group_enabled(
     model: String,
     enabled: bool,
@@ -1926,6 +2002,7 @@ pub fn save_gateway_provider_windows(
         .and_then(|saved| {
             apply::refresh_enabled(&context())
                 .context("窗口已保存，但刷新 Agent 配置失败")?;
+            notify_codex_model_catalog_changed();
             Ok(saved)
         });
     respond(
@@ -2007,6 +2084,7 @@ pub fn apply_gateway_provider_windows_sync(
         .and_then(|saved| {
             apply::refresh_enabled(&context())
                 .context("窗口已同步，但刷新 Agent 配置失败")?;
+            notify_codex_model_catalog_changed();
             Ok(saved)
         });
     let message = match &result {
@@ -2612,6 +2690,36 @@ pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayl
         "模型组已保存。",
         "模型组更新未完全完成",
         refresh_group_agents(apply::save_group(&GatewayStore::default(), &group)),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_group_settings(
+    settings: GroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "模型组已保存。",
+        "模型组更新未完全完成",
+        refresh_group_agents(apply::save_group_settings(
+            &GatewayStore::default(),
+            &settings,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_group_members(
+    id: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_group_members(
+            &GatewayStore::default(),
+            &id,
+            &models,
+        )),
     )
 }
 
@@ -3496,14 +3604,7 @@ pub async fn login_gateway_chatgpt(
             Ok(gateway
                 .providers
                 .iter_mut()
-                .find(|provider| {
-                    provider.source != "native:external"
-                    && !codex_plus_core::official_login::is_native_owned_login(&provider.relay)
-                    && accounts::same_chatgpt_login(
-                        &provider.relay.auth_contents,
-                        &account.auth_contents,
-                    )
-                })
+                .find(|provider| accounts::refreshes_chatgpt_login(provider, &account.auth_contents))
                 .map(|provider| {
                     provider.relay.auth_contents = account.auth_contents.clone();
                     provider.relay.name.clone()
@@ -3954,6 +4055,39 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
             "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway())),
+            "probe_provider_row_billing" => {
+                let id: String = arg(&args, "id")?;
+                let direct: bool = arg(&args, "direct")?;
+                let mut value = if direct {
+                    let profile = SettingsStore::default().load().ok()
+                        .and_then(|settings| settings.relay_profiles.into_iter().find(|profile| profile.id == id))
+                        .ok_or_else(|| "供应商不存在".to_string())?;
+                    to_value(tauri::async_runtime::block_on(crate::commands::probe_relay_billing(profile)))
+                } else {
+                    to_value(tauri::async_runtime::block_on(probe_gateway_provider_billing(id)))
+                };
+                if let Some(fields) = value.as_object_mut() {
+                    fields.retain(|key, _| matches!(key.as_str(), "status" | "platform" | "rate" | "usage" | "outcome"));
+                }
+                value
+            }
+            "load_gateway_balances" => {
+                let mut value = to_value(tauri::async_runtime::block_on(load_gateway_balances()));
+                if let Some(balances) = value.get_mut("balances").and_then(serde_json::Value::as_array_mut) {
+                    for balance in balances {
+                        if let Some(fields) = balance.as_object_mut() {
+                            fields.retain(|key, _| matches!(key.as_str(), "providerId" | "amount" | "currency"));
+                        }
+                    }
+                }
+                value
+            }
+            "refresh_gateway_reset_credits" => {
+                let value = to_value(tauri::async_runtime::block_on(
+                    refresh_gateway_reset_credits(arg(&args, "id")?),
+                ));
+                serde_json::json!({ "status": value["status"] })
+            }
             "create_gateway_provider" => to_value(create_gateway_provider(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
@@ -3961,6 +4095,9 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "owner")?,
             )),
             "update_gateway_provider" => to_value(update_gateway_provider(arg(&args, "id")?, arg(&args, "input")?)),
+            "save_gateway_provider_windows" => to_value(save_gateway_provider_windows(
+                arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
+            )),
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))

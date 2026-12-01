@@ -5,6 +5,7 @@ import {
   GitBranch,
   LifeBuoy,
   Layers3,
+  LayoutDashboard,
   Languages,
   House,
   List,
@@ -31,6 +32,7 @@ import {
 import type { GatewayTab } from "./GatewayPage";
 import { agentTabGroups, agentTarget } from "./page-groups";
 import type { RouteAlias } from "./route-aliases";
+import { normalizeHiddenSidebarAgents, resolveVisibleActiveTool } from "./sidebar-agents";
 import { t } from "@/i18n";
 
 /** 左侧 Agent 切换栏的工具标识。后端 `list_tools` 返回同名字符串。 */
@@ -87,10 +89,9 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "computerUse", get label() { return t("Computer Use"); }, icon: MousePointerClick },
   // 远程控制：在浏览器或手机上操控 Codex 的会话。和「微信连接」同是「在手机上用 Codex」，挂在侧栏 Codex 下面、紧跟微信连接。
   { id: "remoteControl", get label() { return t("远程控制"); }, icon: Smartphone, tool: "codex" },
-  // 本地服务（原「聚合网关」）：Codex++ 的后台能力，侧栏只有一个「本地服务」入口，
-  // 页内两个页签（服务与接入、路由，见 localServiceRoutes）；供应商统一在各 Agent 自己的页面管理，服务设置已并入「服务与接入」。
-  // `gatewayProviders` / `gatewaySettings` / `hub` 路由 id 仍保留在表里以兼容拓展与旧深链。
-  { id: "hub", get label() { return t("本地服务总览"); }, icon: Waypoints },
+  // 总览独立在主侧栏入口（实时拓扑与最近请求）；本地服务页内保留两个页签（服务与接入、路由，见 localServiceRoutes）。
+  // 供应商统一在各 Agent 自己的页面管理，服务设置已并入「服务与接入」；`gatewayProviders` / `gatewaySettings` 仍保留以兼容拓展与旧深链。
+  { id: "hub", get label() { return t("本地服务总览"); }, icon: LayoutDashboard },
   { id: "gatewayProviders", get label() { return t("共享供应商"); }, icon: Server },
   { id: "gateway", get label() { return t("服务与接入"); }, icon: Plug },
   { id: "gatewayRouting", get label() { return t("路由"); }, icon: Split },
@@ -126,14 +127,14 @@ export const lastAgentRoute = new Map<string, Route>();
 /**
  * 与具体 Agent 无关的应用级页面：网关、工具、关于、整体设置。打开它们时侧栏里没有 Agent 处于选中态。
  * Computer Use 同时接入 Claude Code / Claude Desktop / DSH 等多个客户端，不属于任何一个 Agent，
- * 所以和 Agent 协作一样放在「工具」里，而不是重复出现在每个 Agent 的「扩展」分组里。
+ * 所以和「MCP 与 Skills」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
  */
 export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "computerUse", "agentCollaboration", "agentCache", "settings"];
 /** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
-/** ⌘K「全局管理」分组：用量、会话、MCP、Skills。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
-export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills"];
+/** ⌘K「全局管理」分组：用量、会话、MCP、Skills、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
+export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "computerUse"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
 export const navAliasRoute: Partial<Record<Route, Route>> = { requestLog: "gatewayUsage" };
 /** 网关的各个页签由侧栏直接选中，页内不再显示标签条。 */
@@ -181,16 +182,23 @@ export function expandSidebarTools<T extends { id: string; name: string }>(tools
  * 在「Agent 接入」里管理；请求日志、MCP 等跨 Agent 的页面照常支持它。
  */
 export const hiddenSidebarTools = new Set<string>(["grok"]);
-/** 上次停在被隐藏的工具上时回到 Codex，免得侧栏没有任何 Agent 处于选中态。 */
-export const visibleActiveTool = (toolId: string | null | undefined) =>
-  toolId && !hiddenSidebarTools.has(toolId) ? toolId : "codex";
+/** 上次停在被隐藏的工具上时回到第一个可见的 Agent（默认 Codex），免得侧栏没有任何 Agent 处于选中态。 */
+export const visibleActiveTool = (toolId: string | null | undefined, hiddenAgents?: readonly string[] | null) =>
+  resolveVisibleActiveTool(toolId, hiddenSidebarTools, hiddenAgents);
+/** 退出设置模式时检查目标路由是否属于已被用户隐藏的 Agent；是则回退到首页。 */
+export function safeReturnRoute(target: Route, hiddenAgents: readonly string[] | null | undefined): Route {
+  const owner = routeTool(target);
+  if (!owner) return target;
+  const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
+  return userHidden.has(owner) ? "home" : target;
+}
 export const agentEntryRoute = (toolId: ToolId) => agentTarget(agentRoutes(toolId), lastAgentRoute.get(toolId), agentHomeRoute[toolId] ?? "relay");
 
 /** 进入设置模式的路由：侧栏切成设置目录。 */
-export const settingsModeRoutes = new Set<Route>(["settings", "agentSettings", "agentCache", "computerUse", "agentCollaboration"]);
-/** 「本地服务」一页的两个页签（服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的总览与设置路由也算这一页。 */
+export const settingsModeRoutes = new Set<Route>(["settings", "agentSettings", "agentCache", "agentCollaboration"]);
+/** 「本地服务」一页的两个页签（服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的设置路由也算这一页。 */
 export const localServiceRoutes: Route[] = ["gateway", "gatewayRouting"];
-export const isLocalServiceRoute = (route: Route) => route === "hub" || route === "gatewaySettings" || localServiceRoutes.includes(route);
+export const isLocalServiceRoute = (route: Route) => route === "gatewaySettings" || localServiceRoutes.includes(route);
 /** 「MCP 与 Skills」一页：两个胶囊切换。万物皆拓展在各 Agent 的页签里，不放在这里。 */
 export const customizeRoutes: Route[] = ["context", "skills"];
 

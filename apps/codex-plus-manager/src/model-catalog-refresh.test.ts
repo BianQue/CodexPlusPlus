@@ -19,6 +19,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
   };
   const pending: Array<{ resolve: (value: any) => void; reject: (error: Error) => void }> = [];
   const invalidated: any[] = [];
+  const events: string[] = [];
   const diagnostics: Array<{ event: string; detail: any }> = [];
   const timers: Array<() => void> = sharedWindow.testTimers ||= [];
   const listeners: Map<string, Array<(event: any) => void>> = sharedWindow.testListeners ||= new Map();
@@ -41,6 +42,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       ? settings.relayProfiles.find((entry: any) => entry.id === settings.activeRelayId) : null,
     codexServiceTierModelFromValue: (value: any) => value,
     renderCodexPlusMenu: () => {}, scheduleCodexModelWhitelistRefresh: () => {},
+    codexPlusEmitExtensionEvent: (event: string) => events.push(event),
     sendCodexPlusDiagnostic: (event: string, detail: any) => diagnostics.push({ event, detail }),
     uniqueValues: (values: any[]) => [...new Set(values.filter(value => typeof value === "string" && value.trim()))],
     readCodexAppServerPreparation: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
@@ -64,7 +66,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       installStatsig: patchStatsigModelWhitelist,
       catalog: () => codexModelCatalog }; })()`, context);
   return {
-    api, pending, invalidated, diagnostics, timers, window: sharedWindow, settings: () => settings,
+    api, pending, invalidated, diagnostics, timers, events, window: sharedWindow, settings: () => settings,
     emit: (type: string, event: any) => listeners.get(type)?.forEach(callback => callback(event)),
     tick: (ms: number) => { now += ms; },
     update: (next: any) => {
@@ -81,6 +83,25 @@ const catalog = (models: string[], metadata = {}) => ({
   sources: [{ id: "relay-profile:gateway", type: "relay_profile_model_list" }],
 });
 const settle = async () => { for (let index = 0; index < 15; index++) await Promise.resolve(); };
+
+it("refreshes on native model selection and uses the current runtime after reinjection", async () => {
+  const previous = runtime();
+  const current = runtime(previous.window);
+  await load(current, ["a/sol"]);
+  current.emit("click", { target: { closest: () => null } });
+  assert.equal(current.pending.length, 0);
+  current.emit("click", { target: { closest: (selector: string) => {
+    assert.equal(selector, '[data-model-picker-view] [role="menuitemradio"]');
+    return {};
+  } } });
+  assert.equal(previous.pending.length, 0);
+  assert.equal(current.pending.length, 1);
+  current.pending.shift()!.resolve(catalog(["b/terra"]));
+  await settle();
+  assert.deepEqual(Array.from(current.api.catalog().models), ["b/terra"]);
+  assert.equal(current.invalidated.length, 2);
+});
+
 async function load(r: ReturnType<typeof runtime>, models: string[], metadata = {}) {
   const request = r.api.load(true);
   r.pending.shift()!.resolve(catalog(models, metadata));
@@ -185,6 +206,7 @@ it("catalog fingerprint changes bypass cache and invalidate only local model que
   assert.deepEqual(value.models.map(entry => entry.model), ["a/sol", "group/coding"]);
   assert.equal(value.defaultModel, "a/sol");
   assert.deepEqual(JSON.parse(JSON.stringify(r.invalidated)), [["models", "local"], ["models", "local"]]);
+  assert.deepEqual(r.events, ["sessionContext/changed", "sessionContext/changed"]);
   r.update({ ...r.settings(), codexAppTypingEffects: true });
   assert.equal(r.pending.length, 0);
 });
@@ -287,6 +309,24 @@ it("late responses and reinjection cannot overwrite the current configuration", 
   previous.resolve(catalog(["a/obsolete"]));
   await inFlight;
   assert.equal(next.api.catalog().model, "a/current");
+});
+
+it("a send preparation joins a newer settings refresh instead of using the old snapshot", async () => {
+  const r = runtime();
+  const initial = r.api.load();
+  r.pending.shift()!.resolve(catalog(["a/original"]));
+  await initial;
+
+  let finished = false;
+  const preparation = r.api.load(true).then((value: any) => { finished = true; return value; });
+  const obsolete = r.pending.shift()!;
+  r.update({ ...r.settings(), modelCatalogFingerprint: "catalog-2" });
+  const newest = r.pending.shift()!;
+  obsolete.resolve(catalog(["a/original"]));
+  await settle();
+  assert.equal(finished, false);
+  newest.resolve(catalog(["a/new"]));
+  assert.equal((await preparation).model, "a/new");
 });
 
 it("failed and missing catalogs retain a successful snapshot with ten-second backoff", async () => {

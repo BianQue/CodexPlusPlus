@@ -37,6 +37,7 @@ const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
 const DELAYED_REQUEST_MATCH_WINDOW_MS: i64 = 120_000;
 const MAX_NATIVE_RECEIPT_LINE: usize = 8192;
 const REQUEST_SUPPLIER_PROOF: &str = "request-log-recovered-supplier-only";
+const SESSION_PROVIDER_INFERENCE: &str = "session-context-inferred";
 
 fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Option<(u64, u64)>> {
     #[cfg(windows)]
@@ -721,7 +722,9 @@ impl RequestEvidenceCache {
                 && !e.context_conflicts.any()
                 && !e.count_uncertain
                 && !e.count_incomplete
-                && (e.delta.cached_known || e.native_response_id.is_some())
+                && (e.delta.cached_known
+                    || e.native_response_id.is_some()
+                    || unknown_provider(&e.provider))
         }) {
             let Some(session) = aliases.resolve(&event.session) else {
                 continue;
@@ -837,14 +840,25 @@ impl RequestEvidenceCache {
         );
         self.captured_id_check_failed = checked.is_err();
         self.captured_rejected = checked.unwrap_or_default();
-        self.attribute(events, names, aliases)
+        self.attribute_inner(events, names, aliases, Some(cache))
     }
 
+    #[cfg(test)]
     fn attribute(
         &mut self,
         events: &mut [UsageEvent],
         names: &mut BTreeMap<String, String>,
         aliases: &BTreeMap<String, String>,
+    ) -> Value {
+        self.attribute_inner(events, names, aliases, None)
+    }
+
+    fn attribute_inner(
+        &mut self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        aliases: &BTreeMap<String, String>,
+        cache: Option<&provider_cache::ProviderCache>,
     ) -> Value {
         let aliases = RequestSessionAliases::new(aliases);
         let cutoff = provider_cache::ProviderCache::since(
@@ -1070,6 +1084,7 @@ impl RequestEvidenceCache {
         let (mut delayed_events, mut delayed_tokens) = (0usize, 0u64);
         let (mut model_events, mut direct_conflicts) = (0usize, 0usize);
         let mut supplier_only = 0usize;
+        let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
         for (event, evidence) in events.iter_mut().zip(&event_keys) {
             // 请求日志没有轮次身份，不能把旧证明复用于拆分后的碰撞事件。
@@ -1086,6 +1101,84 @@ impl RequestEvidenceCache {
                 }
             }
             if !self.captured_id_check_failed
+                && unknown_provider(&event.provider)
+                && !event.inherited
+                && !event.count_uncertain
+                && !event.count_incomplete
+                && !self
+                    .verified
+                    .get(&event.id)
+                    .is_some_and(|saved| saved.rejected)
+                && let Some(cache) = cache
+                && let Some(native) = event.native_response_id.as_ref()
+                && let Some(at) = native.delayed_at
+                && !repeated_response_ids.contains(&*native.id)
+            {
+                use codex_plus_core::request_log::{
+                    FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+                };
+                // 回执已按同一文件和轮次配对，只在终态时间附近查这个响应 ID。
+                // 不把较早的请求加入常规计数匹配，也不重新记账。
+                let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+                let until = at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+                let proof = (|| -> anyhow::Result<Option<RequestEvidence>> {
+                    let captured = cache.captured_proxy(&event.session, since, until)?;
+                    if !captured.complete || captured.floor > since {
+                        return Ok(None);
+                    }
+                    let mut claims = captured
+                        .rows
+                        .into_iter()
+                        .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
+                    let Some(request) = claims.next() else {
+                        return Ok(None);
+                    };
+                    if !request.valid_capture()
+                        || !matches!(
+                            request.final_response_evidence.as_deref(),
+                            Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                        )
+                        || !request.usage.is_some_and(|usage| {
+                            usage.input_tokens == Some(event.delta.input_tokens)
+                                && usage.output_tokens == Some(event.delta.output_tokens)
+                                && (!event.delta.cached_known
+                                    || request.known_cached().is_none_or(|cached| {
+                                        cached == event.delta.cached_input_tokens
+                                    }))
+                        })
+                        || blocked.contains(&request.id)
+                        || claims.any(|other| request.merge_observation(&other).is_none())
+                        || self
+                            .records
+                            .iter()
+                            .chain(&requests)
+                            .filter(|row| {
+                                row.id == request.id
+                                    || row.final_response_id.as_deref() == Some(&*native.id)
+                            })
+                            .any(|row| request.merge_observation(row).is_none())
+                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(request))
+                })();
+                match proof {
+                    Ok(Some(request)) => {
+                        let name = names.entry(request.relay_id.clone()).or_default();
+                        if name.trim().is_empty() {
+                            *name = request.provider_name().to_owned();
+                        }
+                        event.provider = request.relay_id;
+                        event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+                        supplier_only += 1;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) => delayed_supplier_lookup_failed = true,
+                }
+            }
+            if !self.captured_id_check_failed
                 && !event.count_uncertain
                 && !event.count_incomplete
                 && !self
@@ -1096,7 +1189,10 @@ impl RequestEvidenceCache {
                     .captured_complete
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&event.id))
-                && let Some(native) = event.native_response_id.as_ref()
+                && let Some(native) = event
+                    .native_response_id
+                    .as_ref()
+                    .filter(|native| native.delayed_at.is_none())
                 && let Some(request) = supplier_requests.get(&*native.id)
                 && request.thread_id == event.session
                 && request.usage.is_some_and(|usage| {
@@ -1166,6 +1262,10 @@ impl RequestEvidenceCache {
                 let paired = !event.inherited
                     && request.thread_id == event.session
                     && terminal
+                    && event
+                        .native_response_id
+                        .as_ref()
+                        .is_some_and(|proof| proof.delayed_at.is_none())
                     && native_id.is_some()
                     && native_id == final_id
                     && request.valid_request_counts()
@@ -1377,11 +1477,155 @@ impl RequestEvidenceCache {
         }
         json!({"source":"request-log-exact","scope":"index","recoveredEvents":recovered,"recoveredTokens":tokens,
             "recoveredModelEvents":model_events,"directProviderConflicts":direct_conflicts,
-            "supplierOnlyEvents":supplier_only,
+            "supplierOnlyEvents":supplier_only,"delayedSupplierLookupFailed":delayed_supplier_lookup_failed,
             "delayedEvents":delayed_events,"delayedTokens":delayed_tokens,
             "strictWindowMs":REQUEST_MATCH_WINDOW_MS,"delayedWindowMs":DELAYED_REQUEST_MATCH_WINDOW_MS,
             "retainedEvents":retained,"conflictedEvents":self.verified.values().filter(|saved| saved.rejected).count(),
             "logReads":self.reads,"logBytesRead":self.bytes_read})
+    }
+
+    fn infer_providers(
+        &self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        aliases: &BTreeMap<String, String>,
+    ) -> usize {
+        if self.captured_id_check_failed {
+            return 0;
+        }
+        let aliases = RequestSessionAliases::new(aliases);
+        let mut sessions: HashMap<_, Vec<_>> = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut rejected = self.captured_rejected.clone();
+        let gateway_response_ids: HashSet<_> = self
+            .records
+            .iter()
+            .chain(self.verified.values().map(|saved| &saved.request))
+            .filter_map(|request| request.final_response_id.as_deref())
+            .collect();
+        let repeated_native_ids = {
+            let mut seen = HashSet::new();
+            events
+                .iter()
+                .filter_map(|event| event.native_response_id.as_ref().map(|proof| &*proof.id))
+                .filter(|id| !seen.insert(*id))
+                .map(str::to_owned)
+                .collect::<HashSet<_>>()
+        };
+        for request in &self.records {
+            if !seen.insert(&request.id) {
+                rejected.insert(request.id.clone());
+            }
+            if request.valid_capture()
+                && let Some(session) = aliases.resolve(&request.thread_id)
+            {
+                sessions.entry(session).or_default().push(request);
+            }
+        }
+        for requests in sessions.values_mut() {
+            requests.sort_unstable_by_key(|request| request.timestamp_ms);
+        }
+        let mut inferred = 0;
+        for event in events {
+            let terminal = event.native_response_id.as_ref().map(|proof| &*proof.id);
+            if !unknown_provider(&event.provider)
+                || terminal.is_some_and(|id| {
+                    gateway_response_ids.contains(id) || repeated_native_ids.contains(id)
+                })
+                || event.context_conflicts.any()
+                || event.count_uncertain
+                || event.count_incomplete
+                || event.count_pending
+                || self.collision_families.contains(&event.original_id)
+                || self
+                    .verified
+                    .get(&event.id)
+                    .is_some_and(|saved| saved.rejected)
+            {
+                continue;
+            }
+            let Some(requests) = aliases
+                .resolve(&event.session)
+                .and_then(|id| sessions.get(&id))
+            else {
+                continue;
+            };
+            let Ok(at) = DateTime::parse_from_rfc3339(&event.timestamp) else {
+                continue;
+            };
+            let at = at.timestamp_millis();
+            let pivot = requests.partition_point(|request| request.timestamp_ms < at);
+            // 优先比较邻近请求。没有邻近证据时仍可参考同一会话最接近的路由。
+            let radius = requests[pivot.saturating_sub(1)..(pivot + 1).min(requests.len())]
+                .iter()
+                .map(|request| request.timestamp_ms.abs_diff(at))
+                .min()
+                .unwrap()
+                .max(DELAYED_REQUEST_MATCH_WINDOW_MS as u64);
+            let lower = requests[..pivot]
+                .partition_point(|request| request.timestamp_ms.abs_diff(at) > radius);
+            let upper = pivot
+                + requests[pivot..]
+                    .partition_point(|request| request.timestamp_ms.abs_diff(at) <= radius);
+            let mut best = None;
+            let mut conflict = false;
+            for &request in &requests[lower..upper] {
+                let distance = request.timestamp_ms.abs_diff(at);
+                let model_matches = (!unknown_model(&event.model)
+                    || event.model.split_once('/').is_some_and(|(scope, name)| {
+                        scope.eq_ignore_ascii_case("group") && !name.is_empty()
+                    }))
+                    && (event.model == request.model || event.model == request.upstream_model);
+                let counts_match = request.usage.is_some_and(|usage| {
+                    usage.input_tokens == Some(event.delta.input_tokens)
+                        && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known
+                            || request
+                                .known_cached()
+                                .is_none_or(|cached| cached == event.delta.cached_input_tokens))
+                });
+                // 旧网关没有终态 ID 时，只用同会话中相符的邻近路由作推断。
+                if terminal.is_some()
+                    && (request.final_response_id.is_some()
+                        || distance > DELAYED_REQUEST_MATCH_WINDOW_MS as u64
+                        || !model_matches
+                        || !counts_match)
+                {
+                    continue;
+                }
+                let rank = (
+                    model_matches && counts_match,
+                    model_matches,
+                    counts_match,
+                    std::cmp::Reverse(distance),
+                );
+                let blocked = rejected.contains(&request.id);
+                match best {
+                    None => {
+                        best = Some((rank, request));
+                        conflict = blocked;
+                    }
+                    Some((previous, _)) if rank > previous => {
+                        best = Some((rank, request));
+                        conflict = blocked;
+                    }
+                    Some((previous, supplier)) if rank == previous => {
+                        conflict |= blocked || supplier.relay_id != request.relay_id;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, request)) = best.filter(|_| !conflict) {
+                event.provider.clone_from(&request.relay_id);
+                event.provider_source = Some(SESSION_PROVIDER_INFERENCE.to_owned());
+                let name = names.entry(event.provider.clone()).or_default();
+                if name.trim().is_empty() {
+                    *name = request.provider_name().to_owned();
+                }
+                inferred += 1;
+            }
+        }
+        inferred
     }
 }
 
@@ -1410,6 +1654,7 @@ struct LegacyIdentity {
 struct NativeResponseIdentity {
     id: Box<str>,
     full_counts: bool,
+    delayed_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1594,6 +1839,53 @@ impl UsageEvent {
             str::is_empty,
             &mut self.context_conflicts.turn,
         );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassificationEvidence {
+    None,
+    UpstreamExact,
+    RequestExact,
+    SupplierOnly,
+}
+
+impl ClassificationEvidence {
+    fn of(event: &UsageEvent) -> Self {
+        if event.context_conflicts.any() {
+            return Self::None;
+        }
+        match event.provider_source.as_deref() {
+            Some("upstream-exact-bidirectional") => Self::UpstreamExact,
+            Some("request-log-exact") => Self::RequestExact,
+            Some("upstream-counter-bidirectional-supplier-only") => Self::SupplierOnly,
+            _ => Self::None,
+        }
+    }
+
+    fn intersect(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::UpstreamExact, Self::RequestExact)
+            | (Self::RequestExact, Self::UpstreamExact) => Self::RequestExact,
+            (left, right) if left == right => left,
+            _ => Self::None,
+        }
+    }
+
+    fn write_to(self, row: &mut Value) {
+        match self {
+            Self::None => {}
+            Self::UpstreamExact => {
+                row["classificationEvidence"] = json!("upstream-exact-bidirectional");
+            }
+            Self::RequestExact => {
+                row["classificationEvidence"] = json!("request-log-exact");
+            }
+            Self::SupplierOnly => {
+                row["supplierClassificationEvidence"] =
+                    json!("upstream-counter-bidirectional-supplier-only");
+            }
+        }
     }
 }
 
@@ -2990,7 +3282,8 @@ impl Index {
             }
         }
         snapshot.provider_recovery["capturedProxyRequestsRead"] = json!(captured.0);
-        snapshot.provider_recovery["capturedProxyLimited"] = json!(captured.1);
+        snapshot.provider_recovery["capturedProxyLimited"] =
+            json!(captured.1 || snapshot.provider_recovery["delayedSupplierLookupFailed"] == true);
         snapshot.provider_recovery["nativeEndpoint"] = self.native_evidence.attribute(
             home,
             &mut snapshot.events,
@@ -3087,6 +3380,12 @@ impl Index {
             json!(native_writes.as_ref().map_or(0, |(written, _)| *written));
         snapshot.provider_recovery["cacheAvailable"] = json!(cache_available);
         snapshot.provider_recovery["cacheWrittenRecords"] = json!(writes.unwrap_or(0));
+        snapshot.provider_recovery["sessionInferredEvents"] =
+            json!(self.request_evidence.infer_providers(
+                &mut snapshot.events,
+                &mut snapshot.provider_names,
+                &snapshot.aliases,
+            ));
         snapshot.tools.sort_by(|a, b| {
             a.call
                 .timestamp
@@ -3900,11 +4199,16 @@ impl FileState {
                 (!inherited
                     && !count_uncertain
                     && time.timestamp_millis() >= at
-                    && time.timestamp_millis().saturating_sub(at) <= REQUEST_MATCH_WINDOW_MS
                     && compatible(total, receipt_total)
                     && compatible(delta, usage)
                     && last.is_some_and(|tokens| compatible(tokens, usage)))
-                .then_some(NativeResponseIdentity { id, full_counts })
+                .then_some(NativeResponseIdentity {
+                    id,
+                    full_counts,
+                    delayed_at: (time.timestamp_millis().saturating_sub(at)
+                        > REQUEST_MATCH_WINDOW_MS)
+                        .then_some(at),
+                })
             }),
             id,
             original_id: id,
@@ -4222,7 +4526,7 @@ impl Snapshot {
         }
     }
 
-    fn scoped_usage(&self, session: &str, query: &Query, bounds: Option<(i64, i64)>) -> Value {
+    fn scope_members<'a>(&'a self, session: &'a str) -> (&'a str, HashSet<String>) {
         let session = self
             .aliases
             .get(session)
@@ -4244,15 +4548,12 @@ impl Snapshot {
                 }
             }
         }
-        let mut ids: Vec<_> = sessions
-            .iter()
-            .filter(|id| id.as_str() != session)
-            .cloned()
-            .collect();
-        ids.sort();
-        if sessions.contains(session) {
-            ids.insert(0, session.to_owned());
-        }
+        (session, sessions)
+    }
+
+    fn scoped_usage(&self, session: &str, query: &Query, bounds: Option<(i64, i64)>) -> Value {
+        let (session, sessions) = self.scope_members(session);
+        let ids = ordered_scope_ids(session, &sessions);
         json!({"sessionId":session,"sessionIds":ids,"days":self.usage_days(query, bounds, Some(&sessions))})
     }
 
@@ -4268,13 +4569,13 @@ impl Snapshot {
         let mut days: BTreeMap<NaiveDate, Aggregate> = BTreeMap::new();
         let mut models: BTreeMap<(NaiveDate, String), Aggregate> = BTreeMap::new();
         let mut breakdowns: BTreeMap<
-            (NaiveDate, String, String, String, bool, bool),
+            (NaiveDate, String, String, String, bool, bool, bool),
             (Aggregate, Tokens),
         > = BTreeMap::new();
         let mut day_proofs = BTreeMap::<NaiveDate, Sha256>::new();
         let mut breakdown_proofs = BTreeMap::<
-            (NaiveDate, String, String, String, bool, bool),
-            (Sha256, bool, bool, bool),
+            (NaiveDate, String, String, String, bool, bool, bool),
+            (Sha256, ClassificationEvidence),
         >::new();
         let mut ordered_events: Vec<_> = self.events.iter().collect();
         ordered_events.sort_unstable_by_key(|event| event.id);
@@ -4317,6 +4618,7 @@ impl Snapshot {
                 },
                 event.context_conflicts.provider,
                 event.provider_source.as_deref() == Some(REQUEST_SUPPLIER_PROOF),
+                event.provider_source.as_deref() == Some(SESSION_PROVIDER_INFERENCE),
             );
             let (aggregate, priceable) = breakdowns.entry(key.clone()).or_default();
             aggregate.add(&record);
@@ -4324,19 +4626,12 @@ impl Snapshot {
                 priceable.add(event.delta);
             }
             event.update_membership_digest(day_proofs.entry(event.date).or_default());
-            let (digest, exact, request_proof, supplier_proof) = breakdown_proofs
+            let evidence = ClassificationEvidence::of(event);
+            let (digest, _) = breakdown_proofs
                 .entry(key)
-                .or_insert_with(|| (Sha256::new(), true, false, true));
+                .and_modify(|(_, shared)| *shared = shared.intersect(evidence))
+                .or_insert_with(|| (Sha256::new(), evidence));
             event.update_membership_digest(digest);
-            *exact &= !event.context_conflicts.any()
-                && matches!(
-                    event.provider_source.as_deref(),
-                    Some("upstream-exact-bidirectional" | "request-log-exact")
-                );
-            *request_proof |= event.provider_source.as_deref() == Some("request-log-exact");
-            *supplier_proof &= !event.context_conflicts.any()
-                && event.provider_source.as_deref()
-                    == Some("upstream-counter-bidirectional-supplier-only");
         }
         days.into_iter()
             .map(|(date, aggregate)| {
@@ -4359,10 +4654,18 @@ impl Snapshot {
                 row["breakdowns"] = json!(
                     breakdowns
                         .iter()
-                        .filter(|((day, _, _, _, _, _), _)| day == &date)
+                        .filter(|((day, _, _, _, _, _, _), _)| day == &date)
                         .map(
                             |(
-                                key @ (_, model, provider, role, provider_conflict, supplier_only),
+                                key @ (
+                                    _,
+                                    model,
+                                    provider,
+                                    role,
+                                    provider_conflict,
+                                    supplier_only,
+                                    provider_inferred,
+                                ),
                                 (aggregate, priceable),
                             )| {
                                 let mut row = aggregate.value();
@@ -4380,24 +4683,18 @@ impl Snapshot {
                                 if *provider_conflict {
                                     row["providerConflict"] = json!(true);
                                 }
-                                if let Some((digest, exact, request_proof, supplier_proof)) =
-                                    breakdown_proofs.get(key)
-                                {
+                                if *provider_inferred {
+                                    row["providerInferred"] = json!(true);
+                                    row["providerInferenceSource"] =
+                                        json!(SESSION_PROVIDER_INFERENCE);
+                                }
+                                if let Some((digest, evidence)) = breakdown_proofs.get(key) {
                                     row["membershipFingerprint"] =
                                         json!(format!("{:x}", digest.clone().finalize()));
-                                    if *exact {
-                                        row["classificationEvidence"] = json!(if *request_proof {
-                                            "request-log-exact"
-                                        } else {
-                                            "upstream-exact-bidirectional"
-                                        });
-                                    }
+                                    evidence.write_to(&mut row);
                                     if *supplier_only {
                                         row["supplierClassificationEvidence"] =
                                             json!(REQUEST_SUPPLIER_PROOF);
-                                    } else if *supplier_proof {
-                                        row["supplierClassificationEvidence"] =
-                                            json!("upstream-counter-bidirectional-supplier-only");
                                     }
                                 }
                                 row
@@ -4497,6 +4794,12 @@ impl Snapshot {
         }
         response
     }
+}
+
+fn ordered_scope_ids<'a>(session: &str, sessions: &'a HashSet<String>) -> Vec<&'a str> {
+    let mut ids: Vec<_> = sessions.iter().map(String::as_str).collect();
+    ids.sort_unstable_by(|a, b| (a != &session, a).cmp(&(b != &session, b)));
+    ids
 }
 
 #[cfg(test)]

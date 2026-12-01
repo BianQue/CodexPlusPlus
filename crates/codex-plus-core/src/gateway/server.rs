@@ -551,6 +551,7 @@ pub(crate) async fn open_responses_for_agent(
             user_agent,
             session_headers,
             live_request_id,
+            auto_retry: true,
             is_stream: false,
             upstream_path: if request_path.ends_with("/responses/compact") {
                 "/responses/compact"
@@ -570,6 +571,11 @@ pub(crate) async fn open_responses_for_agent(
             let mut merged = response.request_trace.take().unwrap_or_default();
             merged.model = trace.model;
             merged.attempts = trace.attempts.max(merged.attempts);
+            // 上游真正发出的时刻在网关这层记的，内层协议代理的痕迹里没有时，带过去：
+            // 否则 Codex（Responses）请求的日志详情里没有「转发前耗时」（#3318）。
+            if merged.attempt_started_at_ms.is_none() {
+                merged.attempt_started_at_ms = trace.attempt_started_at_ms;
+            }
             if merged.relay_id.is_empty() {
                 merged.relay_id = trace.relay_id;
                 merged.relay_name = trace.relay_name;
@@ -978,6 +984,8 @@ async fn handle_claude_messages(
                 client_identity: &[],
             },
             live_request_id: Some(live_request_id.as_str()),
+            // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
+            auto_retry: true,
             is_stream: wants_stream,
             upstream_path: "/responses",
             client: Some(&*stream),
