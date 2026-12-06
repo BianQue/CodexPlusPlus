@@ -143,23 +143,16 @@
 - `sync/vX.Y.Z`：同步上游的临时分支，合入集成分支后删除。
 - `feat/*`、`fix/*`：工作分支，从 `fork-integration` 拉出，做完 `--no-ff` 合回并删除。
 - `ci/windows-trae-release`：只放 CI 配置，永不合入。
+- `pr/*`：给上游提 PR 用的分支，只在用户明确要求时建，从最新 `origin/main` 拉出，不合回集成分支。
 
-### 同步上游（每次按顺序做）
+### 同步上游
 
-1. 抓取 `origin` 及 tag，本地 `main`、`fork/main` 快进到 `origin/main`。
-2. 从 `fork-integration` 拉 `sync/vX.Y.Z`，`git merge --no-ff vX.Y.Z`。合上游发版 tag，不合 `origin/main`。
-3. 冲突按上一份 `docs/upstream-sync/` 记录的语义逐项重判，不复用旧冲突块。生成产物不手改：
-   先 `node scripts/assemble-provider-editing.mjs`，再 `node scripts/assemble-renderer-inject.mjs`。
-4. 跑 `cargo test --workspace --no-fail-fast`、`npm test`、`tsc --noEmit`；每个失败都在纯上游 tag 上对照归因。
-5. 在同步分支写同步记录 `docs/upstream-sync/YYYY-MM-DD-<主题>-vX.Y.Z.md`。
-6. 推送同步分支；在 `ci/windows-trae-release` 上运行 `pr-build.yml` 构建 Windows，`source_sha` 填实测提交，保留全量测试。
-7. 把合并结果、冲突清单、测试归因、构建结果交给用户，等确认。
-8. 确认后 `fork-integration` 快进到同步分支并推送，删除本地和 fork 上的同步分支。
+- 同步上游前先读 `docs/upstream-sync/README.md`，按其中步骤逐条做。
 
 ### 给上游
 
 - 上游不直接收 PR：需要上游改的问题写成 issue 反馈并跟踪。
-- 用户明确要求提 PR 时，从最新 `origin/main` 切干净分支，只放功能提交，不带 merge 提交。
+- 用户明确要求提 PR 时，建 `pr/*` 分支，只放功能提交，不带 merge 提交。
 
 ### 署名
 
@@ -168,7 +161,7 @@
 
   ```sh
   #!/bin/sh
-  sed -i "/^Co-Authored-By: Claude/Id" "$1"
+  grep -iv "^Co-Authored-By: Claude" "$1" > "$1.tmp"; mv "$1.tmp" "$1"
   ```
 
 ## 发版
