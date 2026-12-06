@@ -1,6 +1,6 @@
 // 请求日志页。
 import { invoke } from "@tauri-apps/api/core";
-import { RefreshCw, X } from "lucide-react";
+import { Download, RefreshCw, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -34,6 +34,8 @@ import { getLanguage, t, tf } from "@/i18n";
 import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import type { RequestLogEntry, Status } from "./app-types";
 import { requestLogAgent } from "./app-shared";
+import { MultiAgentEvidenceDialog } from "./MultiAgentEvidenceDialog";
+import { evidenceProvider } from "./multi-agent-evidence";
 
 type RequestLogsResult = {
   status: Status;
@@ -370,6 +372,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [evidenceScope, setEvidenceScope] = useState<{ startMs: number; endMs: number; provider?: { id: string; name: string } } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const hasRunning = entries.some((entry) => entry.state === "running");
@@ -552,10 +555,21 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
             <RefreshCw className={loading ? "animate-spin" : undefined} />
           </button>
         )}
+        <button className="cx-secondary" onClick={() => {
+          const end = new Date();
+          const endMs = end.getTime();
+          const provider = evidenceProvider(relayFilter, payload?.pool);
+          const startMs = usageRangeStart(range, end) ?? endMs - 24 * 60 * 60 * 1000;
+          setEvidenceScope({ startMs, endMs, provider: provider ? { id: provider.id, name: relayFilter?.label || maskAccountName(provider.name) } : undefined });
+        }} type="button">
+          <Download aria-hidden="true" />
+          {t("导出 Multi-Agent 实验证据")}
+        </button>
         <Menu>
           <MenuItem danger disabled={clearing || entries.length === 0} onClick={() => void clearLogs()}>{t("清空日志")}</MenuItem>
         </Menu>
       </CxToolbar>
+      {evidenceScope ? <MultiAgentEvidenceDialog {...evidenceScope} onClose={() => setEvidenceScope(null)} /> : null}
 
       <CxFilters
         items={statusItems}

@@ -78,6 +78,7 @@ pub mod model_catalog;
 pub mod model_pricing;
 pub mod model_suffix;
 pub mod models;
+pub mod multi_agent_evidence;
 pub mod multi_worker;
 pub mod native_auth;
 pub mod native_browser;

@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::multi_agent_evidence::AgentItemActions;
 use crate::protocol_proxy::ChatSseToResponsesConverter;
 
 /// Google 官方文档指定的占位签名：用于非 Gemini 产生的工具调用或签名丢失的历史。
@@ -502,6 +503,13 @@ fn sanitize_gemini_schema(value: &Value) -> Value {
 
 /// 将 Codex Responses API 请求体转换为 Google Gemini `generateContent` 请求体。
 pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value> {
+    responses_to_gemini_request_observed(request_json).map(|(body, _)| body)
+}
+
+pub(crate) fn responses_to_gemini_request_observed(
+    request_json: Value,
+) -> anyhow::Result<(Value, AgentItemActions)> {
+    let mut actions = AgentItemActions::default();
     let model = request_json
         .get("model")
         .and_then(Value::as_str)
@@ -530,6 +538,10 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
             "content": [{ "type": "input_text", "text": text }]
         })],
         Some(Value::Array(items)) => items.clone(),
+        Some(item) if item.get("type").and_then(Value::as_str) == Some("agent_message") => {
+            actions.dropped += 1;
+            Vec::new()
+        }
         _ => Vec::new(),
     };
 
@@ -552,15 +564,27 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("message");
         match item_type {
             "agent_message" | "encrypted_content" => {
-                let parts = crate::xai_responses::agent_message_as_user(item)
-                    .and_then(|message| {
-                        message["content"].as_array().map(|parts| {
-                            parts.iter().filter_map(responses_content_part_to_gemini).collect()
-                        })
+                let parts = crate::xai_responses::agent_message_as_user(item).and_then(|message| {
+                    message["content"].as_array().map(|parts| {
+                        parts.iter().filter_map(responses_content_part_to_gemini).collect::<Vec<_>>()
                     })
-                    .unwrap_or_else(|| {
+                });
+                let parts = match parts {
+                    Some(parts) if parts.is_empty() => {
+                        actions.dropped += 1;
+                        parts
+                    }
+                    Some(parts) => {
+                        actions.rewritten_to_user += 1;
+                        parts
+                    }
+                    None => {
+                        if item_type == "agent_message" {
+                            actions.placeholders += 1;
+                        }
                         vec![json!({ "text": crate::protocol_proxy::ENCRYPTED_AGENT_PLACEHOLDER })]
-                    });
+                    }
+                };
                 push_gemini_turn(&mut contents, "user", parts);
             }
             "message" => {
@@ -819,7 +843,7 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
         body.insert("generationConfig".to_string(), Value::Object(gen_config));
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), actions))
 }
 
 fn unwrap_gemini_envelope(payload: &Value) -> &Value {
@@ -1380,7 +1404,7 @@ Payload:"},
     }
 
     #[test]
-    fn gemini_replaces_unreadable_agent_items_with_context_note() {
+    fn gemini_agent_evidence_reports_actual_actions() {
         let opaque = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
         let request = json!({"input": [
             {"type": "agent_message", "content": [
@@ -1389,12 +1413,22 @@ Payload:"},
             ]},
             {"type": "agent_message", "encrypted_content": "sealed", "content": []},
             {"type": "encrypted_content", "encrypted_content": "sealed"},
+            {"type": "reasoning", "encrypted_content": "sealed"},
+            {"type": "agent_message", "content": [{"type": "input_text", "text": ""}]},
+            {"type": "agent_message", "content": [{"type": "input_text", "text": "task"}]},
             {"type": "message", "role": "user", "content": "next"}
         ]});
-        let out = responses_to_gemini_request(request).unwrap();
+        let (out, actions) = responses_to_gemini_request_observed(request.clone()).unwrap();
+        assert_eq!(out, responses_to_gemini_request(request).unwrap());
+        assert_eq!(actions, AgentItemActions {
+            rewritten_to_user: 1,
+            placeholders: 2,
+            dropped: 1,
+            ..Default::default()
+        });
         let note = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
         assert_eq!(out["contents"], json!([{"role": "user", "parts": [
-            {"text": note}, {"text": note}, {"text": note}, {"text": "next"}
+            {"text": note}, {"text": note}, {"text": note}, {"text": "task"}, {"text": "next"}
         ]}]));
     }
 

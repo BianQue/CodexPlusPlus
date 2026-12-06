@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
+use crate::multi_agent_evidence::AgentItemActions;
 use crate::responses_exec::{
     TOOL_SEARCH_NAME, ToolAdaptation, adapt_request_for, flat_tool_name,
     tool_adaptation_without_custom_types,
@@ -73,7 +74,14 @@ pub(crate) fn with_conversation_header(
 }
 
 /// 整理请求体，返回整理后的请求和响应还原需要的工具改写记录。
-pub(crate) fn shape_request(mut body: Value) -> Result<(Value, ToolAdaptation)> {
+#[cfg(test)]
+pub(crate) fn shape_request(body: Value) -> Result<(Value, ToolAdaptation)> {
+    shape_request_observed(body).map(|(body, adaptation, _)| (body, adaptation))
+}
+
+pub(crate) fn shape_request_observed(
+    mut body: Value,
+) -> Result<(Value, ToolAdaptation, AgentItemActions)> {
     let tool_search = tool_search_as_function(&mut body);
     let mut adaptation = tool_adaptation_without_custom_types(&body);
     adaptation.tool_search = tool_search;
@@ -87,8 +95,8 @@ pub(crate) fn shape_request(mut body: Value) -> Result<(Value, ToolAdaptation)> 
     }
     tidy_tool_choice(&mut body);
     tidy_include(&mut body);
-    tidy_input(&mut body);
-    Ok((body, adaptation))
+    let actions = tidy_input(&mut body);
+    Ok((body, adaptation, actions))
 }
 
 /// 客户端执行的 tool_search（Codex 自己检索 MCP / 子代理工具）xAI 不支持，改成同名 function；
@@ -323,9 +331,15 @@ fn tidy_include(body: &mut Value) {
 
 /// 历史整理：reasoning 的 `content: null` 会让 xAI 解不开同条里的加密推理（第二轮起 400），
 /// 去掉；agent_message（子代理的任务或回复）xAI 不认，改成 user 消息。
-fn tidy_input(body: &mut Value) {
-    let Some(Value::Array(items)) = body.get_mut("input") else {
-        return;
+fn tidy_input(body: &mut Value) -> AgentItemActions {
+    let mut actions = AgentItemActions::default();
+    let items = match body.get_mut("input") {
+        Some(Value::Array(items)) => items,
+        Some(item) if item.get("type").and_then(Value::as_str) == Some("agent_message") => {
+            actions.passed_through = 1;
+            return actions;
+        }
+        _ => return actions,
     };
     for item in items.iter_mut() {
         if item.get("type").and_then(Value::as_str) == Some("reasoning")
@@ -334,10 +348,16 @@ fn tidy_input(body: &mut Value) {
         {
             object.remove("content");
         }
-        if let Some(message) = agent_message_as_user(item) {
-            *item = message;
+        if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+            if let Some(message) = agent_message_as_user(item) {
+                *item = message;
+                actions.rewritten_to_user += 1;
+            } else {
+                actions.passed_through += 1;
+            }
         }
     }
+    actions
 }
 
 /// 明文的 agent_message 改成 user 消息，开头写明谁发给谁。
@@ -770,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_agent_message_payload_stays_untouched_for_xai() {
+    fn xai_agent_evidence_preserves_opaque_items() {
         let request = json!({
             "input": [
                 {"type": "agent_message",
@@ -782,10 +802,18 @@ mod tests {
                 {"type": "agent_message",
                  "content": [
                      {"type": "encrypted_content", "encrypted_content": "plain text"}
-                 ]}
+                 ]},
+                {"type": "reasoning", "content": null, "encrypted_content": "sealed"},
+                {"type": "agent_message", "content": [{"type": "input_text", "text": "task"}]}
             ]
         });
-        let (shaped, _) = shape_request(request).unwrap();
+        let (shaped, _, actions) = shape_request_observed(request).unwrap();
+        assert_eq!(actions, AgentItemActions {
+            rewritten_to_user: 1,
+            passed_through: 2,
+            ..Default::default()
+        });
+        assert_eq!(shaped["input"][3]["role"], "user");
         assert_eq!(
             shaped["input"][0]["type"], "agent_message",
             "opaque 载荷保持原样"

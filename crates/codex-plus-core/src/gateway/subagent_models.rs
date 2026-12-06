@@ -141,6 +141,18 @@ fn marked_child(headers: ProxySessionHeaders<'_>) -> bool {
     })
 }
 
+/// 只读请求自带的身份，不为了写日志额外打开会话数据库。
+pub(super) fn evidence_identity(headers: ProxySessionHeaders<'_>) -> (bool, Option<String>) {
+    if !marked_child(headers) {
+        return (false, None);
+    }
+    let parent = Identity::read(headers)
+        .ok()
+        .map(|identity| identity.parent)
+        .filter(|value| !value.is_empty());
+    (true, parent)
+}
+
 #[derive(Default)]
 struct Decision {
     replacement: Option<String>,
