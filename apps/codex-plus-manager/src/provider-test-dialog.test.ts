@@ -31,11 +31,12 @@ function response(ok = true) {
   };
 }
 
-function harness(options: { initialModel?: string; lockModel?: boolean; models?: string[]; account?: string; permitted?: boolean; policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
+function harness(options: { keys?: GatewayPoolEntry["keys"]; initialModel?: string; lockModel?: boolean; models?: string[]; account?: string; permitted?: boolean; policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
   const legacyPolicy = options.permitted === undefined ? undefined : { ...defaultSubscriptionPolicy(), permitted: options.permitted };
   const entry: GatewayPoolEntry = {
     id: "provider", name: "Fixture provider", baseUrl: "https://fixture.invalid/v1",
-    protocol: "responses", official: false, models: options.models ?? ["listed-model"], keyCount: 0,
+    protocol: "responses", official: false, models: options.models ?? ["listed-model"], keyCount: options.keys?.length ?? 0,
+    keys: options.keys,
     account: options.account,
     subscriptionPolicy: options.policy ?? legacyPolicy,
     quota: options.quota ?? { updatedAtMs: Date.now(), windowsComplete: true, officialAllowed: true,
@@ -96,6 +97,7 @@ function harness(options: { initialModel?: string; lockModel?: boolean; models?:
     "@/components/ui/button": { Button: "Button" },
     "./i18n": { t: (value: string) => value, tf: (value: string, args: string[]) => value.replace(/\{(\d+)\}/g, (_, index) => args[Number(index)]) },
     "./AppSelect": { AppSelect: "AppSelect" },
+    "./RoundtripSection": { RoundtripSection: "RoundtripSection" },
     "./gateway-model": { maskAccountName: (value: string) => value, maskAccountText, subscriptionBlockReason },
     "./gateway-ui": { Avatar: "Avatar" },
     // 弹窗外壳：Esc 走 useModalShell 的 onClose。
@@ -196,6 +198,17 @@ test("普通供应商测试仍可选择模型，进行中的重复提交不会�
   assert.equal(find(f.render(), (element) => element.type === "AppSelect").props.disabled, true);
   f.requests[0].result.resolve(response());
   await flush();
+  f.unmount();
+});
+
+test("父子往返验证跟随当前模型和 Key", () => {
+  const f = harness({ models: ["first", "second"], keys: [{ id: "a", masked: "••••a" }, { id: "b", masked: "••••b" }] });
+  const tree = f.render();
+  find(tree, (element) => element.props.ariaLabel === "测试用的模型").props.onChange("second");
+  find(tree, (element) => element.props.ariaLabel === "测试用的 Key").props.onChange("b");
+  const section = find(f.render(), (element) => element.type === "RoundtripSection");
+  const { providerId, model, keyId } = section.props;
+  assert.deepEqual({ providerId, model, keyId }, { providerId: "provider", model: "second", keyId: "b" });
   f.unmount();
 });
 

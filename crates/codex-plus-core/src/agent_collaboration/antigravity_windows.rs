@@ -6,7 +6,7 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 
-pub(super) struct OwnedJob(OwnedHandle);
+pub(crate) struct OwnedJob(OwnedHandle);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -19,7 +19,7 @@ unsafe extern "system" {
 }
 
 impl OwnedJob {
-    pub(super) fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
+    pub(crate) fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
         let pid = child
             .id()
             .ok_or_else(|| std::io::Error::other("CLI 已退出"))?;

@@ -1,0 +1,183 @@
+{
+  "_comment": "父子往返验证的观察样本，取自原型 proto-roundtrip 的实测（matrix-0.171 / matrix-0.174 / matrix-deadline / matrix-impatient2 / real-v2-8bnnupwk），挑战串统一换成 K7Q2M9X4T8P3，错误原文截短。期望结论写在测试里，不写在这里。",
+  "cases": {
+    "native_pass_mock": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "finalMessage": "FINAL TASK-SEEN K7Q2M9X4T8P3",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 1, "subagent": true },
+        { "status": 200, "agentItems": 1, "subagent": false }
+      ]
+    },
+    "real_v2_retried_spawn": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }, { "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "finalMessage": "FINAL TASK-SEEN K7Q2M9X4T8P3",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 1, "subagent": true },
+        { "status": 200, "agentItems": 2, "subagent": false },
+        { "status": 200, "agentItems": 2, "subagent": false }
+      ]
+    },
+    "v1_pass": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkContext": false }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "finalMessage": "FINAL TASK-SEEN K7Q2M9X4T8P3",
+      "gateway": [{ "status": 200, "agentItems": 0, "subagent": false }]
+    },
+    "swallow_relay_child_missed_task": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "NO-TASK-SEEN" }],
+      "returnedToParent": false,
+      "finalMessage": "FINAL NO-RECEIPT",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 1, "subagent": true },
+        { "status": 200, "agentItems": 1, "subagent": false }
+      ]
+    },
+    "strict_relay_rejects_agent_message": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": null }],
+      "returnedToParent": false,
+      "finalMessage": null,
+      "clientErrors": ["unexpected status 400 Bad Request: Invalid value: 'agent_message'. Supported values are: 'message', 'function_call', ..."],
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 400, "agentItems": 1, "subagent": true },
+        { "status": 400, "agentItems": 1, "subagent": false }
+      ]
+    },
+    "strict_relay_seen_only_by_client": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": null }],
+      "returnedToParent": false,
+      "finalMessage": null,
+      "clientErrors": ["unexpected status 400 Bad Request: Invalid value: 'agent_message'."]
+    },
+    "return_leg_lost": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "finalMessage": "FINAL NO-RECEIPT",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 0, "subagent": true },
+        { "status": 200, "agentItems": 1, "subagent": false }
+      ]
+    },
+    "upstream_401": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "clientErrors": ["unexpected status 401 Unauthorized: mock 401"],
+      "gateway": [
+        { "status": 401, "agentItems": 0, "subagent": false },
+        { "status": 401, "agentItems": 0, "subagent": false }
+      ]
+    },
+    "upstream_429": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "clientErrors": ["exceeded retry limit, last status: 429 Too Many Requests"],
+      "gateway": [{ "status": 429, "agentItems": 0, "subagent": false }]
+    },
+    "upstream_500": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "clientErrors": ["exceeded retry limit, last status: 500 Internal Server Error"],
+      "gateway": [
+        { "status": 500, "agentItems": 0, "subagent": false },
+        { "status": 500, "agentItems": 0, "subagent": false }
+      ]
+    },
+    "upstream_400_on_first_request": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 1,
+      "clientErrors": ["unexpected status 400 Bad Request: Unsupported parameter: 'text.verbosity'"],
+      "gateway": [{ "status": 400, "agentItems": 0, "subagent": false }]
+    },
+    "upstream_hang": {
+      "challenge": "K7Q2M9X4T8P3",
+      "timedOut": true
+    },
+    "timeout_after_child_returned": {
+      "challenge": "K7Q2M9X4T8P3",
+      "timedOut": true,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 1, "subagent": true }
+      ]
+    },
+    "parent_did_not_wait": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": null }],
+      "returnedToParent": false,
+      "finalMessage": "FINAL done (did not wait)",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 0, "subagent": false }
+      ]
+    },
+    "parent_never_spawned": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "finalMessage": "I can't spawn sub-agents here.",
+      "gateway": [{ "status": 200, "agentItems": 0, "subagent": false }]
+    },
+    "spawn_call_failed": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnCalls": [{ "forkTurns": "none" }],
+      "finalMessage": "FINAL spawn failed",
+      "gateway": [
+        { "status": 200, "agentItems": 0, "subagent": false },
+        { "status": 200, "agentItems": 0, "subagent": false }
+      ]
+    },
+    "child_inherited_parent_history": {
+      "challenge": "K7Q2M9X4T8P3",
+      "exitCode": 0,
+      "spawnEdges": 1,
+      "spawnCalls": [{ "forkTurns": "all" }],
+      "children": [{ "taskReceived": true, "lastAgentMessage": "TASK-SEEN K7Q2M9X4T8P3" }],
+      "returnedToParent": true,
+      "finalMessage": "FINAL TASK-SEEN K7Q2M9X4T8P3",
+      "gateway": [{ "status": 200, "agentItems": 0, "subagent": false }]
+    }
+  }
+}

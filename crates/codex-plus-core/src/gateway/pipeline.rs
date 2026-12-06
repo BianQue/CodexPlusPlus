@@ -210,6 +210,8 @@ async fn open_candidates(
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
     let mut dispatch_gate = crate::gateway::quota::DispatchGate::default();
+    // 往返验证的探针只是证据：成败都不记进 Key 冷却、供应商熔断和测速，不影响用户的真实流量。
+    let live = plan.probe.is_none();
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
         let released = key_pool::limit_released();
@@ -268,10 +270,12 @@ async fn open_candidates(
                     // 请求没发出去：名额（连同 RPM 的这一次）退回。
                     slot.cancel();
                     recorder.step(candidate, "transport", Some("auth_invalid"), None);
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    if live {
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                    }
                     log_attempt_failure(candidate, None, Some(&error), has_more);
                     last_error = Some(error);
                     continue;
@@ -292,7 +296,7 @@ async fn open_candidates(
                 continue;
             }
             let candidate = &prepared;
-            let busy = recorder.begin(candidate);
+            let busy = live.then(|| recorder.begin(candidate));
             let started = Instant::now();
             // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
             trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
@@ -341,23 +345,25 @@ async fn open_candidates(
                         return Ok(GatewayOutcome {
                             upstream,
                             trace,
-                            busy: Some(busy),
+                            busy,
                             slot: Some(slot.take()),
                         });
                     }
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
-                    key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
-                    crate::gateway::speed::record(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                        started.elapsed(),
-                    );
-                    if deferred.is_empty() {
-                        crate::gateway::route::remember_answer(plan, candidate);
+                    if live {
+                        key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                        crate::gateway::speed::record(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                            started.elapsed(),
+                        );
+                        if deferred.is_empty() {
+                            crate::gateway::route::remember_answer(plan, candidate);
+                        }
+                        observe_quota(&candidate.relay, &upstream);
                     }
-                    observe_quota(&candidate.relay, &upstream);
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
@@ -380,7 +386,7 @@ async fn open_candidates(
                     return Ok(GatewayOutcome {
                         upstream,
                         trace,
-                        busy: Some(busy),
+                        busy,
                         slot: Some(slot.take()),
                     });
                 }
@@ -391,17 +397,21 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover = record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
-                        &class,
-                        plan.disable_on_auth_error,
-                    );
-                    // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    let failover = if live {
+                        // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                        record_key_failure(
+                            &candidate.key,
+                            &candidate.upstream_model,
+                            &class,
+                            plan.disable_on_auth_error,
+                        )
+                    } else {
+                        class.should_failover()
+                    };
                     log_attempt_failure(candidate, Some(&class), None, has_more && failover);
                     if !failover || !has_more {
                         return Ok(GatewayOutcome {
@@ -416,16 +426,18 @@ async fn open_candidates(
                 Err(AttemptError::Fatal(error)) => return Err(error),
                 Err(AttemptError::Transport(error)) => {
                     recorder.step(candidate, "transport", Some("server_error"), None);
-                    record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
-                        &FailureClass::ServerError,
-                        plan.disable_on_auth_error,
-                    );
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    if live {
+                        record_key_failure(
+                            &candidate.key,
+                            &candidate.upstream_model,
+                            &FailureClass::ServerError,
+                            plan.disable_on_auth_error,
+                        );
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                    }
                     log_attempt_failure(candidate, None, Some(&error), has_more);
                     Some(error)
                 }
@@ -696,6 +708,7 @@ struct EvidenceContext<'a> {
     items: AgentItemCounts,
     is_subagent: bool,
     parent_thread_id: Option<String>,
+    probe: Option<&'a crate::gateway::roundtrip::ProbeRoute>,
 }
 
 impl<'a> EvidenceContext<'a> {
@@ -711,6 +724,7 @@ impl<'a> EvidenceContext<'a> {
             items: AgentItemCounts::from_responses_body(&request.responses_body),
             is_subagent,
             parent_thread_id,
+            probe: plan.probe.as_ref(),
         }
     }
 
@@ -727,7 +741,7 @@ impl<'a> EvidenceContext<'a> {
             Err(AttemptError::Fatal(_)) => (None, Some(FailureClass::ClientError.label())),
             Err(AttemptError::Transport(_)) => (None, Some(FailureClass::ServerError.label())),
         };
-        if self.items.total() == 0 && !self.is_subagent
+        if self.items.total() == 0 && !self.is_subagent && self.probe.is_none()
             && failure_class != Some(FailureClass::AgentRecoveryOwnerConflict.label())
         {
             return None;
@@ -744,13 +758,19 @@ impl<'a> EvidenceContext<'a> {
             model: candidate.upstream_model.clone(),
             is_subagent: self.is_subagent,
             parent_thread_id: self.parent_thread_id.clone(),
-            multi_agent_version: configured_multi_agent_version(candidate),
+            // 探针按它验证的模式记版本，不按供应商配置。
+            multi_agent_version: self.probe.map_or_else(
+                || configured_multi_agent_version(candidate),
+                |probe| Some(probe.mode.multi_agent_version().to_owned()),
+            ),
             subagent_compat: candidate.relay.subagent_compat,
             items: self.items,
             actions: observation.actions,
             status,
             failure_class: failure_class.map(str::to_owned),
             stream_end: None,
+            probe: self.probe.is_some(),
+            probe_run: self.probe.map(|probe| probe.run.clone()),
         })
     }
 }

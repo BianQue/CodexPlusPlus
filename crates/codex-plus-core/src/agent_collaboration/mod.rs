@@ -1,7 +1,7 @@
 //! 本机 CLI 协作记录。每次状态转换均在 SQLite 写事务中完成；读取不会启动 agent。
 
 #[cfg(windows)]
-mod antigravity_windows;
+pub(crate) mod antigravity_windows;
 mod dsh;
 pub mod executor;
 pub mod integration;

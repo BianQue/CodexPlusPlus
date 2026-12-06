@@ -44,6 +44,110 @@ pub fn redact_report_value(value: Value) -> Value {
     redact(value, Mode::Plain)
 }
 
+/// 脱敏 CLI / 上游报错，不用诊断报告的部分打码（会保留凭据头尾）。
+pub(crate) fn redact_message(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let auth_redacted = crate::vision::redact_secrets(text, "");
+    let mut rest = auth_redacted.as_str();
+    while !rest.is_empty() {
+        let start = rest.len() - rest.trim_start_matches(message_delimiter).len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(message_delimiter).unwrap_or(rest.len());
+        let token = &rest[..end];
+        let scheme = token.split_once("://").map(|(scheme, _)| scheme);
+        if scheme.is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
+            let safe = crate::gateway::diagnostics::safe_endpoint(token);
+            out.push_str(safe.as_deref().unwrap_or("[redacted URL]"));
+            rest = &rest[end..];
+        } else if is_absolute_diagnostic_path(token) {
+            let quote = out
+                .chars()
+                .next_back()
+                .filter(|c| matches!(c, '"' | '\'' | '`'));
+            let end = if let Some(quote) = quote {
+                rest.find([quote, '\r', '\n']).unwrap_or(rest.len())
+            } else {
+                // anyhow 用 `: ` 拼接错误链，路径本身可能无引号并含空格。
+                let line = rest.split(['\r', '\n']).next().unwrap_or(rest);
+                line.find(": ").or_else(|| line.find('：')).unwrap_or(end)
+            };
+            out.push_str("[redacted path]");
+            rest = &rest[end..];
+        } else if let Some((start, end)) = secret_assignment(rest, token, out.chars().next_back()) {
+            out.push_str(&rest[..start]);
+            out.push_str("\"***\"");
+            rest = &rest[end..];
+        } else if token
+            .trim_start_matches('[')
+            .starts_with(crate::gateway::store::CLIENT_TOKEN_PREFIX)
+        {
+            out.push_str("***");
+            rest = &rest[end..];
+        } else {
+            out.push_str(token);
+            rest = &rest[end..];
+        }
+    }
+    redact_secrets(&out)
+}
+
+fn message_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | '{' | '}' | '：'
+        )
+}
+
+fn is_absolute_diagnostic_path(token: &str) -> bool {
+    token.starts_with('/')
+        || token.starts_with(r"\\")
+        || token.starts_with("file://")
+        || matches!(token.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+fn secret_assignment(rest: &str, token: &str, previous: Option<char>) -> Option<(usize, usize)> {
+    let name_end = token.find([':', '=']).unwrap_or(token.len());
+    let name = &token[..name_end];
+    if !is_secret_key(&normalized(name)) {
+        return None;
+    }
+    let mut tail = &rest[name_end..];
+    if let Some(quote @ ('"' | '\'' | '`')) = previous {
+        tail = tail.strip_prefix(quote).unwrap_or(tail);
+    }
+    let tail = tail.trim_start_matches([' ', '\t']);
+    let value = tail
+        .strip_prefix([':', '='])?
+        .trim_start_matches([' ', '\t']);
+    let start = rest.len() - value.len();
+    let value_end = match value.chars().next() {
+        Some(quote @ ('"' | '\'' | '`')) => quoted_value_end(value, quote),
+        _ => value.find(message_delimiter).unwrap_or(value.len()),
+    };
+    Some((start, start + value_end))
+}
+
+fn quoted_value_end(value: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (index, ch) in value.char_indices().skip(1) {
+        if ch == '\r' || ch == '\n' {
+            return index;
+        }
+        if ch == quote && !escaped {
+            return index + 1;
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    value.len()
+}
+
 fn redact(value: Value, mode: Mode) -> Value {
     match value {
         Value::String(text) if mode == Mode::Plain => Value::String(redact_plain_text(&text)),

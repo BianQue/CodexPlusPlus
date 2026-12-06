@@ -254,6 +254,11 @@ fn path_cli_candidates(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> V
         .collect()
 }
 
+/// 指定那一份 CLI 的版本（要跑某一份 CLI 的地方用；扫描全部见 [`installed_codex_version`]）。
+pub fn version_of(path: &Path) -> Option<String> {
+    binary_version(path)
+}
+
 /// 某个 CLI 的版本：先读安装包里的版本清单，读不到再跑 `--version`（按文件身份缓存）。
 fn binary_version(path: &Path) -> Option<String> {
     package_version(path).or_else(|| {

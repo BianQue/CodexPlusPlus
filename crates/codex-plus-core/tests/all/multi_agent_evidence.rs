@@ -24,7 +24,40 @@ fn row(ts_ms: u64) -> MultiAgentEvidence {
         status: Some(200),
         failure_class: None,
         stream_end: None,
+        probe: false,
+        probe_run: None,
     }
+}
+
+#[test]
+fn probe_rows_are_marked_and_always_kept_while_old_rows_read_as_real_usage() {
+    let state = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::new(state.path());
+    let path = state.path().join("multi-agent-evidence.jsonl");
+    // 探针父代理的第一个请求：不带 agent_message、不是子代理，真实流量里不会记，探针要记下当对照。
+    let mut control = row(10);
+    control.probe = true;
+    store.append(&control).unwrap();
+    store.append(&row(11)).unwrap();
+    let mut real = row(12);
+    real.is_subagent = true;
+    store.append(&real).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0]["probe"], true);
+    assert_eq!(lines[0]["v"], 1, "探针标记是 v1 里的可选字段，不升 schema");
+    assert!(lines[1].get("probe").is_none(), "真实流量不写这个字段：{text}");
+
+    // 加字段之前写下的记录照常读，算真实流量。
+    let mut legacy = lines[1].clone();
+    legacy["tsMs"] = json!(13);
+    std::fs::write(&path, format!("{text}{legacy}
+")).unwrap();
+    let rows = store.rows(EvidenceRange { start_ms: 0, end_ms: 100 }, "provider-original").unwrap();
+    assert_eq!(rows.iter().map(|row| (row.ts_ms, row.probe)).collect::<Vec<_>>(), [(10, true), (12, false), (13, false)]);
+    assert!(store.rows(EvidenceRange { start_ms: 0, end_ms: 100 }, "other").unwrap().is_empty());
 }
 
 #[test]
@@ -222,4 +255,28 @@ fn export_filters_inclusively_and_pseudonymizes_with_fresh_unpublished_secrets()
     assert!(store.export(range, filter, &in_state).is_err());
     assert!(!in_state.exists());
     assert_eq!(read(&first), a);
+}
+
+#[test]
+fn preview_and_export_exclude_probes() {
+    let state = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::new(state.path());
+    let mut probe = row(10);
+    probe.probe = true;
+    store.append(&probe).unwrap();
+    let mut real = row(20);
+    real.is_subagent = true;
+    store.append(&real).unwrap();
+    let range = EvidenceRange { start_ms: 0, end_ms: 50 };
+    let summary = store.preview(range, None).unwrap();
+    assert_eq!(summary.record_count, 1);
+    assert_eq!(summary.earliest_available_ts_ms, Some(20));
+    assert_eq!(summary.first_ts_ms, Some(20));
+    let path = destination.path().join("shared.jsonl");
+    assert_eq!(store.export(range, None, &path).unwrap(), summary);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert!(!text.contains("probe"));
+    assert_eq!(store.rows(range, "provider-original").unwrap().len(), 2);
 }
