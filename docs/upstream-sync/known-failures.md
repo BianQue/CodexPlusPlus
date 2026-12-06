@@ -18,5 +18,8 @@
 | `skills::tests::moving_directory_supports_long_windows_paths` | 不稳定 | 单独重跑通过 | fork-integration 2026-12-06 |
 | `skills::tests::shared_source_with_different_state_paths_invalidates_old_download` | 不稳定 | 单独重跑通过 | fork-integration 2026-12-06 |
 | `commands::tests::multi_instance_missing_receipt_uses_native_birth_scan_and_port_ownership_checks`（manager） | 未知 | 单独跑也失败；未在纯上游对照，推断是本机端口环境问题 | v2.9.7 |
+| `claude_hooks::tests::devin_events_only_install_stop` | 不稳定 | 纯 v2.9.7 上也失败；2026-12-07 单独重跑通过 | v2.9.7 |
+| `computer_use::tests::install_and_uninstall_claude_json` | 不稳定 | 纯 v2.9.7 上也失败；2026-12-07 单独重跑通过 | v2.9.7 |
+| `claude_localization::tests::hung_probe_is_terminated_and_reaped_instead_of_timing_out_only_in_ui` | 不稳定 | 纯 v2.9.7 上也失败；2026-12-07 单独重跑通过 | v2.9.7 |
 
 不同次运行的失败集合会变。在 v2.9.7 同步时，不带 `--no-fail-fast` 的一次运行还出现过其它几个 `computer_use`、`multi_worker` 和 `skills` 失败。
