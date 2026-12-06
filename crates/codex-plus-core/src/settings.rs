@@ -139,6 +139,10 @@ pub struct RelayProfile {
     pub vlm_model: String,
     #[serde(rename = "vlmBaseUrl", default)]
     pub vlm_base_url: String,
+    /// 大图压缩开关：开启后，超过阈值（256KB）的 base64 图片会缩放并转 JPEG 再发往上游，
+    /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
+    #[serde(rename = "imageCompress", default)]
+    pub image_compress: bool,
     #[serde(
         rename = "userAgent",
         default,
@@ -450,6 +454,7 @@ impl Default for RelayProfile {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: false,
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -600,6 +605,14 @@ impl RelayProfile {
     pub fn strips_responses_output_encrypted_content(&self) -> bool {
         self.strip_responses_output_encrypted_content
             && self.protocol == RelayProtocol::Responses
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发前压缩过大的 base64 图片；只对经本地代理转发的第三方上游生效
+    /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
+    pub fn compresses_large_images(&self) -> bool {
+        self.image_compress
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
@@ -1298,6 +1311,10 @@ pub struct BackendSettings {
     /// 纯 API 供应商下启动前把详情模式写回 Codex 视图，避开 Work 视图要求 ChatGPT 账号（#2632）。
     #[serde(rename = "codexAppDisableWorkView", default)]
     pub codex_app_disable_work_view: bool,
+    /// 启动 Codex 时透传 `CODEX_APP_SERVER_FORCE_CLI=1`，跳过云端 durable 会话连接，
+    /// 避免纯 API / 未登录 ChatGPT 模式下打开 Codex 设置触发高频重连卡死（#3435）。
+    #[serde(rename = "codexAppSkipCloudSession", default)]
+    pub codex_app_skip_cloud_session: bool,
     #[serde(rename = "codexAppPluginMarketplaceUnlock", default = "default_true")]
     pub codex_app_plugin_marketplace_unlock: bool,
     #[serde(rename = "codexAppModelWhitelistUnlock", default = "default_true")]
@@ -1370,6 +1387,27 @@ pub struct BackendSettings {
     /// Computer Use 操作后台应用时，在屏幕右上角显示目标窗口的悬浮预览（同 Codex 的画中画）。
     #[serde(rename = "computerUsePip", default = "default_true")]
     pub computer_use_pip: bool,
+    /// 目标 Computer Use 运行时包：
+    /// - `codex`（默认）：ChatGPT.app / Codex.app 自带的 Computer Use（`cua_repl` / `SkyComputerUseClient`）；
+    /// - `claude`：Claude Desktop 安装包（或独立提取目录）里的原生 Computer Use（`computer_use.node` + `claude-native-binding.node`）。
+    ///
+    /// MCP 进程启动时读取，对之后新开的客户端会话生效，无需重新接入客户端。
+    #[serde(
+        rename = "computerUsePackage",
+        default = "default_computer_use_package"
+    )]
+    pub computer_use_package: String,
+    /// 自定义 Claude Computer Use 包路径（`.app` 包路径，或已提取的 `.node` 所在目录）；为空时自动探测本机 Claude.app。
+    #[serde(rename = "computerUseClaudePath", default)]
+    pub computer_use_claude_path: String,
+    /// Claude Desktop Computer Use 的默认运行模式（与官方 Claude Desktop 一致）：
+    /// - `background`（默认）：后台应用级控制（`app_*` 工具，不抢焦点），需要全屏时模型可调 `request_full_control` 切换；
+    /// - `full_control`：默认直接开放全屏控制，同时保留全部 `app_*` 后台工具，可调 `release_full_control` 切回后台。
+    #[serde(
+        rename = "computerUseClaudeMode",
+        default = "default_computer_use_claude_mode"
+    )]
+    pub computer_use_claude_mode: String,
     #[serde(rename = "codexAppPasteFix", default)]
     pub codex_app_paste_fix: bool,
     /// 发送 /prompts:<名字> 参数 时按 CLI 规则展开 $1…$9、$ARGUMENTS、$名字（Codex 应用原生只把参数拼在正文后）。
@@ -1746,6 +1784,7 @@ impl Default for BackendSettings {
             update_skipped_version: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
+            codex_app_skip_cloud_session: false,
             codex_app_plugin_marketplace_unlock: true,
             codex_app_model_whitelist_unlock: true,
             codex_app_session_delete: true,
@@ -1766,6 +1805,9 @@ impl Default for BackendSettings {
             computer_use_approval: default_computer_use_approval(),
             computer_use_mode: default_computer_use_mode(),
             computer_use_pip: true,
+            computer_use_package: default_computer_use_package(),
+            computer_use_claude_path: String::new(),
+            computer_use_claude_mode: default_computer_use_claude_mode(),
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
             codex_app_force_chinese_locale: false,
@@ -1920,6 +1962,7 @@ impl BackendSettings {
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
+                image_compress: false,
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -1999,6 +2042,7 @@ impl BackendSettings {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: false,
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -2088,6 +2132,7 @@ impl BackendSettings {
             || self.active_relay_profile().enables_pure_api_image_generation()
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
+            || self.active_relay_profile().compresses_large_images()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -2326,6 +2371,16 @@ fn default_whale_balance_scale() -> f64 {
 
 pub fn default_computer_use_mode() -> String {
     "js".to_string()
+}
+
+/// Computer Use 默认使用 Codex（ChatGPT.app）运行时，保持既有用户行为不变。
+pub fn default_computer_use_package() -> String {
+    "codex".to_string()
+}
+
+/// Claude Desktop Computer Use 默认以「后台控制」启动，和官方 Claude Desktop 一致。
+pub fn default_computer_use_claude_mode() -> String {
+    "background".to_string()
 }
 
 pub fn default_relay_base_url() -> String {
@@ -3305,6 +3360,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     }
     merge_bool_setting(target, source, "codexAppStandaloneQuotaUnlock");
     merge_bool_setting(target, source, "codexAppDisableWorkView");
+    merge_bool_setting(target, source, "codexAppSkipCloudSession");
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");
@@ -3872,7 +3928,12 @@ fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>
                 crate::relay_config::normalize_relay_profile_for_storage(&mut without_legacy_auth)?;
                 continue;
             }
-            return Err(error).with_context(|| format!("供应商 {} 配置无效，原存档未修改", profile.id));
+            // issue #3375：外层 {error} 只会打印这一条上下文，内层「具体哪个字段不通过」的
+            // 原因链会被吞掉，用户完全无从修起。这里把整条原因链（{:#}）直接拼进消息。
+            return Err(anyhow::anyhow!(
+                "供应商 {} 配置无效（原因：{error:#}），原存档未修改",
+                profile.id
+            ));
         }
     }
     Ok(())
@@ -3924,6 +3985,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
+    "imageCompress",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",

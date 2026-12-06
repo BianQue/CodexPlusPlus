@@ -13,6 +13,15 @@
 `includeSessionCursors` 和 `includeActivity` 必须显式开启；
 `activityPage` 每页至多 512 条，`activityRevision` 可避免重复传输未变活动。
 
+默认继续使用原内存读取器。`tokenSnapshot: true` 可显式选择试用独立的
+SQLite Token 断点快照，`tokenReader` 表示实际使用的 `sqlite` 或 `legacy`。
+省略此参数或设为 `false` 即可回退；活动查询仍使用原读取器。
+两种读取器各自保留增量工作状态，SQLite 读写失败或格式不受支持时
+回退原读取器，并返回 `tokenSnapshotError`，不会重置原数据库。
+这一阶段沿用原归并器、展示保留期及内存预算。原始观察随断点持久保存，
+超出当前归并覆盖时 `complete` 为 false，尚不支持独立的历史日汇总、
+归档回读和工具持久化。
+
 响应为 `accountingVersion:2` 的结构化 `days`，包含模型、供应商和
 `main/subagent/unknown` 分类、会话别名及父子关系、完整性和累计水位。
 本层替换基础读取器响应，不提供旧版的费用、价格和挂件展示字段；
@@ -26,11 +35,34 @@
 `reasoningKnown` 为 false 时不能把缺失计数当作精确的零。
 `accountingFingerprint` 和 `membershipFingerprint` 绑定事件与计数，
 不能单独证明扫描完整或分类正确。
+未按会话、轮次、模型或关键字筛选的查询，可传 `includeLegacySummary: true`
+读取当前实例用量存储目录中已有的 `daily-legacy-summary.json`。
+`legacyDays` 是独立的部分覆盖日摘要，不计入原生 `days`，也不提供逐笔指纹或分时明细。
 分段基线修正会改变受影响历史范围的计数和指纹；响应格式、计量单位不变，
 因此仍返回 `accountingVersion:2`。调用方应按新指纹替换旧结果，而非叠加。
 
 工具活动只保留已完成调用的成功、失败、退出状态及技能分类元数据，
 不返回命令、真实路径、正文和完整调用参数。默认不返回活动。
+
+`/usage/executions` 复用同一索引，分页和搜索已采集的调用元数据。
+`startAt` / `endAt` 为半开区间，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、
+`kind`（`skill`、`mcp`、`tool`）、`search`（名称、命名空间或技能名称）。
+返回 `items`（含调用 ID、会话 ID、时间、分类、状态和已证实的历时）、`summary`、
+`revision`、`nextCursor` 和 `coverage`。后续页传回同一查询的 `revision` 和游标；
+快照改变时返回 `stale`，应从第一页重查。`includeActivitySummary: true` 提供技能
+和 MCP 的分组时间轴；搜索不会改变分类总数。
+普通工具名称列表和搜索保留最近 7 天，更早调用保留身份并计入范围总数。
+Skill/MCP 名称与时间轴仍可读到最近 60 个本地日期的明细边界。
+调用状态为 `pending`（没有回执）、`running`、`completed`（已返回但未明确成功）、
+`success`、`failed` 或 `unknown`。`durationMs` 是从调用到匹配完成回执的时间差，
+没有完成证据时为 `null`；后台命令只在匹配到退出回执后更新原调用，不重复计数。
+内存索引未覆盖、调用身份冲突或请求超出保留期时返回 `partial`，已知数量是下限；
+`null` 表示当前无法确认数量，不能把缺失计数解释为零。旧读器不持久化日汇总，
+因此 `dailySummaries` 为空；更长范围的持续保留由持久索引完成。
+
+本接口不开放工具正文或图片。超长工具原文定位及归档计数需要
+持久索引；后续原文接口须有独立的权限审核，仅按已验证的本机会话调用、读取最近
+24 小时的片段，不接受任意文件路径，也不把正文/图片保存在用量索引。
 
 ## 资源与生命周期
 

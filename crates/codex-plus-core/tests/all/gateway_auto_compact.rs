@@ -75,7 +75,9 @@ fn deepseek_input() -> ProviderInput {
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }
 }

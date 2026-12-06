@@ -7,10 +7,12 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata};
 use std::path::Path;
 
+mod legacy_summary;
 mod structured;
 
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
 const MAX_QUERY_SEARCH_BYTES: usize = 1024;
+const TOKEN_SNAPSHOT_DB: &str = "usage-token-snapshot.sqlite";
 
 pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathBuf {
     let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
@@ -26,7 +28,11 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
 pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
     let directory = storage_dir(home, settings_path);
     let mut bytes = 0;
-    for database in ["usage-provider-cache.sqlite", "usage-summary.sqlite"] {
+    for database in [
+        "usage-provider-cache.sqlite",
+        "usage-summary.sqlite",
+        TOKEN_SNAPSHOT_DB,
+    ] {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let path = directory.join(format!("{database}{suffix}"));
             match fs::symlink_metadata(&path) {
@@ -60,11 +66,13 @@ fn storage_info_reports_only_current_usage_database_files() {
         ("usage-provider-cache.sqlite", 2048),
         ("usage-provider-cache.sqlite-shm", 64),
         ("usage-provider-cache.sqlite-journal", 16),
+        (TOKEN_SNAPSHOT_DB, 8192),
+        ("usage-token-snapshot.sqlite-wal", 1024),
         ("unrelated.sqlite", 1000),
     ] {
         fs::write(directory.join(name), vec![0; size]).unwrap();
     }
-    assert_eq!(storage_info(&home, &settings).unwrap()["bytes"], 6256);
+    assert_eq!(storage_info(&home, &settings).unwrap()["bytes"], 15472);
     assert_eq!(
         storage_info(&temp.path().join("other-home"), &settings).unwrap()["bytes"],
         0
@@ -88,11 +96,24 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     structured::query(&home, &options, query)
 }
 
+/// 复用本机用量历史的元数据快照，不读取工具输入输出正文。
+pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
+    let Ok(home) = fs::canonicalize(codex_home) else {
+        return json!({"status":"unavailable","complete":false,"message":"本机会话目录尚不可用"});
+    };
+    structured::query_executions(&home, query)
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {
         structured::clear(&home);
     }
+}
+
+/// 宿主启动和设置变更时同步证据采集，不依赖用量页面是否打开。
+pub fn sync_provider_capture(codex_home: &Path, settings_path: &Path) -> anyhow::Result<()> {
+    structured::sync_provider_capture(&fs::canonicalize(codex_home)?, settings_path)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -108,7 +129,7 @@ pub(crate) struct Tokens {
     cached_known: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 struct CacheAccounting {
     input: u64,
     read: u64,
@@ -333,7 +354,7 @@ impl Tokens {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct UsageHistoryBoundary {
     pub(crate) parent: Option<String>,
     start: Option<u64>,
@@ -483,7 +504,10 @@ fn query_accepts_long_utf8_filters_up_to_the_request_limit() {
         ("turnId", format!("{identity}x")),
         ("search", format!("{search}x")),
     ] {
-        assert!(Query::parse(&json!({(key):too_long}), today).is_none(), "{key}");
+        assert!(
+            Query::parse(&json!({(key):too_long}), today).is_none(),
+            "{key}"
+        );
     }
 }
 

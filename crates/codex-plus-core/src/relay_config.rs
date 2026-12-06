@@ -927,6 +927,20 @@ fn align_profile_model_with_active_goal_thread(home: &Path, profile: &RelayProfi
     if !declared.is_empty() && declared != model_list_head(profile) && declared != goal_model {
         return profile.clone();
     }
+    // issue #3441：这次 apply 带着用户明确选择的模型（写进 profile.model 字段、
+    // 与 live 根 model 不同）时，即使它恰好等于 model_list 第一条，也不得被目标
+    // 任务对齐拉回旧模型——否则切到列表第一条后请求仍走旧模型。显式意图只认
+    // profile.model 字段；config_contents 里的根 model = 是工具写入区（#1097/
+    // #2264 的固化污染都在那里），不作为显式切换的依据。live 根 model 为空
+    // （尚无 config.toml）时同样没有「切换前的旧状态」，维持 #2264 对齐。
+    let explicit = profile.model.trim();
+    if !explicit.is_empty()
+        && !live_root_model(home).trim().is_empty()
+        && explicit != goal_model
+        && explicit != live_root_model(home)
+    {
+        return profile.clone();
+    }
     let mut next = profile.clone();
     next.model = goal_model;
     // config_contents 里的工具写入 model 行会盖过注入的 profile.model
@@ -1030,6 +1044,14 @@ pub fn align_live_config_model_with_goal_thread(
         return Ok(false);
     }
     if goal_model == live {
+        return Ok(false);
+    }
+    // issue #3441：待迁移记录说明用户刚把默认模型明确切到 pending.to。live 与
+    // 之一致时，这次启动不得再用目标任务模型把它拉回旧模型（否则切到
+    // model_list 第一条后，重启又请求旧模型）。记录随后由
+    // apply_pending_thread_model_migration 消费，启动器必须先跑这里再消费。
+    let pending_migration_to = crate::codex_sqlite::peek_pending_thread_model_migration_to(home);
+    if pending_migration_to.is_some_and(|to| to == live) {
         return Ok(false);
     }
     let mut doc = parse_toml_document(&text)?;
@@ -2067,6 +2089,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
+        || profile.compresses_large_images()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -3856,8 +3879,15 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
             merge_toml_item(&mut target_doc["desktop"], &live_desktop);
         }
     }
-    // Windows 沙盒实现属于本机设置，切换模板时保留，避免重启后重新要求设置。
-    for key in ["sandbox_mode", "approval_policy", "sandbox_workspace_write", "windows"] {
+    // Windows 沙盒实现及终端偏好属于本机设置，切换模板时保留，避免重启后重新要求设置或丢失 WSL 偏好（#3457）。
+    for key in [
+        "sandbox_mode",
+        "approval_policy",
+        "sandbox_workspace_write",
+        "windows",
+        "integratedTerminalShell",
+        "open-in-target-preferences",
+    ] {
         if let Some(live_value) = live_doc.get(key).cloned() {
             merge_toml_item(&mut target_doc[key], &live_value);
         }
@@ -4577,15 +4607,18 @@ fn apply_model_catalog_to_config(
 }
 
 fn wsl_catalog_paths_enabled(home: &Path, config: &str) -> bool {
-    let read = |text: &str| -> Option<bool> {
-        let doc = parse_toml_document(text).ok()?;
-        doc.get("desktop")?.get("runCodexInWindowsSubsystemForLinux")?.as_bool()
-    };
     // 与最终写盘的 preserve_live_app_settings 保持相同优先级：桌面运行环境
-    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式。
-    read_optional_text(&home.join("config.toml")).ok().and_then(|text| read(&text))
-        .or_else(|| read(config))
-        .unwrap_or(false)
+    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式（#2591 / #3457）。
+    let live_mode = read_optional_text(&home.join("config.toml"))
+        .ok()
+        .and_then(|text| crate::wsl_network::codex_config_wsl_mode(&text));
+    if let Some(enabled) = live_mode {
+        return enabled;
+    }
+    if crate::wsl_network::codex_global_state_uses_wsl(home) {
+        return true;
+    }
+    crate::wsl_network::codex_config_wsl_mode(config).unwrap_or(false)
 }
 
 pub(crate) fn managed_catalog_pointer(home: &Path, relative: &str, config: &str) -> anyhow::Result<String> {
@@ -4984,15 +5017,64 @@ fn apply_model_catalog_to_config_with_live_policy(
     let mut doc = parse_toml_document(&config_text)?;
     doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
     top_level.remove_folded_keys(&mut doc);
-    // #2683 验收 2：显式 v1 时必须压下 [features] multi_agent_v2——上游 schema 明言
-    // 「An enabled features.multi_agent_v2 setting takes precedence」，闸门开着会单向
-    // 覆盖目录里的经典协议声明，只写目录不够。这里写显式 false（false 不属于
-    // enabled 形态，不会反向触发优先级），preserve_missing_table_keys 也不会把
-    // live 里的 true 补回来——显式写出的键优先于补缺逻辑。
-    if provider_multi_agent == Some("v1") {
+    // #2683 / #3486：供应商级选 v1 时始终压闸；生成的模型目录（含聚合网关与每模型覆盖）里存在
+    // 声明 multi_agent_version = "v1" 的条目时，若 live/当前配置启用了 `[features] multi_agent_v2`
+    // （或已有压闸存档），同样压下 multi_agent_v2 = false——上游 schema 明言
+    // 「An enabled features.multi_agent_v2 setting takes precedence」，未启用时则不污染 config.toml。
+    if provider_multi_agent == Some("v1")
+        || (catalog_declares_multi_agent_v1(&catalog_json)
+            && multi_agent_v2_gate_needed_for_catalog(home, &doc))
+    {
         gate_multi_agent_v2_for_v1(home, &mut doc);
     }
     Ok(normalize_optional_toml(doc))
+}
+
+/// 生成的 model_catalog_json 里是否有任一模型条目显式声明了 `multi_agent_version = "v1"`（#3486）。
+fn catalog_declares_multi_agent_v1(catalog_json: &str) -> bool {
+    serde_json::from_str::<Value>(catalog_json)
+        .ok()
+        .and_then(|value| value.get("models")?.as_array().cloned())
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                model
+                    .get("multi_agent_version")
+                    .and_then(Value::as_str)
+                    .is_some_and(|version| version == "v1")
+            })
+        })
+}
+
+/// 目录含 v1 条目时，是否需要压下 `[features] multi_agent_v2`：仅当 live 或当前文档
+/// 启用了 `multi_agent_v2`（布尔 true，或子表未显式 `enabled = false`），或已存在压闸存档。
+fn multi_agent_v2_gate_needed_for_catalog(home: &Path, doc: &DocumentMut) -> bool {
+    fn item_enables_v2(item: &Item) -> bool {
+        if let Some(enabled) = item.as_bool() {
+            return enabled;
+        }
+        if let Some(table) = item.as_table_like() {
+            return table
+                .get("enabled")
+                .and_then(Item::as_bool)
+                .unwrap_or(true);
+        }
+        false
+    }
+    if load_multi_agent_gate_stash(home).is_some() {
+        return true;
+    }
+    if doc
+        .get("features")
+        .and_then(Item::as_table_like)
+        .and_then(|features| features.get("multi_agent_v2"))
+        .is_some_and(item_enables_v2)
+    {
+        return true;
+    }
+    matches!(
+        live_multi_agent_v2_item(home),
+        Ok(Some(item)) if item_enables_v2(&item)
+    )
 }
 
 /// 自定义请求头条数上限：防止设置文件被撑爆以及表单渲染卡顿。
@@ -6595,6 +6677,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
+        || profile.compresses_large_images()
         || has_managed_proxy_config
     {
         if !profile.upstream_base_url.trim().is_empty() {
@@ -6979,6 +7062,7 @@ fn complete_relay_profile_config_with_proxy_port(
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
+        || profile.compresses_large_images()
     {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
@@ -7200,7 +7284,12 @@ fn merge_model_into_model_list(model: &str, model_list: &str) -> String {
         models.push(model.to_string());
     }
     for item in model_list.split(['\r', '\n', ',']).map(str::trim) {
-        if !item.is_empty() && !models.iter().any(|existing| existing == item) {
+        if !item.is_empty()
+            // 模型名不区分大小写（#3431）：聚合合成供应商的 model 字段继承自用户 Codex
+            // 配置快照的 `model =`，可能是旧的大小写写法，与池内规范名只差大小写时也要合并，
+            // 否则同名模型在 Codex 选择器里出现重复。
+            && !models.iter().any(|existing| existing.eq_ignore_ascii_case(item))
+        {
             models.push(item.to_string());
         }
     }
@@ -8479,6 +8568,123 @@ command = \"pwsh -File end.ps1\"
             ..RelayProfile::default()
         };
         assert!(relay_profile_model(&empty).trim().is_empty());
+    }
+
+    /// 聚合合成供应商（#3431）的 `model` 字段继承自用户 Codex 配置快照的 `model =`，
+    /// 可能与池内规范名只差大小写；并入模型列表时按不区分大小写去重，避免 Codex
+    /// 选择器里出现同名重复。
+    #[test]
+    fn merge_model_into_model_list_dedups_case_insensitively() {
+        let merged = merge_model_into_model_list(
+            "GPT-5.1-Codex",
+            "gpt-5.1-codex\ndeepseek-v4-flash\nDeepSeek-V4-Flash",
+        );
+        assert_eq!(merged, "GPT-5.1-Codex\ndeepseek-v4-flash");
+
+        // 无大小写冲突时原样保留全部条目。
+        let distinct =
+            merge_model_into_model_list("gpt-5.6-sol", "deepseek-v4-flash\nopenai/gpt-4o");
+        assert_eq!(distinct, "gpt-5.6-sol\ndeepseek-v4-flash\nopenai/gpt-4o");
+    }
+
+    /// 目标模式任务 fixture：home 里放带未归档 automation_runs 的 session 库。
+    fn seed_goal_thread(home: &Path, model: &str) {
+        let db_path = home.join("state_5.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT);
+             CREATE TABLE automation_runs(id TEXT PRIMARY KEY, thread_id TEXT, archived_reason TEXT, updated_at TEXT);
+             INSERT INTO threads VALUES('t1', '{model}');
+             INSERT INTO automation_runs VALUES('r1', 't1', NULL, '2026-01-01');",
+        ))
+        .unwrap();
+    }
+
+    /// issue #3441：用户明确把默认模型切到 model_list 第一条（declared == head）
+    /// 且 live 还是旧模型时，apply 不得用目标任务对齐把新模型拉回旧模型。
+    #[test]
+    fn explicit_switch_to_list_head_survives_goal_thread_alignment() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-a\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+        let aligned = align_profile_model_with_active_goal_thread(temp.path(), &profile);
+        assert_eq!(
+            aligned.model, "model-b",
+            "明确切换到列表第一条不得被拉回旧模型"
+        );
+    }
+
+    /// 对照（issue #2264）：declared == head == live 时仍是旧版工具写入的隐式
+    /// 默认，目标任务对齐照旧生效。
+    #[test]
+    fn tool_written_head_still_aligns_to_goal_thread_model() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+        let aligned = align_profile_model_with_active_goal_thread(temp.path(), &profile);
+        assert_eq!(aligned.model, "model-a");
+    }
+
+    /// issue #3441：启动对齐时，待迁移记录说明 live 默认模型是用户刚明确切换
+    /// 过去的（live == pending.to），不得再用目标任务模型把它拉回旧模型。
+    #[test]
+    fn startup_alignment_keeps_explicitly_switched_default_with_pending_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+
+        // 无待迁移记录：维持 #2264 的启动对齐（拉回目标任务模型）。
+        let changed = align_live_config_model_with_goal_thread(temp.path(), &profile).unwrap();
+        assert!(changed);
+        assert_eq!(
+            root_key_string(
+                &std::fs::read_to_string(temp.path().join("config.toml")).unwrap(),
+                "model",
+            )
+            .as_deref(),
+            Some("model-a"),
+        );
+
+        // 恢复 live 并写入待迁移记录：明确切换（to == live）时不回拉。
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        std::fs::write(
+            temp.path()
+                .join("codex-plus-pending-thread-model-migration.json"),
+            "{\"from\":[\"model-a\"],\"to\":\"model-b\"}",
+        )
+        .unwrap();
+        let changed = align_live_config_model_with_goal_thread(temp.path(), &profile).unwrap();
+        assert!(!changed, "pending 迁移记录说明 live 是用户明确切过去的");
+        assert_eq!(
+            root_key_string(
+                &std::fs::read_to_string(temp.path().join("config.toml")).unwrap(),
+                "model",
+            )
+            .as_deref(),
+            Some("model-b"),
+        );
+        assert_eq!(
+            crate::codex_sqlite::peek_pending_thread_model_migration_to(temp.path()),
+            Some("model-b".to_string()),
+            "对齐只读记录，不消费它",
+        );
     }
 
     /// issue #1097 问题 2：live config 的 `model =` 可能被污染成整段转义后的

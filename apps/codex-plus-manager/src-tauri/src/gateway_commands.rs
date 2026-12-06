@@ -77,8 +77,12 @@ pub struct GatewayPoolEntry {
     pub strip_responses_image_detail: bool,
     /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
     pub strip_responses_output_encrypted_content: bool,
+    /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
+    pub image_compress: bool,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
+    /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
+    pub multi_agent: String,
     /// 上次检查时上游有、列表里没有的模型（界面提示新模型）。
     pub upstream_new: Vec<String>,
     /// 上次检查时列表里有、上游已经没有的模型。
@@ -304,7 +308,9 @@ fn pool_entry(
         strip_image_generation_tool: relay.strip_image_generation_tool,
         strip_responses_image_detail: relay.strip_responses_image_detail,
         strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
+        image_compress: relay.image_compress,
         disable_tool_search: relay.disable_tool_search,
+        multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
         upstream_gone: upstream.1,
         quota: codex_plus_core::gateway::quota::quota_for_relay(relay),
@@ -614,6 +620,9 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     } else {
         String::new()
     };
+    let selected_ref = codex_plus_core::native_auth::selection_account_ref(&settings);
+    let mut scope_slot: std::collections::HashMap<String, (usize, u8)> =
+        std::collections::HashMap::new();
     for provider in &gateway.providers {
         if codex_plus_core::official_login::official_login_from_auth_contents(
             &provider.relay.auth_contents,
@@ -628,20 +637,40 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         let name = provider.relay.name.clone();
         if !live.trim().is_empty()
             && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
-            && (actual_account_ref.is_none()
-                || codex_plus_core::native_auth::selection_account_ref(&settings)
-                    == Some(provider.relay.id.as_str()))
+            && (actual_account_ref.is_none() || selected_ref == Some(provider.relay.id.as_str()))
         {
             actual_account_ref = Some(provider.relay.id.clone());
             actual_label = name.clone();
         }
-        accounts.push(NativeAuthAccount {
+        let item = NativeAuthAccount {
             id: provider.relay.id.clone(),
             name,
             email: String::new(),
             workspace_id: account_id,
             source: provider.source.clone(),
-        });
+        };
+        // 同一个 ChatGPT 账号可能存在多个未选中的 native:external 历史备份（#3451）：
+        // 下拉列表按账号去重，优先保留当前选中项 > 共享池正式账号 > 最新备份。
+        let priority = if selected_ref == Some(provider.relay.id.as_str()) {
+            3
+        } else if provider.source != "native:external" {
+            2
+        } else {
+            1
+        };
+        if let Some(scope) =
+            codex_plus_core::native_auth::account_scope(&provider.relay.auth_contents)
+        {
+            if let Some((slot, prev_priority)) = scope_slot.get_mut(&scope) {
+                if priority >= *prev_priority {
+                    accounts[*slot] = item;
+                    *prev_priority = priority;
+                }
+                continue;
+            }
+            scope_slot.insert(scope, (accounts.len(), priority));
+        }
+        accounts.push(item);
     }
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {
@@ -1332,11 +1361,12 @@ pub fn reset_gateway_model_selections(agent: String) -> CommandResult<Option<Gat
     respond("已清除历史模型选择。", "清除历史模型选择失败", refresh_agents(result))
 }
 
-/// 网关全局选项：Key 轮换方式、退出时恢复直连。
+/// 网关全局选项：Key 轮换方式、认证失败自动停用 Key、退出时恢复直连。
 #[tauri::command]
 pub fn save_gateway_options(
     key_rotation: String,
     restore_on_exit: bool,
+    disable_on_auth_error: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = (|| {
         let (gateway, ()) = GatewayStore::default().update(|gateway| {
@@ -1344,9 +1374,15 @@ pub fn save_gateway_options(
                 "roundRobin" => KeyRotationMode::RoundRobin,
                 _ => KeyRotationMode::Sticky,
             };
+            if let Some(enabled) = disable_on_auth_error {
+                gateway.key_policy.disable_on_auth_error = enabled;
+            }
             gateway.restore_on_exit = restore_on_exit;
             Ok(())
         })?;
+        if disable_on_auth_error == Some(false) {
+            codex_plus_core::gateway::key_pool::clear_auth_disabled();
+        }
         Ok(gateway)
     })();
     respond("网关选项已保存。", "保存网关选项失败", result)
@@ -2506,7 +2542,9 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     apply::create_provider_owned(
@@ -4101,6 +4139,9 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
+            }
+            "reset_gateway_key_health" => {
+                to_value(reset_gateway_key_health(arg(&args, "relayId")?))
             }
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),

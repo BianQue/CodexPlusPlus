@@ -26,7 +26,7 @@ use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
     GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, ProviderPrice,
-    new_client_token,
+    ProviderPriceArchive, new_client_token,
 };
 use crate::settings::{
     BackendSettings, RelayApiKey, RelayMode, RelayProfile, RelayProtocol, SettingsStore,
@@ -550,6 +550,8 @@ fn codex_model_metadata(
     let relays = route::binding_pool_relays(gateway, binding);
     let mut member_catalogs: Vec<Option<Vec<Value>>> = vec![None; relays.len()];
     let pinned_alias = route::codex_pinned_default_alias(gateway, binding);
+    let mut seen_visible_provider_models: std::collections::HashSet<(usize, String)> =
+        std::collections::HashSet::new();
     let mut metadata = Map::new();
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
         if let Some(id) = model
@@ -571,6 +573,11 @@ fn codex_model_metadata(
             let group_rejects_search = members
                 .iter()
                 .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay));
+            let distinct_providers = members
+                .iter()
+                .map(|(relay, _)| relay.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             let mut member_fields = Vec::new();
             for (relay, upstream) in members {
                 let Some(index) = relays.iter().position(|candidate| candidate.id == relay.id)
@@ -611,6 +618,7 @@ fn codex_model_metadata(
             }
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             // 设了图像输入模型（#3150）：带图片的请求只发给它，组就能收图，原图细节按图像输入模型的算。
             if !group.image_input_model.trim().is_empty() {
                 let image_fields: Vec<Map<String, Value>> =
@@ -682,7 +690,13 @@ fn codex_model_metadata(
             }
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
+            let distinct_providers = members
+                .iter()
+                .map(|(relay, _)| relay.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             let all_support_fast = !members.is_empty()
                 && members.iter().all(|(relay, _)| {
                     relays
@@ -749,26 +763,37 @@ fn codex_model_metadata(
                 );
                 fields.insert("codex_plus_group".into(), json!("自动组"));
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
-                // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集。
-                let member_fields: Vec<Map<String, Value>> =
-                    route::codex_model_members(gateway, binding, &model)
-                        .iter()
-                        .filter_map(|(member, member_upstream)| {
-                            let index = relays.iter().position(|relay| relay.id == member.id)?;
-                            member_catalog_entry(
-                                gateway,
-                                &mut member_catalogs,
-                                &relays,
-                                index,
-                                member_upstream,
-                            )
-                        })
-                        .map(|entry| catalog_ui_fields(&entry))
-                        .collect();
+                // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集，子代理协议收敛防 409。
+                let auto_members = route::codex_model_members(gateway, binding, &model);
+                let distinct_providers = auto_members
+                    .iter()
+                    .map(|(member, _)| member.id.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let member_fields: Vec<Map<String, Value>> = auto_members
+                    .iter()
+                    .filter_map(|(member, member_upstream)| {
+                        let index = relays.iter().position(|relay| relay.id == member.id)?;
+                        member_catalog_entry(
+                            gateway,
+                            &mut member_catalogs,
+                            &relays,
+                            index,
+                            member_upstream,
+                        )
+                    })
+                    .map(|entry| catalog_ui_fields(&entry))
+                    .collect();
                 narrow_image_capability(&mut fields, &member_fields);
+                narrow_multi_agent_version(
+                    &mut fields,
+                    &member_fields,
+                    distinct_providers.max(providers),
+                );
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
+                narrow_multi_agent_version(&mut fields, &[], providers);
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
@@ -824,10 +849,19 @@ fn codex_model_metadata(
         if crate::relay_config::upstream_rejects_tool_search(relay) {
             fields.insert("supports_search_tool".into(), json!(false));
         }
-        // 固定默认模型的裸名别名（#3179）：只给 spawn_agent 等按名字查目录的地方认，选择器里不重复显示。
-        if pinned_alias
+        // 固定默认模型的裸名别名（#3179），以及同一供应商下已露出主条目后的同源重复形态
+        // （如历史 model_selections / extra_models 残留的 `<id>/<model>` 与裸名并存，#3488）：
+        // 留在目录里供 spawn_agent 与旧会话查元数据，但标记 visibility=hide 避免选择器重复显示。
+        let canonical_key = (
+            index,
+            route::strip_self_prefix(&relay.id, &upstream).to_ascii_lowercase(),
+        );
+        let is_pinned_alias = pinned_alias
             .as_deref()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(&model))
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(&model));
+        if is_pinned_alias
+            || (route::strip_self_prefix(&relay.id, &model).eq_ignore_ascii_case(&canonical_key.1)
+                && !seen_visible_provider_models.insert(canonical_key))
         {
             fields.insert("visibility".into(), json!("hide"));
         }
@@ -1036,6 +1070,12 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         // 纯文本模型也宣称收图，供应商里声明了收图的模型反而丢掉声明。
         "input_modalities",
         "supports_image_detail_original",
+        // 单次输出上限：写 DSH/Pi 配置时优先用它，没有才按窗口推算。
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_tokens",
+        // Multi-Agent 子代理协议版本（#3486）：保留供应商级与模型级 v1/v2/disabled 声明。
+        "multi_agent_version",
     ] {
         if let Some(value) = entry.get(key).filter(|value| !value.is_null()) {
             fields.insert(key.to_string(), value.clone());
@@ -1056,6 +1096,132 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         }
     }
     fields
+}
+
+/// Agent 模型列表一项在网关目录里的能力，供写入 `~/.pi/agent/models.json` 等配置时对照。
+pub struct ModelEntryCatalogCaps {
+    /// 与目录条目的 `input_modalities` 一致；多家时取交集，模型组设了图像输入模型时同样补上 image（#3150）。
+    /// 都没声明时为空，写入端再回退为 `["text"]`。
+    pub input_modalities: Vec<String>,
+    /// 目录条目的 `supported_reasoning_levels` 是否非空（模型组取第一个成员，与目录一致）。
+    pub reasoning: bool,
+    /// 目录条目的 `default_reasoning_level`：选择器的初始档。取第一个声明了它的成员，
+    /// 且必须落在该项自己的档位表里（写进 DSH 配置时，不在表里会让整条路由不可用）。
+    pub default_reasoning_level: Option<String>,
+    /// 目录条目的单次输出上限：多家声明过的取最小值（与窗口取最小一致，宁小勿大）。
+    /// 都没声明时为空，写入端再按窗口推算。
+    pub max_output_tokens: Option<u64>,
+}
+
+/// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
+pub fn model_entry_catalog_caps(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> ModelEntryCatalogCaps {
+    let relays = route::binding_pool_relays(gateway, binding);
+    let mut cache = vec![None; relays.len()];
+    let members = route::model_entry_members(gateway, binding, model);
+    let member_fields: Vec<Map<String, Value>> = members
+        .iter()
+        .filter_map(|(relay, upstream)| {
+            let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
+            member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+        })
+        .map(|entry| catalog_ui_fields(&entry))
+        .collect();
+    let mut fields = Map::new();
+    narrow_image_capability(&mut fields, &member_fields);
+    if let Some(id) = model
+        .get(..GROUP_MODEL_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))
+        .map(|_| &model[GROUP_MODEL_PREFIX.len()..])
+        && let Some(group) = gateway
+            .groups
+            .iter()
+            .find(|group| group.id.eq_ignore_ascii_case(id))
+        && !group.image_input_model.trim().is_empty()
+    {
+        let image_fields: Vec<Map<String, Value>> =
+            route::group_image_input_members(gateway, binding, group)
+                .iter()
+                .filter_map(|(relay, upstream)| {
+                    let index = relays
+                        .iter()
+                        .position(|candidate| candidate.id == relay.id)?;
+                    member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+                })
+                .map(|entry| catalog_ui_fields(&entry))
+                .collect();
+        open_image_capability(&mut fields, &image_fields);
+    }
+    let input_modalities = fields
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|modality| !modality.is_empty())
+        .map(str::to_string)
+        .collect();
+    // 该项声明的思考档位名（模型组取第一个成员，与目录口径一致）。
+    let declared_levels: Vec<String> = member_fields
+        .first()
+        .and_then(|fields| fields.get("supported_reasoning_levels"))
+        .and_then(Value::as_array)
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| {
+                    level.as_str().or_else(|| {
+                        level.get("effort").and_then(Value::as_str)
+                    })
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reasoning = !declared_levels.is_empty();
+    // 默认档：取第一个声明了它的成员，且必须落在上面那张表里——不在表里的档位写进
+    // DSH 配置会让整条路由不可用，宁可不给。
+    let default_reasoning_level = member_fields
+        .iter()
+        .find_map(|fields| {
+            fields
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|level| !level.is_empty())
+                .map(str::to_string)
+        })
+        .filter(|level| declared_levels.iter().any(|known| known == level));
+    // 输出上限：多家声明过的取最小值，与窗口取最小一致（宁小勿大，保证每家都装得下）。
+    let max_output_tokens = member_fields
+        .iter()
+        .filter_map(|fields| {
+            ["max_output_tokens", "max_completion_tokens", "output_tokens"]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(Value::as_u64))
+        })
+        .min();
+    ModelEntryCatalogCaps {
+        input_modalities,
+        reasoning,
+        default_reasoning_level,
+        max_output_tokens,
+    }
+}
+
+/// Agent 模型列表里一项的输入模态：与同一轮写入的网关目录 `input_modalities` 一致。
+pub fn model_entry_input_modalities(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Vec<String> {
+    model_entry_catalog_caps(gateway, binding, model).input_modalities
 }
 
 /// 一项会发给几家（模型组、多家自动切换、未知声明按默认模型兜底）时，图片能力取各家的交集：
@@ -1084,6 +1250,30 @@ fn narrow_image_capability(fields: &mut Map<String, Value>, members: &[Map<Strin
             "supports_image_detail_original".into(),
             json!(originals.iter().all(|original| *original)),
         );
+    }
+}
+
+/// 多成员聚合条目（模型组、多家自动切换、未知声明按默认模型兜底）的 Multi-Agent 协议收敛（#3486）：
+/// - 全部成员均显式声明 `disabled` 时保留 `disabled`；
+/// - 只要可能跨不同供应商切换（`distinct_providers > 1`）或任一成员声明 `v1` / `disabled`，
+///   收敛为 `v1`，避免加密子代理载荷跨上游触发 `encrypted_agent_recovery_owner_conflict` (409)。
+fn narrow_multi_agent_version(
+    fields: &mut Map<String, Value>,
+    members: &[Map<String, Value>],
+    distinct_providers: usize,
+) {
+    let versions: Vec<&str> = members
+        .iter()
+        .filter_map(|member| member.get("multi_agent_version").and_then(Value::as_str))
+        .collect();
+    if !versions.is_empty() && versions.iter().all(|version| *version == "disabled") {
+        fields.insert("multi_agent_version".into(), json!("disabled"));
+    } else if distinct_providers > 1
+        || versions
+            .iter()
+            .any(|version| matches!(*version, "v1" | "disabled"))
+    {
+        fields.insert("multi_agent_version".into(), json!("v1"));
     }
 }
 
@@ -1119,7 +1309,7 @@ fn open_image_capability(fields: &mut Map<String, Value>, image_members: &[Map<S
 
 /// 模型 ID 的显示写法，和管理器界面一致：品牌词按正式写法（GPT、DeepSeek、GLM），
 /// `v4`、`k2` 这类字母 + 数字大写，其余首字母大写。已经带大写的原样保留。
-fn pretty_model_name(model: &str) -> String {
+pub(crate) fn pretty_model_name(model: &str) -> String {
     const WORDS: &[(&str, &str)] = &[
         ("gpt", "GPT"),
         ("glm", "GLM"),
@@ -3146,7 +3336,9 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
     if bearer {
@@ -3205,7 +3397,9 @@ pub fn copy_grok_profile(
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
     if !windows.is_empty() {
@@ -3521,12 +3715,26 @@ pub struct ProviderInput {
     /// 转发前移除顶层 `include` 里的 `output.encrypted_content`；不传表示不改。
     #[serde(default)]
     pub strip_responses_output_encrypted_content: Option<bool>,
+    /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
+    #[serde(default)]
+    pub image_compress: Option<bool>,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
+    /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）；不传表示不改。
+    #[serde(default)]
+    pub multi_agent: Option<String>,
     /// 自定义请求头（#3075）；不传表示不改（编辑时保留原来的）。敏感头没改时回传 `keep`。
     #[serde(default)]
     pub custom_headers: Option<Vec<crate::gateway::provider_headers::ProviderHeaderInput>>,
+}
+
+fn clean_multi_agent(value: &str) -> String {
+    match value.trim() {
+        "v1" => "v1".to_string(),
+        "v2" => "v2".to_string(),
+        _ => String::new(),
+    }
 }
 
 /// 代理地址只接受 http / https / socks5，空串表示不单独走代理。
@@ -3586,7 +3794,13 @@ fn build_relay(
     relay.strip_responses_output_encrypted_content = input
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
+    relay.image_compress = input.image_compress.unwrap_or(false);
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
+    relay.multi_agent = input
+        .multi_agent
+        .as_deref()
+        .map(clean_multi_agent)
+        .unwrap_or_default();
     // 存盘前的规范化会再按 relay_headers 校验一次。
     relay.custom_headers = custom_headers;
     if keys.len() > 1 {
@@ -3788,8 +4002,14 @@ fn update_provider_in(
         if let Some(value) = input.strip_responses_output_encrypted_content {
             provider.relay.strip_responses_output_encrypted_content = value;
         }
+        if let Some(value) = input.image_compress {
+            provider.relay.image_compress = value;
+        }
         if let Some(value) = input.disable_tool_search {
             provider.relay.disable_tool_search = value;
+        }
+        if let Some(value) = input.multi_agent.as_deref() {
+            provider.relay.multi_agent = clean_multi_agent(value);
         }
         if input.price.is_some() {
             provider.price = clean_price(input.price.clone());
@@ -3857,15 +4077,24 @@ fn update_provider_in(
         relay.strip_responses_output_encrypted_content =
             provider.relay.strip_responses_output_encrypted_content;
     }
+    // 没传「大图压缩」时沿用原来的选择。
+    if input.image_compress.is_none() {
+        relay.image_compress = provider.relay.image_compress;
+    }
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
         relay.disable_tool_search = provider.relay.disable_tool_search;
+    }
+    // 没传「Multi-Agent 协议」时沿用原来的选择（#3486）。
+    if input.multi_agent.is_none() {
+        relay.multi_agent = provider.relay.multi_agent.clone();
     }
     // 地址换到别的站点时丢掉 new-api 访问令牌，免得把它发给新站点（#2793）。
     if newapi_access_origin(&relay) != newapi_access_origin(&provider.relay) {
         provider.newapi_access = None;
     }
     provider.relay = relay;
+    crate::gateway::credentials::ensure_enabled_credential(provider);
     provider.price = clean_price(input.price.clone());
     if let Some(prices) = &input.model_prices {
         provider.model_prices = clean_model_prices(prices.clone());
@@ -3876,14 +4105,32 @@ fn update_provider_in(
     Ok(())
 }
 
-/// 供应商详情里列出的一个已保存 Key（#2782）：只有标识和打码后的样子，Key 原文不出后端。
+/// 供应商详情里列出的一个已保存 Key（#2782）：只有标识、自定义备注和打码后的样子，Key 原文不出后端。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderKeyView {
     /// 稳定标识：命名 Key 的 id（单 Key 供应商通常是 `default`），删除 / 替换按它找。
     pub id: String,
+    /// 用户给这个 Key 起的备注名（#3367）；未填或只是自动生成的占位（如 `默认`、`Key 1`）时为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// 打码后的 Key，如 `sk-abc…wxyz`。
     pub masked: String,
+}
+
+/// 判断 Key 名称是否为用户手填的备注，过滤自动生成的占位名称（`默认`、`Key 1`、`导入` 等）。
+pub(crate) fn custom_key_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "默认" {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("Key ")
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Key 打码：只露头尾，露出的总长不超过 Key 的三分之一左右。
@@ -3937,6 +4184,7 @@ pub fn provider_keys(relay: &RelayProfile) -> Vec<ProviderKeyView> {
         .filter(|entry| !entry.api_key.trim().is_empty())
         .map(|entry| ProviderKeyView {
             id: entry.id.clone(),
+            name: custom_key_name(&entry.name).unwrap_or_default(),
             masked: mask_api_key(&entry.api_key),
         })
         .collect()
@@ -3955,10 +4203,10 @@ fn clean_new_key(key: &str) -> anyhow::Result<String> {
 }
 
 /// 找到要改 Key 的供应商；订阅账号这类不用 Key 的报错。
-fn keyed_relay_mut<'a>(
+fn keyed_provider_mut<'a>(
     gateway: &'a mut GatewaySettings,
     id: &str,
-) -> anyhow::Result<&'a mut RelayProfile> {
+) -> anyhow::Result<&'a mut GatewayProvider> {
     let Some(provider) = gateway
         .providers
         .iter_mut()
@@ -3971,7 +4219,14 @@ fn keyed_relay_mut<'a>(
         bail!("这个供应商不用 API Key（订阅账号请重新登录）");
     }
     ensure_named_keys(&mut provider.relay);
-    Ok(&mut provider.relay)
+    Ok(provider)
+}
+
+fn keyed_relay_mut<'a>(
+    gateway: &'a mut GatewaySettings,
+    id: &str,
+) -> anyhow::Result<&'a mut RelayProfile> {
+    Ok(&mut keyed_provider_mut(gateway, id)?.relay)
 }
 
 /// 改完 Key 后整理：当前选中的 Key 被删时换成第一个，`api_key` 跟上，导入时带的 auth / config 文本同步。
@@ -4051,11 +4306,17 @@ pub fn delete_provider_key(
     key_id: &str,
 ) -> anyhow::Result<GatewaySettings> {
     store.update(|gateway| {
-        let relay = keyed_relay_mut(gateway, id)?;
-        let Some(position) = relay.api_keys.iter().position(|entry| entry.id == key_id) else {
+        let provider = keyed_provider_mut(gateway, id)?;
+        let Some(position) = provider
+            .relay
+            .api_keys
+            .iter()
+            .position(|entry| entry.id == key_id)
+        else {
             bail!("这个 Key 已经不在了，刷新后再试");
         };
-        let remaining = relay
+        let remaining = provider
+            .relay
             .api_keys
             .iter()
             .filter(|entry| entry.id != key_id && !entry.api_key.trim().is_empty())
@@ -4063,8 +4324,12 @@ pub fn delete_provider_key(
         if remaining == 0 {
             bail!("至少要保留一个 Key；要换掉它请用「替换」");
         }
-        relay.api_keys.remove(position);
-        finish_key_edit(relay)
+        provider.relay.api_keys.remove(position);
+        finish_key_edit(&mut provider.relay)?;
+        provider.credentials.settings.remove(key_id);
+        provider.credentials.order.retain(|item| item != key_id);
+        crate::gateway::credentials::ensure_enabled_credential(provider);
+        Ok(())
     })?;
     forget_key_state(id, key_id);
     store.load()
@@ -4376,6 +4641,23 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
 pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> bool {
     {
         let before = gateway.providers.len();
+        // 先把价格存档：删掉（账号退出登录、直连供应商没了等）后「用量」里的旧记录
+        // 还能按原价估算费用。只存价格，不存凭据等连接资料。
+        for provider in gateway
+            .providers
+            .iter()
+            .filter(|provider| provider.relay.id == id)
+        {
+            if provider.price.is_some() || !provider.model_prices.is_empty() {
+                gateway.forgotten_prices.insert(
+                    provider.relay.id.clone(),
+                    ProviderPriceArchive {
+                        price: provider.price.clone(),
+                        model_prices: provider.model_prices.clone(),
+                    },
+                );
+            }
+        }
         gateway.providers.retain(|provider| provider.relay.id != id);
         if gateway.providers.len() == before {
             return false;
@@ -5152,6 +5434,66 @@ mod tests {
         assert_eq!(catalog(&gateway)["gpt-6.2-astra"]["service_tiers"], json!([]));
     }
 
+    #[test]
+    fn model_entry_input_modalities_matches_gateway_catalog() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "codexplus".into(),
+                    protocol: RelayProtocol::ChatCompletions,
+                    base_url: "https://gateway.test/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "gpt-6.2-sol".into(),
+                    model_list: "gpt-6.2-sol\ndeepseek-v4-flash".into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "gpt-6.2-sol".into(),
+            extra_models: vec!["deepseek-v4-flash".into()],
+            token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
+            ..AgentBinding::default()
+        };
+        let modalities = |gateway: &GatewaySettings, model: &str| {
+            model_entry_input_modalities(gateway, &binding, model)
+        };
+        assert_eq!(modalities(&gateway, "gpt-6.2-sol"), vec!["text", "image"]);
+        assert_eq!(modalities(&gateway, "deepseek-v4-flash"), vec!["text"]);
+
+        let catalog = codex_gateway_model_catalog(&gateway, &binding);
+        let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        for model in ["gpt-6.2-sol", "deepseek-v4-flash"] {
+            assert_eq!(
+                metadata[model]["input_modalities"],
+                json!(modalities(&gateway, model)),
+                "{model}"
+            );
+        }
+
+        let models = crate::gateway::agents::connect::wiring(&gateway, &binding, "pi", 57321).models;
+        let by_id = |id: &str| models.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(by_id("gpt-6.2-sol").input_modalities, vec!["text", "image"]);
+        assert!(by_id("gpt-6.2-sol").supports_reasoning);
+        assert_eq!(by_id("deepseek-v4-flash").input_modalities, vec!["text"]);
+        assert!(by_id("deepseek-v4-flash").supports_reasoning);
+
+        gateway.providers[0].relay.model_metadata =
+            r#"{"gpt-6.2-sol":{"input_modalities":["text"]}}"#.into();
+        assert_eq!(modalities(&gateway, "gpt-6.2-sol"), vec!["text"]);
+        let models = crate::gateway::agents::connect::wiring(&gateway, &binding, "pi", 57321).models;
+        assert_eq!(
+            models
+                .iter()
+                .find(|entry| entry.id == "gpt-6.2-sol")
+                .unwrap()
+                .input_modalities,
+            vec!["text"]
+        );
+    }
+
     /// #2746：没登录时的托管供应商要被原生 Fast 认成本机 API 配置；登录后是 openai 身份，
     /// 交给原生的账号门控。
     #[test]
@@ -5174,7 +5516,9 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "",
@@ -5223,7 +5567,9 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "",

@@ -3854,6 +3854,14 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Ok(shutdown) => shutdown,
         Err(error) => {
             let message = restart_stop_failure_message(&error);
+            if matches!(error, RestartStopError::Runtime(_)) {
+                let _ = save_requested_launch_status(
+                    &request,
+                    "failed",
+                    &message,
+                    current_timestamp_ms(),
+                );
+            }
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.restart_stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
@@ -5259,6 +5267,11 @@ fn spawn_weixin_connect(
     drop(runtime);
     let status = weixin_status();
     if let Ok(mut current) = status.lock() {
+        if !current.account_id.is_empty() && current.account_id != config.account_id {
+            current.processed_messages = 0;
+            current.failed_messages = 0;
+            current.recent_failures.clear();
+        }
         current.state = "starting".to_string();
         current.message = "正在启动微信连接...".to_string();
         current.account_id = config.account_id.clone();
@@ -5501,9 +5514,7 @@ pub fn save_settings(
             if shared(&previous) != shared(&settings) {
                 crate::gateway_commands::refresh_after_codex_profiles_changed();
             }
-            if !settings.usage_history_enabled {
-                codex_plus_launcher::clear_usage_history();
-            }
+            codex_plus_launcher::sync_usage_history_capture();
             if let Ok(runtime) = weixin_runtime().lock()
                 && let Some(runtime) = runtime.as_ref()
             {
@@ -5534,7 +5545,7 @@ pub fn save_settings(
                 &previous.codex_app_dream_skin_theme_config,
             );
             failed(
-                &format!("保存设置失败：{error}"),
+                &format!("保存设置失败：{error:#}"),
                 fallback_settings_payload(),
             )
         }
@@ -7776,6 +7787,18 @@ pub async fn refresh_script_market(force: Option<bool>) -> CommandResult<ScriptM
             failed_script_market_payload(&format!("脚本市场加载失败：{error:#}")),
         ),
     }
+}
+
+#[tauri::command]
+pub async fn list_native_installed_plugins() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        codex_plus_core::plugin_market::native_installed_plugins(
+            &codex_plus_core::codex_home::default_codex_home_dir(),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -10217,6 +10240,7 @@ pub fn set_settings_path(path: String) -> CommandResult<SettingsPayload> {
             fallback_settings_payload(),
         );
     }
+    codex_plus_launcher::sync_usage_history_capture();
     settings_payload(
         "配置文件路径已更新；重新打开管理器后所有组件都会使用新路径。",
         "路径更新后重新读取失败",
@@ -10273,6 +10297,7 @@ pub fn reset_settings_path() -> CommandResult<SettingsPayload> {
             fallback_settings_payload(),
         );
     }
+    codex_plus_launcher::sync_usage_history_capture();
     settings_payload("已恢复默认配置文件路径。", "恢复默认路径后重新读取失败")
 }
 
@@ -10280,7 +10305,10 @@ pub fn reset_settings_path() -> CommandResult<SettingsPayload> {
 pub fn reset_settings() -> CommandResult<SettingsPayload> {
     let settings = BackendSettings::default();
     match SettingsStore::default().save(&settings) {
-        Ok(()) => settings_payload("设置已重置为默认值。", "设置重置后重新读取失败"),
+        Ok(()) => {
+            codex_plus_launcher::sync_usage_history_capture();
+            settings_payload("设置已重置为默认值。", "设置重置后重新读取失败")
+        }
         Err(error) => failed(
             &format!("重置设置失败：{error}"),
             SettingsPayload {

@@ -322,18 +322,33 @@ pub struct UpstreamMetaRecord {
     pub windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasoning: BTreeMap<String, SyncedReasoning>,
+    /// 上游 `/models` 里声明的输入 / 输出模态，供网关模型列表原样转给客户端（DSH 拉模型时读）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modalities: BTreeMap<String, SyncedModalities>,
 }
 
 impl UpstreamMetaRecord {
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.reasoning.is_empty()
+        self.windows.is_empty() && self.reasoning.is_empty() && self.modalities.is_empty()
     }
 
     /// 去掉 `gone` 判定为已删除的模型的记录。
     pub fn retain_models(&mut self, keep: impl Fn(&str) -> bool) {
         self.windows.retain(|model, _| keep(model));
         self.reasoning.retain(|model, _| keep(model));
+        self.modalities.retain(|model, _| keep(model));
     }
+}
+
+/// 上游给一个模型声明的输入 / 输出模态（`architecture.input_modalities` 等）。
+/// 只保留网关用得上的那几种，其余（`file`、`video` 之类）原样留着由客户端自己判断。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedModalities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
 }
 
 /// 同步写入的一组思考等级。
@@ -495,6 +510,35 @@ pub struct ProviderPrice {
     pub cached_input: f64,
     #[serde(default)]
     pub output: f64,
+}
+
+/// 已删除供应商留下的价格存档（见 [`GatewaySettings::forgotten_prices`]）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPriceArchive {
+    /// 没单独填价的模型用的默认价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<ProviderPrice>,
+    /// 按模型的价格：键是上游模型名（不带供应商前缀）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ProviderPrice>,
+}
+
+impl ProviderPriceArchive {
+    /// 与 [`GatewayProvider::price_for`] 同一规则：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），
+    /// 找不到用默认价。
+    pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        let slug = slug.trim();
+        self.model_prices
+            .iter()
+            .find(|(name, _)| {
+                let (name, _) = crate::model_suffix::parse_model_suffix(name.trim());
+                name.trim().eq_ignore_ascii_case(slug)
+            })
+            .map(|(_, price)| price)
+            .or(self.price.as_ref())
+    }
 }
 
 fn enabled_by_default() -> bool {
@@ -835,14 +879,28 @@ pub enum KeyRotationMode {
     RoundRobin,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPolicy {
     #[serde(default, deserialize_with = "lenient")]
     pub mode: KeyRotationMode,
+    /// 上游返回 401/403 认证失败时自动在内存中停用该 Key（默认开）；
+    /// 关闭后改为短冷却自动恢复，避免自建中转偶发鉴权报错把单 Key 停死（#3386）。
+    #[serde(default = "enabled_by_default")]
+    pub disable_on_auth_error: bool,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Default for KeyPolicy {
+    fn default() -> Self {
+        Self {
+            mode: KeyRotationMode::default(),
+            disable_on_auth_error: true,
+            extra: Map::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -868,6 +926,10 @@ pub struct GatewaySettings {
     /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
+    /// 已删除供应商的价格存档：键是供应商 id。供应商被删（账号退出登录、直连供应商没了、
+    /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forgotten_prices: BTreeMap<String, ProviderPriceArchive>,
     /// 网关的路由组。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
@@ -942,6 +1004,7 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
             tray_panel: true,
             lightweight_on_close: false,
@@ -967,6 +1030,12 @@ impl GatewaySettings {
         self.providers
             .iter()
             .find(|provider| provider.relay.id == id)
+    }
+
+    /// 已删除供应商（[`Self::forgotten_prices`]）按原价找某个模型的价格：
+    /// 「用量」里旧记录的估算兜底。供应商还在时一律用 [`Self::provider`] 的现价。
+    pub fn forgotten_price_for(&self, id: &str, model: &str) -> Option<&ProviderPrice> {
+        self.forgotten_prices.get(id)?.price_for(model)
     }
 
     /// 按凭据引用（`<供应商 id>` 或 `<供应商 id>~<账号 id>`，见 [`RelayProfile::credential_ref`]）
@@ -1372,7 +1441,9 @@ fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::c
             None => (Default::default(), false),
         }
     };
-    normalize_providers(&mut settings);
+    if normalize_providers(&mut settings) {
+        report.changed = true;
+    }
     // 引用记录的兼容快照（#3358）缺了或过期了（在 Codex 里改过连接资料）：顺手写回刷新。
     // 只在这次真按 settings.json 同步过时判断，没读到 settings.json 时不动快照。
     if synced
@@ -1426,7 +1497,8 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
     Ok((settings, snapshots))
 }
 
-fn normalize_providers(settings: &mut GatewaySettings) {
+fn normalize_providers(settings: &mut GatewaySettings) -> bool {
+    let mut repaired = false;
     // 地址、默认模型、Key 落盘时存在 config / auth 文本里，读回来要像 settings.json 一样还原出来。
     for provider in &mut settings.providers {
         let mut normalized = provider.relay.clone();
@@ -1439,7 +1511,11 @@ fn normalize_providers(settings: &mut GatewaySettings) {
         provider.adopt_relay_windows();
         // 发请求时只认网关自己的代理设置，不按 id 去查直连模式的代理表。
         provider.relay.gateway_proxy = Some(provider.proxy.clone());
+        if crate::gateway::credentials::ensure_enabled_credential(provider) {
+            repaired = true;
+        }
     }
+    repaired
 }
 
 fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {

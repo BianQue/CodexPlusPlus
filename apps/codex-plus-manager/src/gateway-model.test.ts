@@ -384,6 +384,9 @@ test("成员状态：正在回答 > 熔断 / Key 全部冷却 > 10 分钟内哪�
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key", args: [2] });
   data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "cooling", remainingMs: 35_000, lastFailure: "rate_limited" }];
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [2, 1] });
+  data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "disabled", remainingMs: null, lastFailure: "auth" }];
+  assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [2, 1] });
+  data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "cooling", remainingMs: 35_000, lastFailure: "rate_limited" }];
   data.health.keys.push({ relayId: "deepseek", keyId: "key-2", state: "cooling", remainingMs: 20_000, lastFailure: "rate_limited" });
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "cooling", text: "被限流 · {0} 后恢复", args: ["20s"] });
   data.health.providers = [{ relayId: "glm", breakerOpen: true, remainingMs: 60_000, consecutiveErrors: 3 }];
@@ -509,7 +512,9 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     stripImageGenerationTool: false,
     stripResponsesImageDetail: false,
     stripResponsesOutputEncryptedContent: false,
+    imageCompress: false,
     disableToolSearch: false,
+    multiAgent: "",
     customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。
@@ -521,9 +526,17 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], stripResponsesOutputEncryptedContent: true }).stripResponsesOutputEncryptedContent, true);
   assert.equal(providerInput({ ...editing, stripResponsesOutputEncryptedContent: true }).stripResponsesOutputEncryptedContent, true);
   assert.equal(providerInput({ ...editing, stripResponsesOutputEncryptedContent: false }).stripResponsesOutputEncryptedContent, false);
+  // 大图压缩开关也能从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], imageCompress: true }).imageCompress, true);
+  assert.equal(providerInput({ ...editing, imageCompress: true }).imageCompress, true);
+  assert.equal(providerInput({ ...editing, imageCompress: false }).imageCompress, false);
   // #2868：「不发送 tool_search」从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], disableToolSearch: true }).disableToolSearch, true);
   assert.equal(providerInput({ ...editing, disableToolSearch: true }).disableToolSearch, true);
+  // #3486：Multi Agent 协议从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], multiAgent: "v1" }).multiAgent, "v1");
+  assert.equal(providerInput({ ...editing, multiAgent: "v1" }).multiAgent, "v1");
+  assert.equal(providerInput({ ...editing, multiAgent: "invalid" }).multiAgent, "");
   assert.equal(validateProviderDraft({ ...editing, proxy: "127.0.0.1:7890" }, true), "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
   assert.equal(validateProviderDraft({ ...editing, proxy: "socks5://127.0.0.1:1080" }, true), null);
   assert.deepEqual(providerInput({ ...editing, priceInput: "2", priceCached: "0.5", priceOutput: "abc" }).price, { currency: "CNY", input: 2, cachedInput: 0.5, output: 0 });
@@ -792,8 +805,9 @@ test("共享供应商：编辑在标题栏、各处编辑是图标按钮；已�
   const form = readFileSync(new URL("./ProviderFormDialog.tsx", import.meta.url), "utf8");
   assert.match(form, /savedKeys\.map\(\(key\) => <span className="pf-chip" key=\{key\.id\}><span className="pf-mono">\{key\.masked\}<\/span><\/span>\)/);
   // Key 池健康状态里的 Key 标识换成打码后的 Key；单 Key 时 Key 池记作 primary。
-  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", masked: "sk-bra…BBBB" }];
-  assert.equal(keyLabel(saved, "key-2"), "sk-bra…BBBB");
+  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", name: "146", masked: "sk-bra…BBBB" }];
+  assert.equal(keyLabel(saved, "key-2"), "146");
+  assert.equal(keyLabel([{ id: "key-2", masked: "sk-bra…BBBB" }], "key-2"), "sk-bra…BBBB");
   assert.equal(keyLabel(saved, "primary"), "primary");
   assert.equal(keyLabel([saved[0]], "primary"), "sk-alp…AAAA");
   assert.equal(keyLabel(undefined, "key-9"), "key-9");

@@ -429,10 +429,21 @@ pub fn append_request_log(entry: &RequestLogEntry) -> std::io::Result<()> {
 pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    let mut line = serde_json::to_vec(entry)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    line.push(b'\n');
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PhysicalEntry<'a> {
+        #[serde(flatten)]
+        entry: &'a RequestLogEntry,
+        appended_at_ms: u64,
+    }
     let _guard = lock_request_log()?;
+    // 完成时间取在锁外；只有这里的时间才能界定被轮转的物理前缀。
+    let mut line = serde_json::to_vec(&PhysicalEntry {
+        entry,
+        appended_at_ms: crate::launcher::current_time_ms(),
+    })
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    line.push(b'\n');
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -770,8 +781,10 @@ pub(crate) fn final_response_usage(value: &Value) -> Option<FinalResponseUsage> 
     }
     let usage = response.get("usage")?;
     let parsed = usage_from_responses_usage(usage)?;
-    let response_id = response.get("id").and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic()))
+    let response_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))
         .map(str::to_owned);
     (parsed.cached_tokens <= parsed.input_tokens
         && parsed.reasoning_tokens <= parsed.output_tokens
@@ -800,9 +813,13 @@ pub(crate) fn converted_final_response_usage(
     {
         return None;
     }
-    let response_id = response["id"].as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic()))?;
-    Some(FinalResponseUsage { usage, response_id: Some(response_id.to_owned()) })
+    let response_id = response["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))?;
+    Some(FinalResponseUsage {
+        usage,
+        response_id: Some(response_id.to_owned()),
+    })
 }
 
 /// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage。
@@ -818,16 +835,26 @@ pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
 fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64)?;
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64)?;
-    let cached_tokens = usage
-        .pointer("/input_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64));
+    // Anthropic 形状：`input_tokens` 只是不含缓存的普通输入，总输入要加
+    // 缓存读取和缓存写入；Responses 形状：`input_tokens` 已含缓存命中，
+    // 不能重复累加（#3380）。
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64);
+    let cached_tokens = cache_read.or_else(|| {
+        usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+    });
     let reasoning_tokens = usage
         .pointer("/output_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Some(RequestUsage {
-        input_tokens,
+        input_tokens: input_tokens + cache_read.unwrap_or(0) + cache_creation.unwrap_or(0),
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
@@ -961,18 +988,73 @@ mod tests {
     }
 
     #[test]
+    fn usage_from_responses_usage_anthropic_adds_cache_read_and_write() {
+        // Anthropic 形状：input_tokens 不含缓存，总输入 = input + cache_read + cache_creation。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 2,
+            "output_tokens": 109,
+            "cache_read_input_tokens": 579209,
+            "cache_creation_input_tokens": 1234
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 2 + 579209 + 1234);
+        assert_eq!(usage.cached_tokens, 579209);
+        assert!(usage.cached_tokens_known);
+        // 只有 cache_read 时也要加上。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 2,
+            "output_tokens": 109,
+            "cache_read_input_tokens": 579209
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 579211);
+        assert_eq!(usage.cached_tokens, 579209);
+    }
+
+    #[test]
+    fn usage_from_responses_usage_responses_keeps_input_untouched() {
+        // Responses 形状：input_tokens 已含缓存命中，不能重复累加。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 88}
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cached_tokens, 88);
+        assert!(usage.cached_tokens_known);
+    }
+
+    #[test]
     fn final_response_usage_requires_explicit_complete_counts_and_success() {
         let complete = json!({"status":"completed","usage":{
             "input_tokens":12,"output_tokens":3,"input_tokens_details":{"cached_tokens":0}
         }});
-        assert_eq!(final_response_usage(&complete).unwrap().usage.cached_tokens, 0);
-        for (id, expected) in [("resp_ok", Some("resp_ok")), ("", None), ("two words", None), (&"x".repeat(257), None)] {
+        assert_eq!(
+            final_response_usage(&complete).unwrap().usage.cached_tokens,
+            0
+        );
+        let long = "response".repeat(96);
+        for (id, expected) in [
+            ("resp_ok", Some("resp_ok")),
+            ("", None),
+            ("two words", None),
+            (long.as_str(), Some(long.as_str())),
+        ] {
             let mut response = complete.clone();
             response["id"] = json!(id);
-            assert_eq!(final_response_usage(&response).unwrap().response_id.as_deref(), expected);
+            assert_eq!(
+                final_response_usage(&response)
+                    .unwrap()
+                    .response_id
+                    .as_deref(),
+                expected
+            );
         }
         for pointer in [
-            "/status", "/usage/input_tokens", "/usage/output_tokens",
+            "/status",
+            "/usage/input_tokens",
+            "/usage/output_tokens",
             "/usage/input_tokens_details/cached_tokens",
         ] {
             let mut missing = complete.clone();
@@ -1056,6 +1138,29 @@ mod tests {
         trace.bind_upstream_model(&json!({}));
         assert!(!trace.upstream_model_bound);
         assert!(trace.upstream_model.is_empty());
+    }
+
+    #[test]
+    fn appending_records_physical_time_without_reordering_completion_times() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("request-log.jsonl");
+        let before = crate::launcher::current_time_ms();
+        for completed in [200, 100] {
+            let mut row = entry(&completed.to_string());
+            row.timestamp_ms = completed;
+            append_request_log_at(&path, &row).unwrap();
+        }
+        let after = crate::launcher::current_time_ms();
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["timestampMs"], 200);
+        assert_eq!(rows[1]["timestampMs"], 100);
+        let first = rows[0]["appendedAtMs"].as_u64().unwrap();
+        let last = rows[1]["appendedAtMs"].as_u64().unwrap();
+        assert!(before <= first && first <= last && last <= after);
     }
 
     #[test]

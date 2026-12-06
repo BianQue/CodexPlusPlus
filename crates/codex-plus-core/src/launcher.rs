@@ -980,24 +980,8 @@ where
         }
         timeline.mark("sanitize_historical_model_suffixes_done", 50);
         // issue #2081：切换时只记录了待迁移项，这里 Codex 尚未启动，再回填旧会话模型。
-        match crate::codex_sqlite::apply_pending_thread_model_migration(
-            &home,
-            settings.thread_model_follow_switch_enabled,
-        ) {
-            Ok(0) => {}
-            Ok(updated) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration",
-                    serde_json::json!({ "updated": updated }),
-                );
-            }
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration_failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        }
+        // 必须在下面的 align_live_config_model_with_goal_thread 之后执行（#3441）：
+        // 对齐要先看到待迁移记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
         // issue #2632：纯 API 供应商下 Work 视图要求 ChatGPT 账号身份，发送即失败。
         // 开关打开时在 Codex 启动前把详情模式写回 Codex 视图；失败不阻断启动。
         match crate::work_view::apply_detail_mode_preference(&home, &settings) {
@@ -1042,6 +1026,26 @@ where
                         }),
                     );
                 }
+            }
+        }
+        // issue #2081：消费待迁移记录，回填旧会话模型。放在目标模型对齐之后
+        // （#3441）：对齐要先看到记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
+        match crate::codex_sqlite::apply_pending_thread_model_migration(
+            &home,
+            settings.thread_model_follow_switch_enabled,
+        ) {
+            Ok(0) => {}
+            Ok(updated) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration",
+                    serde_json::json!({ "updated": updated }),
+                );
+            }
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
             }
         }
         if protocol_proxy_enabled {
@@ -1270,6 +1274,15 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
             Vec::new()
         }
     }
+}
+
+/// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
+fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+    let mut env = chatgpt_compat_launch_env(settings);
+    if settings.codex_app_skip_cloud_session {
+        env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
+    }
+    env
 }
 
 /// 兼容服务开着时追加的启动参数：信任兼容服务证书的公钥指纹。
@@ -1546,11 +1559,13 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
+        let launch_extra_env = codex_launch_env(_settings);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
                 debug_port,
                 &launch_extra_args,
+                &launch_extra_env,
                 instance.state_dir.as_deref(),
                 instance.codex_home.as_deref(),
                 instance.sqlite_home.as_deref(),
@@ -1642,6 +1657,28 @@ impl LaunchHooks for DefaultLaunchHooks {
                         );
                     }
                 }
+                // 需要透传自定义启动环境变量（如 CODEX_APP_SERVER_FORCE_CLI=1，#3435）时，
+                // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
+                #[cfg(windows)]
+                if !launch_extra_env.is_empty() {
+                    let executable = crate::app_paths::build_codex_executable(app_dir);
+                    launch_packaged_main_in_package_context(
+                        app_dir,
+                        app_user_model_id,
+                        debug_port,
+                        &launch_extra_args,
+                        &launch_extra_env,
+                    )
+                    .await?;
+                    *self.packaged_executable.lock().await = Some(executable);
+                    *self.packaged_activation_process.lock().await = None;
+                    *self.packaged_launch_identity.lock().await = None;
+                    return Ok(CodexLaunch::PackagedActivation {
+                        app_user_model_id: app_user_model_id.clone(),
+                        arguments: arguments.clone(),
+                        process_id: None,
+                    });
+                }
                 // 激活前留一条记录：日志停在这里就说明卡在激活调用本身（#2795）。
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.packaged_activation_begin",
@@ -1697,6 +1734,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                     app_user_model_id,
                                     debug_port,
                                     &launch_extra_args,
+                                    &launch_extra_env,
                                 )
                                 .await?;
                                 *self.packaged_executable.lock().await = Some(executable);
@@ -1800,8 +1838,8 @@ impl LaunchHooks for DefaultLaunchHooks {
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
             // 兼容服务的后端地址和证书用 `open --env` 传给 Codex；必须放在 `--args` 之前，
             // 之后的内容会原样变成 Codex 的命令行参数。
-            let env_args: Vec<String> = chatgpt_compat_launch_env(_settings)
-                .into_iter()
+            let env_args: Vec<String> = launch_extra_env
+                .iter()
                 .flat_map(|(key, value)| ["--env".to_string(), format!("{key}={value}")])
                 .collect();
             if let Some(index) = command.iter().position(|part| part == "--args") {
@@ -1835,8 +1873,8 @@ impl LaunchHooks for DefaultLaunchHooks {
             .args(&command[1..])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // 兼容服务开着时，后端地址和本地证书随进程环境带给桌面。
-            .envs(chatgpt_compat_launch_env(_settings));
+            // 兼容服务与额外启动开关的环境变量随进程环境带给桌面。
+            .envs(launch_extra_env.iter().map(|(k, v)| (*k, v.as_str())));
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
             child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
         } else if isolated_multi_instance {
@@ -6797,6 +6835,7 @@ async fn launch_packaged_multi_instance(
     app_dir: &Path,
     debug_port: u16,
     extra_args: &[String],
+    extra_env: &[(&str, String)],
     state_dir: Option<&Path>,
     codex_home: Option<&Path>,
     sqlite_home: Option<&Path>,
@@ -6825,7 +6864,7 @@ async fn launch_packaged_multi_instance(
     // 端口选择在写脚本之前定：脚本里的端口就是实例身份的一部分，必须能让调用方
     // 知道（否则注入会打到旧端口）。
     let known_ports = [debug_port, crate::ports::find_available_loopback_port()];
-    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port(
+    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port_and_env(
         state_dir,
         &executable,
         &resolved_codex_home,
@@ -6833,6 +6872,7 @@ async fn launch_packaged_multi_instance(
         &user_data_dir,
         debug_port,
         &known_ports,
+        extra_env,
     )?;
     let actual_port = wrapper.debug_port;
     let wrapper_path = wrapper.path;
@@ -6862,10 +6902,11 @@ async fn launch_packaged_multi_instance(
         Err(error) => {
             // 包上下文不可用时退回按路径启动：打包版上它很可能仍会失败，
             // 但至少不比改动前更差，而且失败会由多开 worker 的就绪校验如实报出。
-            match crate::packaged_launch::fallback_direct_launch(
+            match crate::packaged_launch::fallback_direct_launch_with_env(
                 &executable,
                 &build_codex_arguments(actual_port, extra_args),
                 state_dir,
+                extra_env,
             ) {
                 Ok(pid) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -7232,13 +7273,15 @@ async fn launch_packaged_main_in_package_context(
     app_user_model_id: &str,
     debug_port: u16,
     extra_args: &[String],
+    extra_env: &[(&str, String)],
 ) -> anyhow::Result<()> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
-    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper(
+    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
         &crate::paths::default_app_state_dir(),
         &executable,
         &arguments,
+        extra_env,
     )?;
     // 只记变量名，不记值。
     let scrubbed_env =
@@ -10772,7 +10815,8 @@ mod proxy_stream_tests {
         .await;
         assert_eq!(failure, None);
         let usage = usage.expect("流式 Anthropic 上游应返回用量");
-        assert_eq!(usage.input_tokens, 7);
+        // #3380：Anthropic 形状的总输入含缓存读取（7 + 50）。
+        assert_eq!(usage.input_tokens, 57);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 50);
         assert!(usage.cached_tokens_known);

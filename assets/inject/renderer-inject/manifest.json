@@ -53,7 +53,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3552
+      "lines": 3561
     },
     {
       "name": "41-extension-detail.js",
@@ -68,12 +68,12 @@
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3745
+      "lines": 3762
     },
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1802
+      "lines": 1819
     },
     {
       "name": "44-provider-gateway.js",
@@ -118,12 +118,12 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 1965
+      "lines": 2030
     },
     {
       "name": "71-model-picker-groups.js",
       "description": "原生模型选择器供应商图标与折叠列表双视图、有效默认身份展示",
-      "lines": 2937
+      "lines": 2947
     },
     {
       "name": "80-session-share.js",
@@ -143,7 +143,7 @@
     {
       "name": "85-history-turn-recovery.js",
       "description": "会话索引检查完成后的单次限量原生补载",
-      "lines": 301
+      "lines": 303
     },
     {
       "name": "85-turn-rewind-controller.js",
@@ -173,17 +173,17 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 594
+      "lines": 595
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1616
+      "lines": 1654
     },
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1137
+      "lines": 1139
     },
     {
       "name": "92-extension-host.js",
