@@ -53,6 +53,7 @@ pub mod opencode;
 pub mod own_models;
 pub mod pipeline;
 pub mod probe;
+pub mod roundtrip;
 pub mod provider_headers;
 pub mod quota;
 pub mod quota_history;

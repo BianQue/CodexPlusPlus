@@ -106,6 +106,9 @@ pub struct MultiAgentEvidence {
     pub failure_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_end: Option<String>,
+    /// 父子往返验证的探针流量（不是用户的真实使用）。旧记录没有这一项，按 false 读。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
 }
 
 impl MultiAgentEvidence {
@@ -114,7 +117,9 @@ impl MultiAgentEvidence {
     }
 
     fn is_eligible(&self) -> bool {
-        self.items.total() != 0
+        // 探针的每个请求都记：往返验证要用父代理不带 agent_message 的请求当对照。
+        self.probe
+            || self.items.total() != 0
             || self.is_subagent
             || self.failure_class.as_deref()
                 == Some(FailureClass::AgentRecoveryOwnerConflict.label())
@@ -282,6 +287,13 @@ impl EvidenceStore {
         provider_id: Option<&str>,
     ) -> io::Result<EvidenceSummary> {
         self.snapshot(range, provider_id, |_| {})
+    }
+
+    /// 时段内某个供应商的记录（原样，不打码）：往返验证读自己的探针记录用。
+    pub fn rows(&self, range: EvidenceRange, provider_id: &str) -> io::Result<Vec<MultiAgentEvidence>> {
+        let mut rows = Vec::new();
+        self.snapshot(range, Some(provider_id), |row| rows.push(row))?;
+        Ok(rows)
     }
 
     pub fn export(

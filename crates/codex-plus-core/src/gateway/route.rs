@@ -72,6 +72,8 @@ pub struct RoutePlan {
     pub waiting: Vec<WaitingCandidate>,
     /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
     pub disable_on_auth_error: bool,
+    /// 父子往返验证的探针请求：钉在一家一个模型上，按这个模式验证（见 [`super::roundtrip`]）。
+    pub probe: Option<super::roundtrip::ProbeMode>,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -2198,6 +2200,7 @@ fn resolve_plan_with(
         cooling,
         waiting: waiting_candidates,
         disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
+        probe: None,
     })
 }
 

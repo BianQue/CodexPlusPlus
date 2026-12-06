@@ -237,6 +237,14 @@ pub(crate) async fn handle(
         // 旧版 Codex 以 ChatGPT 身份接入时远程压缩发 `/responses/compact`，原路径一路带给上游。
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "POST", "/responses")
         | (ToolId::Codex, "POST", "/responses/compact") => {
+            // 父子往返验证的探针请求：带了却无效（或不是 Codex）时直接拒绝，不落到正常路由和用户的设置上。
+            let probe = match super::roundtrip::ProbeRoute::from_headers(headers) {
+                Ok(Some(_)) if agent != ToolId::Codex => {
+                    return write_error(stream, &agent, 400, "只有 Codex 的请求能带往返验证请求头").await;
+                }
+                Ok(probe) => probe,
+                Err(error) => return write_error(stream, &agent, 400, &format!("{error:#}")).await,
+            };
             let request_body = match decode_protocol_proxy_request_body(
                 body,
                 header_value_from_headers(headers, "content-encoding").as_deref(),
@@ -252,7 +260,7 @@ pub(crate) async fn handle(
             let beta_features = header_value_from_headers(headers, "x-codex-beta-features");
             // Codex 的客户端身份头（originator、x-codex-* 等）照原样带给上游（#2783）。
             let client_identity = client_identity_headers(&agent, headers);
-            handle_protocol_proxy_connection(
+            let proxied = handle_protocol_proxy_connection(
                 stream,
                 &request_body,
                 user_agent.as_deref(),
@@ -267,8 +275,8 @@ pub(crate) async fn handle(
                 path,
                 remote_addr_text,
                 ProxyOpener::Gateway(agent),
-            )
-            .await
+            );
+            super::roundtrip::scope(probe, proxied).await
         }
         (_, "POST", "/images/generations" | "/images/edits") => {
             let content_type =
@@ -506,9 +514,12 @@ pub(crate) async fn open_responses_for_agent(
     let settings = SettingsStore::default().load().unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
     let mut request: Value = serde_json::from_str(request_body)?;
+    // 往返验证的探针请求钉在指定的供应商 + 模型上：不改发起名模型，不做子代理模型继承登记。
+    let probe = super::roundtrip::current();
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
-    let title_model = route::title_model_override(&gateway, agent, &request);
-    let conversation_request = title_model.is_none()
+    let title_model = route::title_model_override(&gateway, agent, &request).filter(|_| probe.is_none());
+    let conversation_request = probe.is_none()
+        && title_model.is_none()
         && !route::is_codex_title_request(&request)
         && request["model"] != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL;
     if conversation_request {
@@ -531,13 +542,16 @@ pub(crate) async fn open_responses_for_agent(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let mut plan = route::resolve_plan_for_request(
-        &gateway,
-        agent,
-        model,
-        conversation.as_deref(),
-        &request,
-    )?;
+    let mut plan = match &probe {
+        Some(probe) => probe.plan(&gateway, agent)?,
+        None => route::resolve_plan_for_request(
+            &gateway,
+            agent,
+            model,
+            conversation.as_deref(),
+            &request,
+        )?,
+    };
     crate::responses_websocket::restrict_plan(&mut plan)?;
     // 压缩模型（#3142）：压缩请求先改发到绑定里的压缩模型，失败回退原模型；没配置时照原样走。
     let (outcome, compaction_notes) = super::compaction_model::open(

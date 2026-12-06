@@ -696,6 +696,7 @@ struct EvidenceContext<'a> {
     items: AgentItemCounts,
     is_subagent: bool,
     parent_thread_id: Option<String>,
+    probe: Option<crate::gateway::roundtrip::ProbeMode>,
 }
 
 impl<'a> EvidenceContext<'a> {
@@ -711,6 +712,7 @@ impl<'a> EvidenceContext<'a> {
             items: AgentItemCounts::from_responses_body(&request.responses_body),
             is_subagent,
             parent_thread_id,
+            probe: plan.probe,
         }
     }
 
@@ -727,7 +729,7 @@ impl<'a> EvidenceContext<'a> {
             Err(AttemptError::Fatal(_)) => (None, Some(FailureClass::ClientError.label())),
             Err(AttemptError::Transport(_)) => (None, Some(FailureClass::ServerError.label())),
         };
-        if self.items.total() == 0 && !self.is_subagent
+        if self.items.total() == 0 && !self.is_subagent && self.probe.is_none()
             && failure_class != Some(FailureClass::AgentRecoveryOwnerConflict.label())
         {
             return None;
@@ -744,13 +746,18 @@ impl<'a> EvidenceContext<'a> {
             model: candidate.upstream_model.clone(),
             is_subagent: self.is_subagent,
             parent_thread_id: self.parent_thread_id.clone(),
-            multi_agent_version: configured_multi_agent_version(candidate),
+            // 探针按它验证的模式记版本，不按供应商配置。
+            multi_agent_version: self.probe.map_or_else(
+                || configured_multi_agent_version(candidate),
+                |mode| Some(mode.multi_agent_version().to_owned()),
+            ),
             subagent_compat: candidate.relay.subagent_compat,
             items: self.items,
             actions: observation.actions,
             status,
             failure_class: failure_class.map(str::to_owned),
             stream_end: None,
+            probe: self.probe.is_some(),
         })
     }
 }
