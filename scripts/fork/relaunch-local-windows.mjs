@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -164,23 +164,30 @@ function localEnvironment(localDir) {
 }
 
 function powershellLiteral(value) {
-  return `'${value.replace(/['‘’]/g, "$&$&")}'`;
+  return `'${value.replace(/['‘’‚‛]/g, "$&$&")}'`;
 }
 
 function replaceExe(source, target, install) {
   const suffix = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
   const staging = `${target}.${suffix}.pending`;
   copyFileSync(source, staging, constants.COPYFILE_EXCL);
-  if (install) {
-    powershell(requireStopped);
-    const backup = `${target}.bak-${suffix}`;
-    copyFileSync(target, backup, constants.COPYFILE_EXCL);
-    console.log(`原 exe 备份：${backup}`);
-    console.log(`回滚（完全退出 Codex++ 后，在 PowerShell 执行）：\nCopy-Item -LiteralPath ${powershellLiteral(backup)} -Destination ${powershellLiteral(target)} -Force`);
-    powershell(requireStopped);
+  try {
+    let rollback = null;
+    if (install) {
+      powershell(requireStopped);
+      const backup = `${target}.bak-${suffix}`;
+      copyFileSync(target, backup, constants.COPYFILE_EXCL);
+      console.log(`原 exe 备份：${backup}`);
+      rollback = `Copy-Item -LiteralPath ${powershellLiteral(backup)} -Destination ${powershellLiteral(target)} -Force`;
+      powershell(requireStopped);
+    }
+    // 同目录暂存：拷贝未完成或目标仍锁定时，不截断旧 exe。
+    renameSync(staging, target);
+    if (rollback) console.log(`回滚（完全退出 Codex++ 后，在 PowerShell 执行）：\n${rollback}`);
+  } catch (error) {
+    try { unlinkSync(staging); } catch {}
+    throw error;
   }
-  // 同目录暂存：拷贝未完成或目标仍锁定时，不截断旧 exe。
-  renameSync(staging, target);
 }
 
 async function main(args) {

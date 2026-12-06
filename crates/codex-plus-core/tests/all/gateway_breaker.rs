@@ -301,10 +301,22 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
     assert_eq!(status(&ordinary), Some(400));
     assert_eq!(status(&send(json!("hello"), "evidence-conflict-without-agent-items", &[]).await.unwrap()), Some(409));
 
-    let log = std::fs::read_to_string(codex_plus_core::paths::default_app_state_dir().join("multi-agent-evidence.jsonl"))
-        .expect("至少写两条 Multi-Agent 实验证据");
-    let lines: Vec<serde_json::Value> = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-    let own: Vec<_> = lines.iter().filter(|line| line["requestId"] == request_id).collect();
+    // 证据在后台写入、不阻塞响应：等到三条预期记录都落盘再断言。
+    let path = codex_plus_core::paths::default_app_state_dir().join("multi-agent-evidence.jsonl");
+    let mut lines: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..100 {
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        lines = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let own = lines.iter().filter(|line| line["requestId"] == request_id).count();
+        let conflict = lines.iter().any(|line| line["requestId"] == "evidence-conflict-without-agent-items");
+        if own >= 2 && conflict {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut own: Vec<_> = lines.iter().filter(|line| line["requestId"] == request_id).collect();
+    // 后台写入不保证落盘顺序，按尝试序号排。
+    own.sort_by_key(|line| line["attempt"].as_u64());
     assert_eq!(own.len(), 2);
     assert_eq!(own[0]["attempt"], 1);
     assert_eq!(own[0]["status"], 502);

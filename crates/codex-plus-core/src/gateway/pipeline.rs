@@ -313,7 +313,8 @@ async fn open_candidates(
                 None => attempt_pipeline(settings, candidate, &request, has_more, &mut observation).await,
             };
             if let Some(evidence) = evidence.record(candidate, trace.attempts, &attempt, observation) {
-                let _ = tokio::task::spawn_blocking(move || evidence.append()).await;
+                // 只观测：不等写完，免得锁等待和裁剪拖慢响应、混进速度优先的首包耗时样本。
+                drop(tokio::task::spawn_blocking(move || evidence.append()));
             }
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
