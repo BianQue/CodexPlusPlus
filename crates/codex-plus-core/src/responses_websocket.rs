@@ -655,7 +655,7 @@ async fn open_request(
                 &body_text, headers.user_agent.as_deref(), &path, headers.beta.as_deref(), session, Some(&log.entry.id)).await.map(|r| (r, None)),
             crate::launcher::ProxyOpener::Gateway(agent) => {
                 log.set_agent(agent);
-                crate::gateway::server::open_responses_for_agent(agent, &path, &body_text, headers.user_agent.as_deref(), session, Some(&log.entry.id), None).await
+                crate::gateway::server::open_responses_for_agent(agent, &path, &body_text, headers.user_agent.as_deref(), session, Some(&log.entry.id), None, None).await
             }
         };
         let (mut upstream, slot) = match result {

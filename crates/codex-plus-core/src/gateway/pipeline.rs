@@ -210,6 +210,8 @@ async fn open_candidates(
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
     let mut dispatch_gate = crate::gateway::quota::DispatchGate::default();
+    // 往返验证的探针只是证据：成败都不记进 Key 冷却、供应商熔断和测速，不影响用户的真实流量。
+    let live = plan.probe.is_none();
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
         let released = key_pool::limit_released();
@@ -268,10 +270,12 @@ async fn open_candidates(
                     // 请求没发出去：名额（连同 RPM 的这一次）退回。
                     slot.cancel();
                     recorder.step(candidate, "transport", Some("auth_invalid"), None);
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    if live {
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                    }
                     log_attempt_failure(candidate, None, Some(&error), has_more);
                     last_error = Some(error);
                     continue;
@@ -348,12 +352,14 @@ async fn open_candidates(
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
-                    key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
-                    crate::gateway::speed::record(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                        started.elapsed(),
-                    );
+                    if live {
+                        key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                        crate::gateway::speed::record(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                            started.elapsed(),
+                        );
+                    }
                     if deferred.is_empty() {
                         crate::gateway::route::remember_answer(plan, candidate);
                     }
@@ -391,17 +397,21 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover = record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
-                        &class,
-                        plan.disable_on_auth_error,
-                    );
-                    // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    let failover = if live {
+                        // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                        record_key_failure(
+                            &candidate.key,
+                            &candidate.upstream_model,
+                            &class,
+                            plan.disable_on_auth_error,
+                        )
+                    } else {
+                        class.should_failover()
+                    };
                     log_attempt_failure(candidate, Some(&class), None, has_more && failover);
                     if !failover || !has_more {
                         return Ok(GatewayOutcome {
@@ -416,16 +426,18 @@ async fn open_candidates(
                 Err(AttemptError::Fatal(error)) => return Err(error),
                 Err(AttemptError::Transport(error)) => {
                     recorder.step(candidate, "transport", Some("server_error"), None);
-                    record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
-                        &FailureClass::ServerError,
-                        plan.disable_on_auth_error,
-                    );
-                    crate::gateway::speed::record_failure(
-                        &candidate.relay.id,
-                        &candidate.upstream_model,
-                    );
+                    if live {
+                        record_key_failure(
+                            &candidate.key,
+                            &candidate.upstream_model,
+                            &FailureClass::ServerError,
+                            plan.disable_on_auth_error,
+                        );
+                        crate::gateway::speed::record_failure(
+                            &candidate.relay.id,
+                            &candidate.upstream_model,
+                        );
+                    }
                     log_attempt_failure(candidate, None, Some(&error), has_more);
                     Some(error)
                 }

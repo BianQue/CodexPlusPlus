@@ -1,9 +1,9 @@
 //! 父子往返验证在网关这一侧：探针请求头把一次请求钉到指定供应商 + 模型，
 //! 并只对这次请求强制开关「子代理兼容」改写（见 [`crate::multi_agent_roundtrip`]）。
 //!
-//! 请求头只在经过网关 token 校验的 Codex `/responses` 请求上生效，不在透传白名单里，
-//! 不会发给上游。钉住的请求不走 Agent 绑定的路由，也不做子代理模型继承登记
-//! （不读用户真实的 `~/.codex`，不写 `gateway-subagent-models.sqlite`）。
+//! 请求头只在经过网关 token 校验的 Codex HTTP `/responses` 请求上生效（WebSocket 上带了直接拒绝），
+//! 不在透传白名单里，不会发给上游。钉住的请求不走 Agent 绑定的路由，不做子代理模型继承登记
+//! （不读用户真实的 `~/.codex`，不写 `gateway-subagent-models.sqlite`），成败也不记进 Key 健康状态。
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -100,9 +100,7 @@ impl ProbeRoute {
     }
 
     /// 只发给这一家这一个模型的路由计划：一个候选、不换候选，「子代理兼容」按模式强制开关。
-    ///
-    /// Key 身份不带指纹，探针的失败不会让用户真实流量里的这个 Key 冷却；认证失败也不自动停用 Key——
-    /// 验证只给建议，不改设置。
+    /// 冷却中的 Key 也照发（验证要看它现在能不能用）；成败都不记进 Key 健康状态（见 `pipeline`）。
     pub(crate) fn plan(
         &self,
         gateway: &GatewaySettings,
@@ -140,24 +138,4 @@ impl ProbeRoute {
             probe: Some(self.mode),
         })
     }
-}
-
-tokio::task_local! {
-    static CURRENT: ProbeRoute;
-}
-
-/// 在一次网关请求的处理范围内带上探针路由，供 [`current`] 读取。
-pub(crate) async fn scope<F: std::future::Future>(
-    route: Option<ProbeRoute>,
-    future: F,
-) -> F::Output {
-    match route {
-        Some(route) => CURRENT.scope(route, future).await,
-        None => future.await,
-    }
-}
-
-/// 当前这次网关请求的探针路由（不是探针请求时为 None）。
-pub(crate) fn current() -> Option<ProbeRoute> {
-    CURRENT.try_with(Clone::clone).ok()
 }

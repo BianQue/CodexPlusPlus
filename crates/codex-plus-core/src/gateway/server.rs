@@ -194,6 +194,10 @@ pub(crate) async fn handle(
     }
     match (&agent, method, tail.as_str()) {
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "GET", "/responses") => {
+            // 往返验证只走 HTTP：探针流量不能经 WebSocket 落到正常路由。
+            if !matches!(super::roundtrip::ProbeRoute::from_headers(headers), Ok(None)) {
+                return write_error(stream, &agent, 400, "往返验证请求头不支持 WebSocket").await;
+            }
             crate::responses_websocket::handle(stream, headers, read_ahead, path, ProxyOpener::Gateway(agent)).await
         }
         (ToolId::Unknown(_), "POST", "/chat/completions") => {
@@ -260,7 +264,7 @@ pub(crate) async fn handle(
             let beta_features = header_value_from_headers(headers, "x-codex-beta-features");
             // Codex 的客户端身份头（originator、x-codex-* 等）照原样带给上游（#2783）。
             let client_identity = client_identity_headers(&agent, headers);
-            let proxied = handle_protocol_proxy_connection(
+            handle_protocol_proxy_connection(
                 stream,
                 &request_body,
                 user_agent.as_deref(),
@@ -275,8 +279,9 @@ pub(crate) async fn handle(
                 path,
                 remote_addr_text,
                 ProxyOpener::Gateway(agent),
-            );
-            super::roundtrip::scope(probe, proxied).await
+                probe.as_ref(),
+            )
+            .await
         }
         (_, "POST", "/images/generations" | "/images/edits") => {
             let content_type =
@@ -510,12 +515,12 @@ pub(crate) async fn open_responses_for_agent(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     client: Option<&tokio::net::TcpStream>,
+    probe: Option<&super::roundtrip::ProbeRoute>,
 ) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
     let settings = SettingsStore::default().load().unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
     let mut request: Value = serde_json::from_str(request_body)?;
     // 往返验证的探针请求钉在指定的供应商 + 模型上：不改发起名模型，不做子代理模型继承登记。
-    let probe = super::roundtrip::current();
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
     let title_model = route::title_model_override(&gateway, agent, &request).filter(|_| probe.is_none());
     let conversation_request = probe.is_none()
@@ -542,7 +547,7 @@ pub(crate) async fn open_responses_for_agent(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let mut plan = match &probe {
+    let mut plan = match probe {
         Some(probe) => probe.plan(&gateway, agent)?,
         None => route::resolve_plan_for_request(
             &gateway,

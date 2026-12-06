@@ -34,6 +34,8 @@ enum Personality {
     Native,
     Swallow,
     Strict,
+    /// 每个请求都回这个状态码。
+    Status(u16),
 }
 
 struct Seen {
@@ -256,6 +258,10 @@ fn sse(items: Vec<Value>) -> String {
 
 fn answer(head: &str, body: &Value, personality: Personality) -> (u16, &'static str, String) {
     let input = body["input"].as_array().cloned().unwrap_or_default();
+    if let Personality::Status(status) = personality {
+        let error = json!({ "error": { "message": format!("mock {status}"), "type": "mock", "code": status.to_string() } });
+        return (status, "application/json", error.to_string());
+    }
     if personality == Personality::Strict
         && input.iter().any(|item| item["type"] == "agent_message")
     {
@@ -549,6 +555,43 @@ async fn probe_header_routes_requests(
     );
 }
 
+/// 探针打出来的 429 / 5xx 只算这次验证的证据：不让用户真实流量里的这个 Key 冷却、不计入供应商熔断。
+async fn probe_failures_leave_live_key_health_alone(port: u16, target: &Upstream) {
+    use codex_plus_core::gateway::key_pool;
+    let touched = || {
+        let snapshot = key_pool::snapshot(std::time::Instant::now());
+        let keys: Vec<_> = snapshot
+            .keys
+            .into_iter()
+            .filter(|key| key.relay_id == "target-on")
+            .collect();
+        let providers: Vec<_> = snapshot
+            .providers
+            .into_iter()
+            .filter(|provider| provider.relay_id == "target-on")
+            .collect();
+        format!("{keys:?} {providers:?}")
+    };
+    let before = touched();
+    for status in [500, 500, 500, 429] {
+        target.set(Personality::Status(status));
+        let (got, text) = post_responses(
+            port,
+            &[probe("target-on", ProbeMode::Native)],
+            &agent_message_body(),
+        )
+        .await;
+        assert_eq!(got, status, "{text}");
+    }
+    assert!(!target.take().is_empty());
+    assert!(
+        !key_pool::breaker_open("target-on", std::time::Instant::now()),
+        "探针的 5xx 不计入熔断"
+    );
+    assert_eq!(touched(), before, "探针不改 Key 健康状态");
+    target.set(Personality::Native);
+}
+
 /// 照 Codex++ 生成的网关目录放一份，验证器从 config.toml 的指针找到它。
 fn write_gateway_catalog(codex_home: &Path) {
     let mut entry: Value = serde_json::from_str(include_str!(
@@ -734,6 +777,7 @@ async fn roundtrip_probe_end_to_end() {
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
 
     probe_header_routes_requests(port, &state_dir, &target, &decoy).await;
+    probe_failures_leave_live_key_health_alone(port, &target).await;
     real_cli_roundtrips(port, &state_dir, &codex_home, &gateway, &target, &decoy).await;
 
     codex_plus_core::resident_helper::stop_resident_helper();

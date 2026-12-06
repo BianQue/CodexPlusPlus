@@ -2608,6 +2608,7 @@ pub(crate) async fn handle_helper_connection_on(
             path,
             remote_addr_text,
             ProxyOpener::Legacy,
+            None,
         )
         .await;
     }
@@ -3281,12 +3282,13 @@ pub(crate) async fn handle_protocol_proxy_connection(
     path: &str,
     remote_addr_text: Option<String>,
     opener: ProxyOpener,
+    probe: Option<&crate::gateway::roundtrip::ProbeRoute>,
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
     let future = handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
-        method, path, remote_addr_text, opener, hops_through_gateway,
+        method, path, remote_addr_text, opener, hops_through_gateway, probe,
     );
     if hops_through_gateway {
         crate::extension_gateway::with_codex_response_plan(future).await
@@ -3307,6 +3309,7 @@ async fn handle_protocol_proxy_connection_inner(
     remote_addr_text: Option<String>,
     opener: ProxyOpener,
     hops_through_gateway: bool,
+    probe: Option<&crate::gateway::roundtrip::ProbeRoute>,
 ) -> anyhow::Result<()> {
     let codex_usage_policy = codex_reported_usage_policy(&opener, session_headers.client_identity);
     // 直连代理只在「本地代理 → 网关」这一跳带 Codex 的身份头，让网关再转给上游（#2783）；
@@ -3356,6 +3359,7 @@ async fn handle_protocol_proxy_connection_inner(
                 session_headers,
                 Some(live_request_id.as_str()),
                 Some(&*stream),
+                probe,
             )
             .await
         }
