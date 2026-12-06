@@ -13,6 +13,9 @@
 | `history_turn_recovery::tests::scheduling_returns_without_waiting_for_the_frontend_result` | 不稳定 | 单独重跑通过 | v2.9.7 |
 | `extension_gateway::response_middleware_failures_pass_the_rest_through` | 不稳定 | 单独重跑通过 | v2.9.7 |
 | `dsh_plugins::dsh_events_and_system_prompt_run_through_companion_extension` | 不稳定 | 单独重跑通过 | v2.9.7 |
+| `computer_use::tests::custom_status_follows_the_custom_file` | 不稳定 | 单独重跑通过 | fork-integration 2026-12-06 |
+| `skills::tests::moving_directory_supports_long_windows_paths` | 不稳定 | 单独重跑通过 | fork-integration 2026-12-06 |
+| `skills::tests::shared_source_with_different_state_paths_invalidates_old_download` | 不稳定 | 单独重跑通过 | fork-integration 2026-12-06 |
 | `commands::tests::multi_instance_missing_receipt_uses_native_birth_scan_and_port_ownership_checks`（manager） | 未知 | 单独跑也失败；未在纯上游对照，推断是本机端口环境问题 | v2.9.7 |
 
 不同次运行的失败集合会变。在 v2.9.7 同步时，不带 `--no-fail-fast` 的一次运行还出现过其它几个 `computer_use`、`multi_worker` 和 `skills` 失败。

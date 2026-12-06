@@ -218,6 +218,133 @@ async fn owner_conflict_does_not_replay_on_another_gateway_candidate() {
     assert!(second.received_requests().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_conflict() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{method, path};
+
+    let responses = MockServer::start().await;
+    let chat = MockServer::start().await;
+    let not_reached = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&responses).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": {"code": "encrypted_agent_recovery_owner_conflict", "message": "raw-error-marker"}
+        })))
+        .mount(&chat).await;
+    let mut first = provider("evidence-responses", &format!("{}/v1", responses.uri()));
+    first.relay.protocol = RelayProtocol::Responses;
+    first.relay.subagent_compat = true;
+    first.relay.multi_agent = "v1".into();
+    first.relay.model_metadata = json!({ MODEL: {"multi_agent_version": "v2"} }).to_string();
+    let plan = plan(&gateway(vec![
+        first,
+        provider("evidence-chat", &format!("{}/v1", chat.uri())),
+        provider("evidence-not-reached", &format!("{}/v1", not_reached.uri())),
+    ]));
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let quiet_id = uuid::Uuid::new_v4().to_string();
+    let parent = uuid::Uuid::new_v4().to_string();
+    let identity = vec![
+        ("x-openai-subagent".into(), "collab_spawn".into()),
+        ("x-codex-parent-thread-id".into(), parent.clone()),
+    ];
+    let send = |input, id, headers| pipeline::open(
+        &SETTINGS_FOR_EVIDENCE,
+        &plan,
+        GatewayRequest {
+            responses_body: json!({"model":MODEL,"stream":false,"input":input}),
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders { client_identity: headers, ..Default::default() },
+            live_request_id: Some(id),
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    );
+    let input = json!([
+        {"type":"agent_message","content":[
+            {"type":"input_text","text":"Payload:"},
+            {"type":"encrypted_content","encrypted_content":"plaintext-marker"}
+        ]},
+        {"type":"agent_message","content":[
+            {"type":"encrypted_content","encrypted_content":"opaque-marker"}
+        ]},
+        {"type":"reasoning","encrypted_content":"reasoning-marker"}
+    ]);
+    assert_eq!(status(&send(input, &request_id, &identity).await.unwrap()), Some(409));
+    assert_eq!(responses.received_requests().await.unwrap().len(), 1);
+    assert_eq!(chat.received_requests().await.unwrap().len(), 1);
+    assert!(not_reached.received_requests().await.unwrap().is_empty());
+
+    // 无 agent 项的普通流量不记录；owner 冲突例外用另一条请求验证。
+    let quiet = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":{"code":"ordinary_error"}})))
+        .mount(&quiet).await;
+    let mut quiet_plan = plan.clone();
+    quiet_plan.candidates.truncate(1);
+    quiet_plan.candidates[0].relay.base_url = format!("{}/v1", quiet.uri());
+    let ordinary = pipeline::open(&SETTINGS_FOR_EVIDENCE, &quiet_plan, GatewayRequest {
+        responses_body: json!({"model":MODEL,"input":"hello"}),
+        anthropic: None, user_agent: None, session_headers: ProxySessionHeaders::default(),
+        live_request_id: Some(&quiet_id), auto_retry: false, is_stream: false,
+        upstream_path: "/responses", client: None, queue_timeout: Duration::from_secs(5),
+    }).await.unwrap();
+    assert_eq!(status(&ordinary), Some(400));
+    assert_eq!(status(&send(json!("hello"), "evidence-conflict-without-agent-items", &[]).await.unwrap()), Some(409));
+
+    // 证据在后台写入、不阻塞响应：等到三条预期记录都落盘再断言。
+    let path = codex_plus_core::paths::default_app_state_dir().join("multi-agent-evidence.jsonl");
+    let mut lines: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..100 {
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        lines = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let own = lines.iter().filter(|line| line["requestId"] == request_id).count();
+        let conflict = lines.iter().any(|line| line["requestId"] == "evidence-conflict-without-agent-items");
+        if own >= 2 && conflict {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut own: Vec<_> = lines.iter().filter(|line| line["requestId"] == request_id).collect();
+    // 后台写入不保证落盘顺序，按尝试序号排。
+    own.sort_by_key(|line| line["attempt"].as_u64());
+    assert_eq!(own.len(), 2);
+    assert_eq!(own[0]["attempt"], 1);
+    assert_eq!(own[0]["status"], 502);
+    assert_eq!(own[0]["failureClass"], "server_error");
+    assert_eq!(own[0]["wire"], "responses");
+    assert_eq!(own[0]["multiAgentVersion"], "v2");
+    assert_eq!(own[0]["subagentCompat"], true);
+    assert_eq!(own[0]["isSubagent"], true);
+    assert_eq!(own[0]["parentThreadId"], parent);
+    assert_eq!(own[0]["items"], json!({"plaintext":1,"opaque":1,"topEncrypted":0}));
+    assert_eq!(own[0]["actions"], json!({"rewrittenToUser":1,"placeholders":0,"passedThrough":1,"dropped":0}));
+    assert_eq!(own[1]["attempt"], 2);
+    assert_eq!(own[1]["status"], 409);
+    assert_eq!(own[1]["wire"], "chat");
+    assert_eq!(own[1]["failureClass"], "encrypted_agent_recovery_owner_conflict");
+    assert_eq!(own[1]["actions"], json!({"rewrittenToUser":1,"placeholders":1,"passedThrough":0,"dropped":0}));
+    assert!(!lines.iter().any(|line| line["requestId"] == quiet_id));
+    let conflict = lines.iter().find(|line| line["requestId"] == "evidence-conflict-without-agent-items").unwrap();
+    assert_eq!(conflict["attempt"], 2);
+    assert_eq!(conflict["failureClass"], "encrypted_agent_recovery_owner_conflict");
+    let serialized = serde_json::to_string(&own).unwrap();
+    for secret in ["plaintext-marker", "opaque-marker", "reasoning-marker", "raw-error-marker", "sk-evidence", "127.0.0.1"] {
+        assert!(!serialized.contains(secret));
+    }
+}
+
+static SETTINGS_FOR_EVIDENCE: std::sync::LazyLock<BackendSettings> = std::sync::LazyLock::new(BackendSettings::default);
+
 /// 只有一家时：连续 3 次 502 打开熔断，但下一个请求照常发到上游（上游已恢复就成功），
 /// 不再由网关本地回 429（gateway_keys_cooling）。
 #[tokio::test]

@@ -12,6 +12,7 @@ use anyhow::Context;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
+use crate::multi_agent_evidence::{AgentItemActions, EvidenceWire};
 use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
@@ -1788,6 +1789,7 @@ pub fn responses_to_chat_completions_with_options(
     standard: bool,
 ) -> anyhow::Result<Value> {
     responses_to_chat_completions_with_context(body, standard, false, false, false)
+        .map(|projection| projection.body)
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
@@ -1797,6 +1799,13 @@ pub fn responses_to_chat_completions_for_relay(
     body: Value,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<Value> {
+    responses_to_chat_completions_for_relay_observed(body, relay).map(|(body, _)| body)
+}
+
+fn responses_to_chat_completions_for_relay_observed(
+    body: Value,
+    relay: &crate::settings::RelayProfile,
+) -> anyhow::Result<(Value, AgentItemActions)> {
     let is_copilot =
         crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("copilot");
     responses_to_chat_completions_with_context(
@@ -1806,6 +1815,18 @@ pub fn responses_to_chat_completions_for_relay(
         upstream_needs_bare_base64_images(relay),
         is_copilot,
     )
+    .map(|projection| (projection.body, projection.actions))
+}
+
+pub(crate) struct ChatRequestProjection {
+    pub body: Value,
+    pub actions: AgentItemActions,
+    // 与 Chat 消息对齐的来源计数，不把观测标记写进请求体。
+    pub agent_rewrites: Vec<usize>,
+}
+
+pub(crate) fn responses_to_chat_for_anthropic(body: Value) -> anyhow::Result<ChatRequestProjection> {
+    responses_to_chat_completions_with_context(body, false, false, false, false)
 }
 
 fn responses_to_chat_completions_with_context(
@@ -1814,7 +1835,7 @@ fn responses_to_chat_completions_with_context(
     opencode_go_hy4_reasoning: bool,
     bare_base64_images: bool,
     copilot_chat: bool,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<ChatRequestProjection> {
     remove_unsupported_native_search(&mut body)?;
     validate_chat_attachments(&body)?;
     expand_local_compaction_history(&mut body);
@@ -1823,7 +1844,10 @@ fn responses_to_chat_completions_with_context(
     degrade_native_compaction_history(&mut body);
     // #3288：上一家 Responses 上游签发的加密 agent 消息，Chat 协议同样无法表达，
     // 与加密压缩项一致换成占位说明继续对话；已确认明文形态的片段仍按文本透传。
-    degrade_unreadable_encrypted_agent_history(&mut body);
+    let mut actions = AgentItemActions {
+        placeholders: degrade_unreadable_encrypted_agent_history(&mut body),
+        ..Default::default()
+    };
     // agent_message 的 encrypted_content 片段在 multi_agent v2 里实际承载明文任务；
     // 转换时按文本透传，opaque 内容则明确失败，避免静默发空任务。
     let mut result = json!({});
@@ -1836,15 +1860,15 @@ fn responses_to_chat_completions_with_context(
     if let Some(instructions) = body.get("instructions") {
         let text = instruction_text(instructions);
         if !text.is_empty() {
-            messages.push(json!({ "role": "system", "content": text }));
+            messages.push(json!({ "role": "system", "content": text }).into());
         }
     }
 
     if let Some(input) = body.get("input") {
-        append_responses_input(input, &mut messages)?;
+        append_responses_input(input, &mut messages, &mut actions)?;
     }
     // 必须在 enforce_tool_call_pairing 之前：配对一旦被错误摘除就无法恢复。
-    relocate_interleaved_non_tool_messages(&mut messages);
+    relocate_interleaved_non_tool_messages(&mut messages, &mut actions);
     enforce_tool_call_pairing(&mut messages);
     // 配对判定之后仍有无主 tool 消息（上游会直接 400），降级成 user 保住内容。
     degrade_unpaired_tool_messages(&mut messages);
@@ -1866,7 +1890,12 @@ fn responses_to_chat_completions_with_context(
     if bare_base64_images {
         strip_image_data_url_prefixes(&mut messages);
     }
-    let messages = collapse_system_messages_to_head(messages);
+    let messages = collapse_system_messages_to_head(messages, &mut actions);
+    let (messages, agent_rewrites): (Vec<_>, Vec<_>) = messages
+        .into_iter()
+        .map(|message| (message.body, message.agent_rewrites))
+        .unzip();
+    actions.rewritten_to_user = agent_rewrites.iter().sum();
     result["messages"] = json!(messages);
     if let Some(value) = body.get("max_output_tokens") {
         if is_openai_o_series(model) {
@@ -1970,7 +1999,7 @@ fn responses_to_chat_completions_with_context(
         }
     }
 
-    Ok(result)
+    Ok(ChatRequestProjection { body: result, actions, agent_rewrites })
 }
 
 fn prompt_prefix_stabilizer_enabled(relay: &crate::settings::RelayProfile) -> bool {
@@ -3795,7 +3824,7 @@ fn unreadable_agent_message_placeholder() -> Value {
 }
 
 /// 把上一家 Responses 上游签发、当前协议读不了的加密 agent 消息（#3288：切换供应商后
-/// 残留在历史里）换成一条 user 占位说明，返回替换了几项。占位说明留在原处，
+/// 残留在历史里）换成一条 user 占位说明，只统计 `agent_message`。占位说明留在原处，
 /// 前后消息顺序与工具调用配对不受影响。已确认明文形态的 multi_agent v2 消息不受影响。
 fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
     fn unreadable(item: &Value) -> bool {
@@ -3825,14 +3854,14 @@ fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
         Some(Value::Array(items)) => {
             for item in items.iter_mut() {
                 if unreadable(item) {
+                    degraded += usize::from(is_agent_message(item));
                     *item = unreadable_agent_message_placeholder();
-                    degraded += 1;
                 }
             }
         }
         Some(input @ Value::Object(_)) if unreadable(input) => {
+            degraded = usize::from(is_agent_message(input));
             *input = json!([unreadable_agent_message_placeholder()]);
-            degraded = 1;
         }
         _ => {}
     }
@@ -4100,6 +4129,7 @@ pub async fn open_responses_proxy_request_for_path_with_session_headers(
         session_headers,
         None,
         None,
+        None,
     )
     .await
 }
@@ -4124,6 +4154,7 @@ pub async fn open_responses_proxy_request_for_path_with_session_headers_and_live
         session_headers,
         live_request_id,
         None,
+        None,
     )
     .await
 }
@@ -4139,6 +4170,7 @@ pub async fn open_responses_proxy_request_with_settings(
         "/responses",
         None,
         ProxySessionHeaders::default(),
+        None,
         None,
         None,
     )
@@ -4157,6 +4189,7 @@ pub async fn open_responses_proxy_request_with_settings_for_path(
         request_path,
         None,
         ProxySessionHeaders::default(),
+        None,
         None,
         None,
     )
@@ -4195,6 +4228,7 @@ pub async fn open_responses_proxy_request_with_settings_for_path_and_session_hea
         session_headers,
         None,
         None,
+        None,
     )
     .await
 }
@@ -4221,6 +4255,48 @@ pub async fn open_responses_proxy_request_for_relay(
         session_headers,
         live_request_id,
         Some(forced),
+        None,
+    )
+    .await
+}
+
+/// 最近一次内置适配的结果。传输失败时也留给网关读取。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttemptAgentObservation {
+    pub wire: EvidenceWire,
+    pub actions: AgentItemActions,
+}
+
+impl Default for AttemptAgentObservation {
+    fn default() -> Self {
+        Self {
+            wire: EvidenceWire::Other,
+            actions: AgentItemActions::default(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_responses_proxy_request_for_relay_observed(
+    body: &str,
+    settings: crate::settings::BackendSettings,
+    forced: ForcedRelay,
+    original_user_agent: Option<&str>,
+    request_path: &str,
+    session_headers: ProxySessionHeaders<'_>,
+    live_request_id: Option<&str>,
+    observation: &mut AttemptAgentObservation,
+) -> anyhow::Result<UpstreamProxyResponse> {
+    open_responses_proxy_request_with_settings_and_user_agent(
+        body,
+        settings,
+        original_user_agent,
+        request_path,
+        None,
+        session_headers,
+        live_request_id,
+        Some(forced),
+        Some(observation),
     )
     .await
 }
@@ -4238,6 +4314,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
+    observation: Option<&mut AttemptAgentObservation>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     // 拓展中间件加的请求头只在这一次请求里有效。
     crate::extension_gateway::EXTENSION_HEADERS
@@ -4247,7 +4324,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
             crate::extension_gateway::REQUEST_SESSION.scope(
                 std::cell::RefCell::new(String::new()),
                 Box::pin(open_responses_proxy_request_with_extensions(
-                    body, settings, original_user_agent, request_path, beta_features, session_headers, live_request_id, forced,
+                    body, settings, original_user_agent, request_path, beta_features, session_headers, live_request_id, forced, observation,
                 )),
             ),
         )
@@ -4264,7 +4341,11 @@ async fn open_responses_proxy_request_with_extensions(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
+    mut observation: Option<&mut AttemptAgentObservation>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    if let Some(observation) = observation.as_deref_mut() {
+        *observation = AttemptAgentObservation::default();
+    }
     // 拓展的网关请求中间件：在 Codex++ 自己的转换之前改写原始 Responses 请求，每个请求只跑一次
     // （失败重试不再重跑）。没有拓展声明时零开销。
     let mut request_json: Value = serde_json::from_str(body)?;
@@ -4287,6 +4368,7 @@ async fn open_responses_proxy_request_with_extensions(
             session_headers,
             live_request_id,
             forced.clone(),
+            observation.as_deref_mut(),
         ))
         .await?;
         if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
@@ -4339,6 +4421,7 @@ async fn open_responses_proxy_request_once(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
+    mut observation: Option<&mut AttemptAgentObservation>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
     set_message_phase_fill(
@@ -4523,6 +4606,17 @@ async fn open_responses_proxy_request_once(
         let attempt = candidate_index;
         candidate_index += 1;
         let relay = relays[attempt].clone();
+        if let Some(observation) = observation.as_deref_mut() {
+            *observation = AttemptAgentObservation {
+                wire: match relay.protocol {
+                    RelayProtocol::Responses => EvidenceWire::Responses,
+                    RelayProtocol::ChatCompletions => EvidenceWire::Chat,
+                    RelayProtocol::AnthropicMessages => EvidenceWire::Anthropic,
+                    RelayProtocol::Gemini => EvidenceWire::Gemini,
+                },
+                ..Default::default()
+            };
+        }
         request_attempt += 1;
         if let Some(id) = live_request_id {
             crate::request_log::update_running_retry(
@@ -4650,8 +4744,8 @@ async fn open_responses_proxy_request_once(
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
         }
-        let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
-            match upstream_request_parts(
+        let (mut endpoint, mut upstream_body, mut wire_api, compaction, mut actions) =
+            match upstream_request_parts_observed(
                 &relay,
                 logical_body,
                 request_path,
@@ -4683,15 +4777,24 @@ async fn open_responses_proxy_request_once(
         let xai_upstream =
             wire_api == UpstreamWireApi::Responses && upstream_rejects_custom_tools(&relay);
         let mut forced_adaptation = crate::responses_exec::ToolAdaptation::default();
-        if !xai_upstream && wire_api == UpstreamWireApi::Responses
-            && relay.subagent_compat
-        {
-            normalize_plaintext_agent_tasks(&mut upstream_body);
-        }
         if xai_upstream {
-            let (shaped, adaptation) = crate::xai_responses::shape_request(upstream_body)?;
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.wire = EvidenceWire::Xai;
+            }
+            let (shaped, adaptation, shaped_actions) =
+                crate::xai_responses::shape_request_observed(upstream_body)?;
             upstream_body = shaped;
             forced_adaptation = adaptation;
+            actions = shaped_actions;
+        } else if wire_api == UpstreamWireApi::Responses {
+            if relay.subagent_compat {
+                actions = normalize_plaintext_agent_tasks(&mut upstream_body);
+            } else if observation.is_some() {
+                actions = passthrough_agent_items(&upstream_body);
+            }
+        }
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.actions = actions;
         }
         let relay = if xai_upstream {
             crate::xai_responses::with_conversation_header(relay, &upstream_body)
@@ -5396,7 +5499,7 @@ async fn open_responses_proxy_request_once(
                     "statusCode": status_code,
                 }),
             );
-            let fallback = upstream_request_parts(
+            let fallback = upstream_request_parts_observed(
                 &relay,
                 request_json.clone(),
                 request_path,
@@ -5406,7 +5509,7 @@ async fn open_responses_proxy_request_once(
                 session_headers,
             )
             .await;
-            let (fallback_endpoint, fallback_body, fallback_wire, _) = match fallback {
+            let (fallback_endpoint, fallback_body, fallback_wire, _, mut actions) = match fallback {
                 Ok(parts) => parts,
                 Err(error) => {
                     if has_more_candidates
@@ -5422,6 +5525,13 @@ async fn open_responses_proxy_request_once(
             endpoint = fallback_endpoint;
             upstream_body = fallback_body;
             wire_api = fallback_wire;
+            if let Some(observation) = observation.as_deref_mut() {
+                if wire_api == UpstreamWireApi::Responses {
+                    // 摘要回退请求不走前面的 Responses 兼容改写。
+                    actions = passthrough_agent_items(&upstream_body);
+                }
+                observation.actions = actions;
+            }
             upstream = match send_responses_upstream_request(
                 &relay,
                 &endpoint,
@@ -6074,23 +6184,40 @@ fn request_model_is_kimi(body: &Value) -> bool {
         .is_some_and(|model| model.to_ascii_lowercase().contains("kimi"))
 }
 
-/// 手工开关优先命中普通严格上游；Kimi 官方地址和带 kimi 的模型名继续自动命中。
-fn normalize_plaintext_agent_tasks(body: &mut Value) {
-    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
-    for item in items {
-        if item.get("type").and_then(Value::as_str) == Some("agent_message")
-            && item.get("content").is_some_and(agent_message_has_confirmed_plaintext_shape)
+pub(crate) fn is_agent_message(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("agent_message")
+}
+
+fn passthrough_agent_items(body: &Value) -> AgentItemActions {
+    let passed_through = match body.get("input") {
+        Some(Value::Array(items)) => items.iter().filter(|item| is_agent_message(item)).count(),
+        Some(item) => usize::from(is_agent_message(item)),
+        None => 0,
+    };
+    AgentItemActions { passed_through, ..Default::default() }
+}
+
+fn normalize_plaintext_agent_tasks(body: &mut Value) -> AgentItemActions {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return passthrough_agent_items(body);
+    };
+    let mut actions = AgentItemActions::default();
+    for item in items.iter_mut().filter(|item| is_agent_message(item)) {
+        if item.get("content").is_some_and(agent_message_has_confirmed_plaintext_shape)
+            && let Some(message) = crate::xai_responses::agent_message_as_user(item)
         {
-            if let Some(message) = crate::xai_responses::agent_message_as_user(item) {
-                *item = message;
-            }
+            *item = message;
+            actions.rewritten_to_user += 1;
+        } else {
+            actions.passed_through += 1;
         }
     }
+    actions
 }
 
 #[cfg(test)]
 #[test]
-fn plaintext_agent_tasks_preserve_other_input() {
+fn responses_agent_evidence_preserves_other_input() {
     let mut request = json!({"input":[
         {"type":"agent_message","author":"/root","recipient":"/root/a","content":[
             {"type":"input_text","text":"Payload:"},
@@ -6100,11 +6227,99 @@ fn plaintext_agent_tasks_preserve_other_input() {
         {"type":"agent_message","encrypted_content":"sealed","content":[]}
     ]});
     let original = request.clone();
-    normalize_plaintext_agent_tasks(&mut request);
+    assert_eq!(passthrough_agent_items(&request), AgentItemActions {
+        passed_through: 3,
+        ..Default::default()
+    });
+    assert_eq!(normalize_plaintext_agent_tasks(&mut request), AgentItemActions {
+        rewritten_to_user: 1,
+        passed_through: 2,
+        ..Default::default()
+    });
     assert_eq!(request["input"][0]["role"], "user");
     assert_eq!(request["input"][0]["content"].as_array().unwrap().last().unwrap()["text"],
         original["input"][0]["content"][1]["encrypted_content"]);
     assert_eq!(&request["input"].as_array().unwrap()[1..], &original["input"].as_array().unwrap()[1..]);
+}
+
+#[cfg(test)]
+#[test]
+fn chat_agent_evidence_reports_actual_actions() {
+    let request = json!({"input": [
+        {"type": "agent_message", "content": [
+            {"type": "input_text", "text": "Payload:"},
+            {"type": "encrypted_content", "encrypted_content": "read this task"}
+        ]},
+        {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]},
+        {"type": "agent_message", "encrypted_content": "sealed"},
+        {"type": "agent_message", "content": null},
+        {"type": "agent_message", "role": "system", "content": " "},
+        {"type": "encrypted_content", "encrypted_content": "legacy"},
+        {"type": "reasoning", "encrypted_content": "legacy"}
+    ]});
+    let relay = crate::settings::RelayProfile::default();
+    let (body, actions) = responses_to_chat_completions_for_relay_observed(request.clone(), &relay).unwrap();
+    assert_eq!(body, responses_to_chat_completions_for_relay(request, &relay).unwrap());
+    assert_eq!(body["messages"], json!([
+        {"role": "user", "content": "Payload:
+read this task"},
+        {"role": "user", "content": ENCRYPTED_AGENT_PLACEHOLDER},
+        {"role": "user", "content": ENCRYPTED_AGENT_PLACEHOLDER}
+    ]));
+    assert_eq!(actions, AgentItemActions {
+        rewritten_to_user: 1,
+        placeholders: 1,
+        dropped: 3,
+        ..Default::default()
+    });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn agent_evidence_survives_transport_error_but_not_adapter_error() {
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base_url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let broken_upstream = tokio::spawn(async move {
+        let (connection, _) = socket.accept().await.unwrap();
+        drop(connection);
+    });
+    let forced = ForcedRelay {
+        relay: crate::settings::RelayProfile {
+            protocol: RelayProtocol::ChatCompletions,
+            relay_mode: crate::settings::RelayMode::PureApi,
+            base_url,
+            api_key: "sk-test".into(),
+            ..Default::default()
+        },
+        upstream_model: None,
+        auto_retry: false,
+        gateway_retry: None,
+    };
+    let mut observation = AttemptAgentObservation::default();
+    let body = json!({"input": [{"type": "agent_message", "content": "task"}]}).to_string();
+    let result = open_responses_proxy_request_for_relay_observed(
+        &body, Default::default(), forced.clone(), None, "/responses",
+        ProxySessionHeaders::default(), None, &mut observation,
+    ).await;
+    assert!(result.is_err());
+    broken_upstream.await.unwrap();
+    assert_eq!(observation.wire, EvidenceWire::Chat);
+    assert_eq!(observation.actions, AgentItemActions {
+        rewritten_to_user: 1,
+        ..Default::default()
+    });
+
+    let body = json!({"input": [
+        {"type": "agent_message"},
+        {"type": "agent_message", "content": [{"type": "input_file"}]}
+    ]}).to_string();
+    let result = open_responses_proxy_request_for_relay_observed(
+        &body, Default::default(), forced, None, "/responses",
+        ProxySessionHeaders::default(), None, &mut observation,
+    ).await;
+    assert!(matches!(result, Err(error) if error.is::<UnsupportedInputFile>()));
+    assert_eq!(observation.wire, EvidenceWire::Chat);
+    assert_eq!(observation.actions, AgentItemActions::default());
 }
 
 fn should_strip_responses_output_encrypted_content(
@@ -6959,7 +7174,30 @@ fn auto_review_model_rewrite<'a>(
         .then_some(auto_review_model)
 }
 
+#[cfg(test)]
 async fn upstream_request_parts(
+    relay: &crate::settings::RelayProfile,
+    request_json: Value,
+    request_path: &str,
+    model_override: Option<&str>,
+    preserve_compaction_trigger: bool,
+    official_base: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
+    upstream_request_parts_observed(
+        relay,
+        request_json,
+        request_path,
+        model_override,
+        preserve_compaction_trigger,
+        official_base,
+        session_headers,
+    )
+    .await
+    .map(|(endpoint, body, wire, compaction, _)| (endpoint, body, wire, compaction))
+}
+
+async fn upstream_request_parts_observed(
     relay: &crate::settings::RelayProfile,
     mut request_json: Value,
     request_path: &str,
@@ -6967,7 +7205,7 @@ async fn upstream_request_parts(
     preserve_compaction_trigger: bool,
     official_base: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
-) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
+) -> anyhow::Result<(String, Value, UpstreamWireApi, bool, AgentItemActions)> {
     let compact = is_responses_compact_proxy_path(request_path)
         || request_has_compaction_trigger(&request_json);
     let is_v2_compaction = compact && request_has_compaction_trigger(&request_json);
@@ -7036,21 +7274,21 @@ async fn upstream_request_parts(
     // 由拓展转成上游协议（端点仍按供应商协议选；响应仍由 Codex++ 按上游协议转回 Responses）。
     let request_conversion =
         !crate::extension_gateway::builtin_replaced("builtin:request-conversion");
-    let mut body = match relay.protocol {
-        _ if !request_conversion => request_json,
-        RelayProtocol::Responses => request_json,
+    let (mut body, actions) = match relay.protocol {
+        _ if !request_conversion => (request_json, AgentItemActions::default()),
+        RelayProtocol::Responses => (request_json, AgentItemActions::default()),
         RelayProtocol::ChatCompletions => {
-            responses_to_chat_completions_for_relay(request_json, relay)?
+            responses_to_chat_completions_for_relay_observed(request_json, relay)?
         }
         // Responses → Chat → Anthropic：第一跳复用上面同一份实现，第二跳在桥接模块里。
         RelayProtocol::AnthropicMessages => {
-            crate::anthropic_bridge::responses_to_anthropic_messages(
+            crate::anthropic_bridge::responses_to_anthropic_messages_observed(
                 request_json,
                 &crate::anthropic_bridge::request_options(relay),
             )?
         }
         // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
-        RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
+        RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request_observed(request_json)?,
     };
     if request_conversion
         && relay.protocol == RelayProtocol::ChatCompletions
@@ -7226,6 +7464,7 @@ async fn upstream_request_parts(
         body,
         wire_api,
         synthetic_compaction,
+        actions,
     ))
 }
 
@@ -9186,11 +9425,41 @@ fn normalize_responses_item_id(item: &mut Value) {
 /// Responses 接口对 `input[N].id` 的长度上限。
 const RESPONSES_ITEM_ID_MAX_LEN: usize = 64;
 
-fn append_responses_input(input: &Value, messages: &mut Vec<Value>) -> anyhow::Result<()> {
+#[derive(Clone)]
+struct ChatRequestMessage {
+    body: Value,
+    agent_rewrites: usize,
+}
+
+impl From<Value> for ChatRequestMessage {
+    fn from(body: Value) -> Self {
+        Self { body, agent_rewrites: 0 }
+    }
+}
+
+impl std::ops::Deref for ChatRequestMessage {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.body
+    }
+}
+
+impl std::ops::DerefMut for ChatRequestMessage {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.body
+    }
+}
+
+fn append_responses_input(
+    input: &Value,
+    messages: &mut Vec<ChatRequestMessage>,
+    actions: &mut AgentItemActions,
+) -> anyhow::Result<()> {
     // encrypted_content 片段可能携带无法在 Chat 协议里表达的 opaque 内容，报错向上传播（fail loud）。
     // 错误最终在 launcher 层变成带可读 message 的失败响应，不会静默发空任务。
     match input {
-        Value::String(text) => messages.push(json!({ "role": "user", "content": text })),
+        Value::String(text) => messages.push(json!({ "role": "user", "content": text }).into()),
         Value::Array(items) => {
             let mut pending_tool_calls = Vec::new();
             let mut pending_reasoning = Vec::new();
@@ -9208,6 +9477,7 @@ fn append_responses_input(input: &Value, messages: &mut Vec<Value>) -> anyhow::R
                     &mut pending_reasoning,
                     &mut seen_tool_call_ids,
                     &mut seen_tool_output_ids,
+                    actions,
                 )?;
             }
             flush_tool_calls(messages, &mut pending_tool_calls, &mut pending_reasoning);
@@ -9225,6 +9495,7 @@ fn append_responses_input(input: &Value, messages: &mut Vec<Value>) -> anyhow::R
                 &mut pending_reasoning,
                 &mut seen_tool_call_ids,
                 &mut seen_tool_output_ids,
+                actions,
             )?;
             flush_tool_calls(messages, &mut pending_tool_calls, &mut pending_reasoning);
             flush_reasoning(messages, &mut pending_reasoning);
@@ -9236,11 +9507,12 @@ fn append_responses_input(input: &Value, messages: &mut Vec<Value>) -> anyhow::R
 
 fn append_responses_item(
     item: &Value,
-    messages: &mut Vec<Value>,
+    messages: &mut Vec<ChatRequestMessage>,
     pending_tool_calls: &mut Vec<Value>,
     pending_reasoning: &mut Vec<String>,
     seen_tool_call_ids: &mut BTreeSet<String>,
     seen_tool_output_ids: &mut BTreeSet<String>,
+    actions: &mut AgentItemActions,
 ) -> anyhow::Result<()> {
     match item.get("type").and_then(Value::as_str) {
         Some("function_call") => {
@@ -9289,7 +9561,7 @@ fn append_responses_item(
                 messages.push(orphan_tool_output_message(
                     call_id,
                     item.get("output").unwrap_or(&Value::Null),
-                ));
+                ).into());
                 return Ok(());
             }
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
@@ -9297,7 +9569,7 @@ fn append_responses_item(
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": tool_output_content(item.get("output").unwrap_or(&Value::Null))
-            }));
+            }).into());
         }
         Some("custom_tool_call") => {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
@@ -9361,7 +9633,7 @@ fn append_responses_item(
             if !seen_tool_call_ids.contains(call_id) {
                 flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
                 flush_reasoning(messages, pending_reasoning);
-                messages.push(orphan_tool_output_message(call_id, output));
+                messages.push(orphan_tool_output_message(call_id, output).into());
                 return Ok(());
             }
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
@@ -9369,7 +9641,7 @@ fn append_responses_item(
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": tool_output_content(output)
-            }));
+            }).into());
         }
         Some("custom_tool_call_output") => {
             let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
@@ -9382,7 +9654,7 @@ fn append_responses_item(
                 messages.push(orphan_tool_output_message(
                     call_id,
                     item.get("output").unwrap_or(&Value::Null),
-                ));
+                ).into());
                 return Ok(());
             }
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
@@ -9390,7 +9662,7 @@ fn append_responses_item(
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": tool_output_content(item.get("output").unwrap_or(&Value::Null))
-            }));
+            }).into());
         }
         Some("tool_call") => {
             if let Some(tool_use) = item.get("tool_use") {
@@ -9431,14 +9703,14 @@ fn append_responses_item(
             let output = content.get("content").unwrap_or(content);
             if !seen_tool_call_ids.contains(call_id) {
                 flush_reasoning(messages, pending_reasoning);
-                messages.push(orphan_tool_output_message(call_id, output));
+                messages.push(orphan_tool_output_message(call_id, output).into());
                 return Ok(());
             }
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": tool_output_content(output)
-            }));
+            }).into());
         }
         Some("reasoning") => {
             if let Some(text) = responses_reasoning_text(item) {
@@ -9455,14 +9727,15 @@ fn append_responses_item(
         }
         _ => {
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
+            let is_agent = is_agent_message(item);
             if let Some(content) = item.get("content") {
                 let role = responses_role_to_chat_role(item.get("role").and_then(Value::as_str));
                 if content.is_null() && role != "assistant" {
+                    actions.dropped += usize::from(is_agent);
                     return Ok(());
                 }
-                let allow_plaintext_encrypted_content = item.get("type").and_then(Value::as_str)
-                    == Some("agent_message")
-                    && agent_message_has_confirmed_plaintext_shape(content);
+                let allow_plaintext_encrypted_content =
+                    is_agent && agent_message_has_confirmed_plaintext_shape(content);
                 let mut message = json!({
                     "role": role,
                     "content": responses_content_to_chat_content(
@@ -9480,7 +9753,12 @@ fn append_responses_item(
                     flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
                     flush_reasoning(messages, pending_reasoning);
                 }
-                messages.push(message);
+                messages.push(ChatRequestMessage {
+                    body: message,
+                    agent_rewrites: usize::from(is_agent),
+                });
+            } else if is_agent {
+                actions.dropped += 1;
             }
         }
     }
@@ -9527,7 +9805,10 @@ fn orphan_tool_output_message(call_id: &str, output: &Value) -> Value {
 /// 这里在配对判定**之前**把夹心消息移到 tool 区之后，使 tool 结果重新连续。
 /// system 形态的夹心会被后续的 `collapse_system_messages_to_head` 带到头部（合法），
 /// user 形态的则留在 tool 区之后（同样合法）。
-fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
+fn relocate_interleaved_non_tool_messages(
+    messages: &mut Vec<ChatRequestMessage>,
+    actions: &mut AgentItemActions,
+) {
     let mut index = 0;
     while index < messages.len() {
         let Some(tool_calls) = messages[index].get("tool_calls").and_then(Value::as_array) else {
@@ -9546,8 +9827,9 @@ fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
 
         // 从本条 assistant 往后扫，收集本轮的所有 tool 结果与夹在其中的非 tool 消息，
         // 直到 tool_call 集合配齐、撞上下一条 assistant（新轮次，不能越界）、或到底。
-        let mut tool_messages: Vec<Value> = Vec::new();
-        let mut interleaved: Vec<Value> = Vec::new();
+        let mut tool_messages: Vec<ChatRequestMessage> = Vec::new();
+        let mut interleaved: Vec<ChatRequestMessage> = Vec::new();
+        let mut skipped_agent_rewrites = 0;
         let mut scan = index + 1;
         while scan < messages.len() {
             let role = messages[scan].get("role").and_then(Value::as_str);
@@ -9563,6 +9845,8 @@ fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
                 // 只有已经收到过 tool 结果之后的夹心才值得搬：
                 // 本条 assistant 尚未收到任何结果时，中间的消息是正常历史，不是夹心。
                 interleaved.push(messages[scan].clone());
+            } else {
+                skipped_agent_rewrites += messages[scan].agent_rewrites;
             }
             scan += 1;
             if unanswered.is_empty() {
@@ -9576,9 +9860,10 @@ fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
         }
 
         // 重建这段区间：tool 结果。配齐时）在前、夹心消息在后。
-        let rebuilt: Vec<Value> = tool_messages.into_iter().chain(interleaved).collect();
+        let rebuilt: Vec<ChatRequestMessage> = tool_messages.into_iter().chain(interleaved).collect();
         let rebuilt_len = rebuilt.len();
         messages.splice(index + 1..scan, rebuilt);
+        actions.dropped += skipped_agent_rewrites;
         // 跳过刚重建的区间，避免在搬动过的消息上重复扫描导致死循环。
         index += 1 + rebuilt_len;
     }
@@ -9590,7 +9875,7 @@ fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
 /// 从 `tool_calls` 摘掉），被摘掉的那些 tool 消息本身仍留在原位，上游会直接
 /// 400「No tool output found for tool call」。这里把它们降级成 user，保住内容
 /// 且不再触发协议错误。
-fn degrade_unpaired_tool_messages(messages: &mut [Value]) {
+fn degrade_unpaired_tool_messages(messages: &mut [ChatRequestMessage]) {
     let mut known: BTreeSet<String> = BTreeSet::new();
     for message in messages.iter() {
         if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -9614,14 +9899,14 @@ fn degrade_unpaired_tool_messages(messages: &mut [Value]) {
             continue;
         }
         let content = message.get("content").cloned().unwrap_or(Value::Null);
-        *message = json!({
+        message.body = json!({
             "role": "user",
             "content": content
         });
     }
 }
 
-fn enforce_tool_call_pairing(messages: &mut [Value]) {
+fn enforce_tool_call_pairing(messages: &mut [ChatRequestMessage]) {
     let mut index = 0;
     while index < messages.len() {
         if messages[index].get("role").and_then(Value::as_str) != Some("assistant") {
@@ -9702,7 +9987,7 @@ fn enforce_tool_call_pairing(messages: &mut [Value]) {
 ///
 /// 两个约束都要满足，所以这里的做法是：tool 消息本身降级成文本占位，图片一路收集到
 /// 连续 tool 区结束，再作为一条 user 消息整体插在其后。
-fn relocate_tool_output_images(messages: &mut Vec<Value>) {
+fn relocate_tool_output_images(messages: &mut Vec<ChatRequestMessage>) {
     let mut index = 0;
     while index < messages.len() {
         if messages[index].get("role").and_then(Value::as_str) != Some("tool") {
@@ -9723,7 +10008,7 @@ fn relocate_tool_output_images(messages: &mut Vec<Value>) {
                 "text": "Images returned by the tool call(s) above:"
             })];
             content.append(&mut images);
-            messages.insert(end, json!({ "role": "user", "content": content }));
+            messages.insert(end, json!({ "role": "user", "content": content }).into());
             end += 1;
         }
         index = end;
@@ -9797,7 +10082,7 @@ fn append_text_to_assistant_message(message: &mut Value, text: &str) {
 /// 否则报 400（The `reasoning_content` in the thinking mode must be passed back to the API）。
 /// 历史里没有 reasoning 项时（例如上游没回传 summary，或被裁剪掉了）补一个占位说明，
 /// 只补 content 和 reasoning_content 同时为空的情况，不覆盖真实 reasoning。
-fn ensure_tool_call_reasoning_content(messages: &mut [Value]) {
+fn ensure_tool_call_reasoning_content(messages: &mut [ChatRequestMessage]) {
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -9824,7 +10109,7 @@ fn ensure_tool_call_reasoning_content(messages: &mut [Value]) {
     }
 }
 
-fn normalize_chat_messages(messages: &mut [Value]) {
+fn normalize_chat_messages(messages: &mut [ChatRequestMessage]) {
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -9870,8 +10155,12 @@ fn system_message_text(content: Option<&Value>) -> String {
     }
 }
 
-fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
+fn collapse_system_messages_to_head(
+    messages: Vec<ChatRequestMessage>,
+    actions: &mut AgentItemActions,
+) -> Vec<ChatRequestMessage> {
     let mut system_chunks = Vec::new();
+    let mut agent_rewrites = 0;
     let mut rest = Vec::with_capacity(messages.len());
 
     for message in messages {
@@ -9879,6 +10168,9 @@ fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
             let text = system_message_text(message.get("content"));
             if !text.trim().is_empty() {
                 system_chunks.push(text);
+                agent_rewrites += message.agent_rewrites;
+            } else {
+                actions.dropped += message.agent_rewrites;
             }
             continue;
         }
@@ -9887,10 +10179,10 @@ fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
 
     let mut output = Vec::with_capacity(rest.len() + usize::from(!system_chunks.is_empty()));
     if !system_chunks.is_empty() {
-        output.push(json!({
-            "role": "system",
-            "content": system_chunks.join("\n\n")
-        }));
+        output.push(ChatRequestMessage {
+            body: json!({ "role": "system", "content": system_chunks.join("\n\n") }),
+            agent_rewrites,
+        });
     }
     output.extend(rest);
     output
@@ -9908,7 +10200,7 @@ fn responses_role_to_chat_role(role: Option<&str>) -> &'static str {
 }
 
 fn flush_tool_calls(
-    messages: &mut Vec<Value>,
+    messages: &mut Vec<ChatRequestMessage>,
     pending_tool_calls: &mut Vec<Value>,
     pending_reasoning: &mut Vec<String>,
 ) {
@@ -9944,10 +10236,10 @@ fn flush_tool_calls(
     if !pending_reasoning.is_empty() {
         message["reasoning_content"] = json!(std::mem::take(pending_reasoning).join("\n"));
     }
-    messages.push(message);
+    messages.push(message.into());
 }
 
-fn flush_reasoning(messages: &mut Vec<Value>, pending_reasoning: &mut Vec<String>) {
+fn flush_reasoning(messages: &mut Vec<ChatRequestMessage>, pending_reasoning: &mut Vec<String>) {
     if pending_reasoning.is_empty() {
         return;
     }
@@ -9962,7 +10254,7 @@ fn flush_reasoning(messages: &mut Vec<Value>, pending_reasoning: &mut Vec<String
         "role": "assistant",
         "content": "",
         "reasoning_content": reasoning
-    }));
+    }).into());
 }
 
 fn append_reasoning_to_assistant_message(message: &mut Value, reasoning: &str) {
@@ -12192,7 +12484,7 @@ fn upstream_needs_bare_base64_images(relay: &crate::settings::RelayProfile) -> b
 }
 
 /// 就地改写 messages 里 `image_url` 的 url：把 data URL 剥成纯 base64（仅智谱官方上游调用）。
-fn strip_image_data_url_prefixes(messages: &mut [Value]) {
+fn strip_image_data_url_prefixes(messages: &mut [ChatRequestMessage]) {
     for message in messages.iter_mut() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;

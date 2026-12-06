@@ -16,6 +16,7 @@ mod gateway_commands;
 mod global_dictation;
 pub mod install;
 mod lightweight;
+mod multi_agent_evidence_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod runtime_health;
@@ -485,6 +486,8 @@ pub fn run() {
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
             gateway_commands::load_gateway,
+            multi_agent_evidence_commands::preview_multi_agent_evidence,
+            multi_agent_evidence_commands::export_multi_agent_evidence,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
             gateway_commands::disable_gateway_binding,

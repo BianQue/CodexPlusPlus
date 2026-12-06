@@ -13,7 +13,8 @@ use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
-use crate::protocol_proxy::{ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
+use crate::multi_agent_evidence::{AgentItemCounts, EvidenceWire, MultiAgentEvidence};
+use crate::protocol_proxy::{AttemptAgentObservation, ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::RequestTrace;
 use crate::settings::{BackendSettings, RelayProtocol};
 
@@ -146,6 +147,7 @@ async fn open_candidates(
         model: plan.source_model.clone(),
         ..RequestTrace::default()
     };
+    let evidence = EvidenceContext::new(plan, &request);
     let conversation_seed = conversation_seed(&request);
     let mut pending = fit_first(&plan.candidates, estimate_tokens(&request));
     // 拓展网关中间件的 route 段：按拓展给的顺序重排 / 筛选候选（供应商 + Key）；gateway.replaces 关掉
@@ -301,13 +303,19 @@ async fn open_candidates(
                 .as_ref()
                 .filter(|_| candidate.relay.protocol == RelayProtocol::AnthropicMessages)
                 .filter(|_| !crate::extension_gateway::builtin_replaced("builtin:auth-headers"));
+            let mut observation = AttemptAgentObservation::default();
             let attempt = match native {
                 Some(passthrough) => {
                     trace.wire_api = "AnthropicMessages".to_string();
+                    observation.wire = EvidenceWire::Anthropic;
                     attempt_native(candidate, passthrough, &request).await
                 }
-                None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                None => attempt_pipeline(settings, candidate, &request, has_more, &mut observation).await,
             };
+            if let Some(evidence) = evidence.record(candidate, trace.attempts, &attempt, observation) {
+                // 只观测：不等写完，免得锁等待和裁剪拖慢响应、混进速度优先的首包耗时样本。
+                drop(tokio::task::spawn_blocking(move || evidence.append()));
+            }
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
                     // 限速临时顶替不改原会话粘性；WS 将同一规则保留到响应终态。
@@ -682,6 +690,86 @@ enum AttemptError {
     Transport(anyhow::Error),
 }
 
+struct EvidenceContext<'a> {
+    request_id: std::borrow::Cow<'a, str>,
+    agent: &'a str,
+    items: AgentItemCounts,
+    is_subagent: bool,
+    parent_thread_id: Option<String>,
+}
+
+impl<'a> EvidenceContext<'a> {
+    fn new(plan: &'a RoutePlan, request: &GatewayRequest<'a>) -> Self {
+        let (is_subagent, parent_thread_id) =
+            super::subagent_models::evidence_identity(request.session_headers);
+        Self {
+            request_id: request.live_request_id.map_or_else(
+                || std::borrow::Cow::Owned(uuid::Uuid::new_v4().to_string()),
+                std::borrow::Cow::Borrowed,
+            ),
+            agent: plan.agent.as_str(),
+            items: AgentItemCounts::from_responses_body(&request.responses_body),
+            is_subagent,
+            parent_thread_id,
+        }
+    }
+
+    fn record(
+        &self,
+        candidate: &GatewayCandidate,
+        attempt: u32,
+        outcome: &Result<Attempt, AttemptError>,
+        observation: AttemptAgentObservation,
+    ) -> Option<MultiAgentEvidence> {
+        let (status, failure_class) = match outcome {
+            Ok(Attempt::Success(upstream)) => (upstream.status_code(), None),
+            Ok(Attempt::Failed { upstream, class }) => (upstream.status_code(), Some(class.label())),
+            Err(AttemptError::Fatal(_)) => (None, Some(FailureClass::ClientError.label())),
+            Err(AttemptError::Transport(_)) => (None, Some(FailureClass::ServerError.label())),
+        };
+        if self.items.total() == 0 && !self.is_subagent
+            && failure_class != Some(FailureClass::AgentRecoveryOwnerConflict.label())
+        {
+            return None;
+        }
+        Some(MultiAgentEvidence {
+            v: 1,
+            ts_ms: crate::launcher::current_time_ms(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            request_id: self.request_id.to_string(),
+            attempt: attempt as usize,
+            agent: self.agent.to_owned(),
+            wire: observation.wire,
+            provider_id: candidate.relay.id.clone(),
+            model: candidate.upstream_model.clone(),
+            is_subagent: self.is_subagent,
+            parent_thread_id: self.parent_thread_id.clone(),
+            multi_agent_version: configured_multi_agent_version(candidate),
+            subagent_compat: candidate.relay.subagent_compat,
+            items: self.items,
+            actions: observation.actions,
+            status,
+            failure_class: failure_class.map(str::to_owned),
+            stream_end: None,
+        })
+    }
+}
+
+fn configured_multi_agent_version(candidate: &GatewayCandidate) -> Option<String> {
+    let relay = &candidate.relay;
+    let slug = crate::model_suffix::normalize_model_key(&candidate.upstream_model).to_ascii_lowercase();
+    let metadata = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok();
+    metadata.as_ref().and_then(|map| map.get(&slug)).and_then(|entry| {
+        match entry.get("multi_agent_version").and_then(Value::as_str) {
+            Some(value @ ("v1" | "v2" | "disabled")) => Some(value.to_owned()),
+            _ => None,
+        }
+    }).or_else(|| match relay.multi_agent.trim() {
+        version @ ("v1" | "v2") => Some(version.to_owned()),
+        _ => None,
+    })
+}
+
 /// `has_more`：这个候选失败后还有没有别的候选可换。有的话「请求避震」不在本地对 HTTP 错误退避，
 /// 交回这里立即换下一个。
 async fn attempt_pipeline(
@@ -689,6 +777,7 @@ async fn attempt_pipeline(
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
     has_more: bool,
+    observation: &mut AttemptAgentObservation,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.relay.protocol == RelayProtocol::Responses {
@@ -798,7 +887,7 @@ async fn attempt_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
+    let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay_observed(
         &body,
         settings.clone(),
         forced,
@@ -806,6 +895,7 @@ async fn attempt_pipeline(
         request.upstream_path,
         session_headers,
         request.live_request_id,
+        observation,
     )
     .await
     {
@@ -856,7 +946,7 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false).await {
+    let upstream = match attempt_pipeline(settings, candidate, request, false, &mut AttemptAgentObservation::default()).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),

@@ -115,6 +115,7 @@ mod model_catalog;
 mod model_catalog_paths;
 mod model_group_identity;
 mod model_suffix;
+mod multi_agent_evidence;
 mod named_api_keys;
 mod native_api_quota_gate;
 mod native_browser_settings;

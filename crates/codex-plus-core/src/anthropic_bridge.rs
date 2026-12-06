@@ -21,6 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
+use crate::multi_agent_evidence::AgentItemActions;
 use crate::protocol_proxy::ChatSseToResponsesConverter;
 
 /// Anthropic Messages API 版本头，与官方 SDK 一致。
@@ -139,13 +140,24 @@ pub fn responses_to_anthropic_messages(
     body: Value,
     options: &AnthropicRequestOptions,
 ) -> anyhow::Result<Value> {
+    responses_to_anthropic_messages_observed(body, options).map(|(body, _)| body)
+}
+
+pub(crate) fn responses_to_anthropic_messages_observed(
+    body: Value,
+    options: &AnthropicRequestOptions,
+) -> anyhow::Result<(Value, AgentItemActions)> {
     let effort = body
         .pointer("/reasoning/effort")
         .and_then(Value::as_str)
         .map(str::to_string);
     let thinking_groups = signed_thinking_groups_from_responses_input(body.get("input"));
-    let chat = crate::protocol_proxy::responses_to_chat_completions(body)?;
-    let mut result = chat_completions_to_anthropic_messages(chat, options)?;
+    let chat = crate::protocol_proxy::responses_to_chat_for_anthropic(body)?;
+    let (mut result, dropped) =
+        chat_completions_to_anthropic_messages_with_provenance(chat.body, options, &chat.agent_rewrites)?;
+    let mut actions = chat.actions;
+    actions.rewritten_to_user -= dropped;
+    actions.dropped += dropped;
 
     // 1M 标记：模型名里的 `[1m]` 上游不认，剥掉交给协议层补 beta 头。
     if let Some(model) = result.get("model").and_then(Value::as_str) {
@@ -162,7 +174,7 @@ pub fn responses_to_anthropic_messages(
     if options.impersonate_claude_code {
         prepend_claude_code_identity(&mut result);
     }
-    Ok(result)
+    Ok((result, actions))
 }
 
 /// 剥掉模型名末尾的 `[1m]` 标记（大小写不敏感），返回新的模型名。
@@ -671,6 +683,15 @@ pub fn chat_completions_to_anthropic_messages(
     chat: Value,
     options: &AnthropicRequestOptions,
 ) -> anyhow::Result<Value> {
+    chat_completions_to_anthropic_messages_with_provenance(chat, options, &[]).map(|(body, _)| body)
+}
+
+fn chat_completions_to_anthropic_messages_with_provenance(
+    chat: Value,
+    options: &AnthropicRequestOptions,
+    agent_rewrites: &[usize],
+) -> anyhow::Result<(Value, usize)> {
+    let mut dropped = 0;
     let mut out = json!({});
 
     if let Some(model) = chat.get("model") {
@@ -720,23 +741,30 @@ pub fn chat_completions_to_anthropic_messages(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    for message in &chat_messages {
+    for (index, message) in chat_messages.iter().enumerate() {
+        let agent_rewrites = agent_rewrites.get(index).copied().unwrap_or_default();
         match message.get("role").and_then(Value::as_str).unwrap_or("") {
             // chat 侧已把 system 收敛到队首，这里再合并一次以防手写请求分散在多处。
             "system" | "developer" => {
                 let text = content_to_text(message.get("content"));
                 if !text.is_empty() {
                     system_parts.push(text);
+                } else {
+                    dropped += agent_rewrites;
                 }
             }
             "assistant" => {
                 if let Some(converted) = chat_assistant_to_anthropic(message) {
                     push_anthropic_message(&mut messages, converted);
+                } else {
+                    dropped += agent_rewrites;
                 }
             }
             "tool" => {
                 if let Some(converted) = chat_tool_message_to_anthropic(message) {
                     push_anthropic_message(&mut messages, converted);
+                } else {
+                    dropped += agent_rewrites;
                 }
             }
             _ => {
@@ -746,6 +774,8 @@ pub fn chat_completions_to_anthropic_messages(
                         &mut messages,
                         json!({ "role": "user", "content": blocks }),
                     );
+                } else {
+                    dropped += agent_rewrites;
                 }
             }
         }
@@ -795,7 +825,7 @@ pub fn chat_completions_to_anthropic_messages(
         }
     }
 
-    Ok(out)
+    Ok((out, dropped))
 }
 
 /// Anthropic Messages 响应体 → Chat Completions 响应体。
@@ -1898,6 +1928,27 @@ mod tests {
             anthropic_messages_url("https://gw.example.com/openai#"),
             "https://gw.example.com/openai/messages"
         );
+    }
+
+    #[test]
+    fn anthropic_agent_evidence_reports_actual_actions() {
+        let request = json!({"input": [
+            {"type": "agent_message", "content": "task"},
+            {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": "sealed"}]},
+            {"type": "agent_message"},
+            {"type": "agent_message", "content": ""},
+            {"type": "encrypted_content", "encrypted_content": "legacy"}
+        ]});
+        let options = options_with_max_tokens(4096);
+        let (body, actions) = responses_to_anthropic_messages_observed(request.clone(), &options).unwrap();
+        assert_eq!(body, responses_to_anthropic_messages(request, &options).unwrap());
+        assert_eq!(body["messages"][0]["content"][0]["text"], "task");
+        assert_eq!(actions, AgentItemActions {
+            rewritten_to_user: 1,
+            placeholders: 1,
+            dropped: 2,
+            ..Default::default()
+        });
     }
 
     #[test]
