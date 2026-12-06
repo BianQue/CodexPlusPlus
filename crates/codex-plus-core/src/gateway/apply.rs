@@ -618,7 +618,6 @@ fn codex_model_metadata(
             }
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
-            narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             // 设了图像输入模型（#3150）：带图片的请求只发给它，组就能收图，原图细节按图像输入模型的算。
             if !group.image_input_model.trim().is_empty() {
                 let image_fields: Vec<Map<String, Value>> =
@@ -631,7 +630,15 @@ fn codex_model_metadata(
                         .map(|entry| catalog_ui_fields(&entry))
                         .collect();
                 open_image_capability(&mut fields, &image_fields);
+                if group.cross_provider_multi_agent_v2 {
+                    member_fields.extend(image_fields);
+                }
             }
+            narrow_multi_agent_version(
+                &mut fields,
+                &member_fields,
+                distinct_providers > 1 && !group.cross_provider_multi_agent_v2,
+            );
             fields.insert("display_name".into(), json!(group.name));
             fields.insert(
                 "description".into(),
@@ -696,7 +703,7 @@ fn codex_model_metadata(
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             narrow_image_capability(&mut fields, &member_fields);
-            narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
+            narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers > 1);
             let all_support_fast = !members.is_empty()
                 && members.iter().all(|(relay, _)| {
                     relays
@@ -788,12 +795,12 @@ fn codex_model_metadata(
                 narrow_multi_agent_version(
                     &mut fields,
                     &member_fields,
-                    distinct_providers.max(providers),
+                    distinct_providers.max(providers) > 1,
                 );
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
-                narrow_multi_agent_version(&mut fields, &[], providers);
+                narrow_multi_agent_version(&mut fields, &[], providers > 1);
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
@@ -1255,12 +1262,12 @@ fn narrow_image_capability(fields: &mut Map<String, Value>, members: &[Map<Strin
 
 /// 多成员聚合条目（模型组、多家自动切换、未知声明按默认模型兜底）的 Multi-Agent 协议收敛（#3486）：
 /// - 全部成员均显式声明 `disabled` 时保留 `disabled`；
-/// - 只要可能跨不同供应商切换（`distinct_providers > 1`）或任一成员声明 `v1` / `disabled`，
+/// - 可能跨供应商且未允许跨供应商 v2，或任一成员声明 `v1` / `disabled` 时，
 ///   收敛为 `v1`，避免加密子代理载荷跨上游触发 `encrypted_agent_recovery_owner_conflict` (409)。
 fn narrow_multi_agent_version(
     fields: &mut Map<String, Value>,
     members: &[Map<String, Value>],
-    distinct_providers: usize,
+    may_cross_providers: bool,
 ) {
     let versions: Vec<&str> = members
         .iter()
@@ -1268,7 +1275,7 @@ fn narrow_multi_agent_version(
         .collect();
     if !versions.is_empty() && versions.iter().all(|version| *version == "disabled") {
         fields.insert("multi_agent_version".into(), json!("disabled"));
-    } else if distinct_providers > 1
+    } else if may_cross_providers
         || versions
             .iter()
             .any(|version| matches!(*version, "v1" | "disabled"))
@@ -4834,6 +4841,7 @@ pub struct GroupSettingsInput {
     pub sticky: Option<GroupSticky>,
     pub hide_members: Option<bool>,
     pub pick: Option<String>,
+    pub cross_provider_multi_agent_v2: Option<bool>,
 }
 
 /// 只更新卡片改动的字段，保留最新成员顺序和编辑器设置。
@@ -4858,6 +4866,9 @@ pub fn save_group_settings(
         }
         if let Some(pick) = &input.pick {
             group.pick = pick.trim().to_string();
+        }
+        if let Some(enabled) = input.cross_provider_multi_agent_v2 {
+            group.cross_provider_multi_agent_v2 = enabled;
         }
         Ok(())
     })?;
@@ -4985,6 +4996,7 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
                 .map(|existing| existing.image_input_model.clone())
                 .unwrap_or_default(),
         },
+        cross_provider_multi_agent_v2: false,
         extra: Default::default(),
     };
     if group.image_input_model.eq_ignore_ascii_case(&own) {
@@ -4994,6 +5006,7 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
         Some(existing) => {
             // 更新版本写的未知字段跟着原来的组走。
             group.extra = std::mem::take(&mut existing.extra);
+            group.cross_provider_multi_agent_v2 = existing.cross_provider_multi_agent_v2;
             *existing = group;
         }
         None => gateway.groups.push(group),

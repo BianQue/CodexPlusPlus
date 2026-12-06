@@ -631,6 +631,8 @@ pub struct GatewayGroup {
     /// 空串表示跟随默认：目录里组的图片能力取各成员交集，路由不看图片。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image_input_model: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cross_provider_multi_agent_v2: bool,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,

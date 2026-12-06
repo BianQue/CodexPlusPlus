@@ -427,3 +427,12 @@ test("网关设置不再把说明原样再放一份悬停提示；模型选择�
   assert.match(batch, /role="listbox"/);
   assert.match(batch, /moveOptionFocus\(listRef\.current, "Home"\)/);
 });
+
+
+test("跨供应商 v2 只出现在自建组且提示重启 Codex", () => {
+  const page = read("GatewayPage.tsx");
+  const card = page.slice(page.indexOf("const GroupCard ="), page.indexOf("function RouteMember("));
+  assert.match(card, /!auto \? \([\s\S]*?<Switch[\s\S]*?onToggle=\{\(\) => onChange\(\{ crossProviderMultiAgentV2: !group\.crossProviderMultiAgentV2 \}\)\}/);
+  assert.match(card, /跨供应商保留 v2（实验）/);
+  assert.match(card, /重启 Codex 后生效/);
+});
