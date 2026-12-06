@@ -38,6 +38,7 @@ fn provider(name: &str, models: &str) -> ProviderInput {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         multi_agent: None,
+        subagent_compat: None,
     }
 }
 

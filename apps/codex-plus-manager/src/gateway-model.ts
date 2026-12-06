@@ -111,6 +111,7 @@ export type GatewayPoolEntry = {
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
   imageCompress?: boolean;
+  subagentCompat?: boolean;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。旧版后端没有。 */
@@ -1574,6 +1575,7 @@ export type ProviderDraft = {
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
   imageCompress?: boolean;
+  subagentCompat?: boolean;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
@@ -1582,7 +1584,7 @@ export type ProviderDraft = {
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, subagentCompat: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1616,6 +1618,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
     imageCompress: entry.imageCompress === true,
+    subagentCompat: entry.subagentCompat === true,
     disableToolSearch: entry.disableToolSearch === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
@@ -1639,6 +1642,7 @@ export function providerInput(draft: ProviderDraft) {
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
     imageCompress: draft.imageCompress === true,
+    subagentCompat: draft.subagentCompat === true,
     disableToolSearch: draft.disableToolSearch === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),

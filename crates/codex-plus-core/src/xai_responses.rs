@@ -344,7 +344,7 @@ fn tidy_input(body: &mut Value) {
 /// multi_agent v2 的真实形态是 input_text 头部（以 `Payload:` 结尾）加
 /// encrypted_content 明文载荷片段，复用 protocol_proxy 的已确认形状判定；
 /// 顶层加密的、空的、载荷 opaque 的或含其他类型内容的保持原样。
-fn agent_message_as_user(item: &Value) -> Option<Value> {
+pub(crate) fn agent_message_as_user(item: &Value) -> Option<Value> {
     if item.get("type").and_then(Value::as_str) != Some("agent_message")
         || item.get("encrypted_content").is_some()
     {

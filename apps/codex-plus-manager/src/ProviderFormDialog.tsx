@@ -128,6 +128,7 @@ export function ProviderFormDialog({
     + Number(draft.stripResponsesImageDetail === true)
     + Number(draft.stripResponsesOutputEncryptedContent === true)
     + Number(draft.imageCompress === true)
+    + Number(draft.subagentCompat === true)
     + Number(draft.disableToolSearch === true)
     + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2");
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;

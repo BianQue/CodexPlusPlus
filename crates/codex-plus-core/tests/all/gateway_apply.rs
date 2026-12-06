@@ -63,6 +63,7 @@ fn deepseek_input() -> ProviderInput {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        subagent_compat: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -89,6 +90,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        subagent_compat: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -1672,6 +1674,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            subagent_compat: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,
@@ -1875,6 +1878,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                subagent_compat: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -4915,6 +4919,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        subagent_compat: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5111,6 +5116,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        subagent_compat: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5347,6 +5353,7 @@ fn gateway_provider_roundtrips_strip_output_encrypted_content_across_edits() {
 
     let keep = ProviderInput {
         strip_responses_output_encrypted_content: None,
+        subagent_compat: None,
         ..input.clone()
     };
     update_provider(&store, &id, &keep).unwrap();
@@ -5609,6 +5616,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            subagent_compat: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,

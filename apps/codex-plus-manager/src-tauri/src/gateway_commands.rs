@@ -79,6 +79,7 @@ pub struct GatewayPoolEntry {
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
     pub image_compress: bool,
+    pub subagent_compat: bool,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
@@ -309,6 +310,7 @@ fn pool_entry(
         strip_responses_image_detail: relay.strip_responses_image_detail,
         strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
         image_compress: relay.image_compress,
+        subagent_compat: relay.subagent_compat,
         disable_tool_search: relay.disable_tool_search,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
@@ -2543,6 +2545,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        subagent_compat: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,

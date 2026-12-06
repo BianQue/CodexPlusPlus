@@ -4683,6 +4683,11 @@ async fn open_responses_proxy_request_once(
         let xai_upstream =
             wire_api == UpstreamWireApi::Responses && upstream_rejects_custom_tools(&relay);
         let mut forced_adaptation = crate::responses_exec::ToolAdaptation::default();
+        if !xai_upstream && wire_api == UpstreamWireApi::Responses
+            && relay.subagent_compat
+        {
+            normalize_plaintext_agent_tasks(&mut upstream_body);
+        }
         if xai_upstream {
             let (shaped, adaptation) = crate::xai_responses::shape_request(upstream_body)?;
             upstream_body = shaped;
@@ -6057,6 +6062,38 @@ fn request_model_is_kimi(body: &Value) -> bool {
 }
 
 /// 手工开关优先命中普通严格上游；Kimi 官方地址和带 kimi 的模型名继续自动命中。
+fn normalize_plaintext_agent_tasks(body: &mut Value) {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("agent_message")
+            && item.get("content").is_some_and(agent_message_has_confirmed_plaintext_shape)
+        {
+            if let Some(message) = crate::xai_responses::agent_message_as_user(item) {
+                *item = message;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn plaintext_agent_tasks_preserve_other_input() {
+    let mut request = json!({"input":[
+        {"type":"agent_message","author":"/root","recipient":"/root/a","content":[
+            {"type":"input_text","text":"Payload:"},
+            {"type":"encrypted_content","encrypted_content":"Return the token F7Q2 and the result of 38+47."}]},
+        {"type":"reasoning","encrypted_content":"untouched"},
+        {"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"unconfirmed"}]},
+        {"type":"agent_message","encrypted_content":"sealed","content":[]}
+    ]});
+    let original = request.clone();
+    normalize_plaintext_agent_tasks(&mut request);
+    assert_eq!(request["input"][0]["role"], "user");
+    assert_eq!(request["input"][0]["content"].as_array().unwrap().last().unwrap()["text"],
+        original["input"][0]["content"][1]["encrypted_content"]);
+    assert_eq!(&request["input"].as_array().unwrap()[1..], &original["input"].as_array().unwrap()[1..]);
+}
+
 fn should_strip_responses_output_encrypted_content(
     relay: &crate::settings::RelayProfile,
     wire_api: UpstreamWireApi,

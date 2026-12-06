@@ -96,7 +96,7 @@ test("checkbox edits route config to the proxy and restore the real upstream on 
     .includes(`base_url = "${PROTOCOL_PROXY_BASE_URL}"`));
 
   const disabled = context.applyRelayProfilePatchToFiles(enabled, {
-    stripResponsesOutputEncryptedContent: false,
+    stripResponsesOutputEncryptedContent: false, subagentCompat: false,
   });
   assert.equal(disabled.stripResponsesOutputEncryptedContent, false);
   assert.equal(disabled.configContents, `base_url = "${original.upstreamBaseUrl}"`);

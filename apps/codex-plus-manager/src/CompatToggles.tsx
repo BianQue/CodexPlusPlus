@@ -1,8 +1,8 @@
-/** 四个请求兼容开关（移除托管生图工具、移除图片 detail、不发送 output.encrypted_content、不发送 tool_search）：
+/** 请求兼容开关（移除托管生图工具、移除图片 detail、不发送 output.encrypted_content、不发送 tool_search）：
  * 网关供应商的编辑弹窗和直连供应商编辑页共用一张选项表，文案只写一份；直连多一句「请求改走本地代理」之类的说明。 */
 import { getLanguage, t } from "./i18n";
 
-export type CompatToggleKey = "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "disableToolSearch";
+export type CompatToggleKey = "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "subagentCompat" | "imageCompress" | "disableToolSearch";
 
 export type CompatToggleOption = {
   key: CompatToggleKey;
@@ -43,6 +43,13 @@ export const COMPAT_TOGGLE_OPTIONS: CompatToggleOption[] = [
     description: "长任务里 Codex 自动截图可能把请求体撑过上游上限（413）。开启后转发前把超过 256KB 的 base64 图片缩放到最长边 1600px 并转成 JPEG（质量 60），压缩失败或非图片时原样放行；不影响外部图片 URL。",
     directNote: "请求改走本地代理。",
     fieldClass: "relay-field-image-compress",
+  },
+  {
+    key: "subagentCompat",
+    title: "子代理兼容",
+    description: "当 Responses 上游无法读取子代理任务时，将可识别的明文任务转换为普通消息。",
+    directNote: "请求改走本地代理。",
+    fieldClass: "relay-field-subagent-compat",
   },
   {
     key: "disableToolSearch",

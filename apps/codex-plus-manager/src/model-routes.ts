@@ -20,6 +20,7 @@ export type RelayModelRouteProfile = {
   stripResponsesImageDetail?: boolean;
   stripResponsesOutputEncryptedContent?: boolean;
   imageCompress?: boolean;
+  subagentCompat?: boolean;
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
   modelRoutes?: RelayModelRoute[];
@@ -174,7 +175,7 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     || requestCompatibilityEnabled(active)
     || stripImageGenerationToolEnabled(active)
     || stripResponsesImageDetailEnabled(active)
-    || stripResponsesOutputEncryptedContentEnabled(active)
+    || stripResponsesOutputEncryptedContentEnabled(active) || active.subagentCompat === true
     || imageCompressEnabled(active)
     || pureApiImageGenerationEnabled(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
