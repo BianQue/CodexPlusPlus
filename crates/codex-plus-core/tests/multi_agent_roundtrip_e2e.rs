@@ -765,6 +765,114 @@ async fn real_cli_roundtrips(
     );
 }
 
+async fn verified_rewrite_applies_to_live_codex_responses(
+    port: u16,
+    state_dir: &Path,
+    gateway: &GatewaySettings,
+    decoy: &Upstream,
+) {
+    let cli = state_dir.join("fixture-codex.exe");
+    std::fs::write(&cli, b"fixture").unwrap();
+    std::fs::write(state_dir.join("codex-package.json"), r#"{"version":"0.174.0"}"#).unwrap();
+    let previous_cli = std::env::var_os("CODEX_CLI_PATH");
+    unsafe { std::env::set_var("CODEX_CLI_PATH", &cli) };
+    let mut opted_in = gateway.clone();
+    opted_in.auto_subagent_compat = true;
+    GatewayStore::default().save(&opted_in).unwrap();
+
+    let store = GatewayStore::default();
+    let effective = store.load().unwrap();
+    assert!(effective.auto_subagent_compat);
+    let model = "decoy-model";
+    let version = "0.174.0";
+    let verdict = RoundtripVerdict::PassRewrite;
+    let results = RoundtripStore::new(state_dir);
+    let record = roundtrip::RoundtripRecord {
+        provider_id: "decoy".into(),
+        model: model.into(),
+        fingerprint: roundtrip::current_fingerprint(&effective, "decoy", None, version).unwrap(),
+        verdict,
+        mode: verdict.mode(),
+        ts_ms: std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
+        details: Default::default(),
+    };
+    results.save(&record).unwrap();
+    let auto_status = |gateway: &GatewaySettings, version: &str| {
+        roundtrip::stored_results(state_dir, gateway, "decoy", version).unwrap()[0].auto_compat_applied
+    };
+    let sent = |rewrite: bool| async move {
+        let (status, text) = post_responses(port, &[], &agent_message_body()).await;
+        assert_eq!(status, 200, "{text}");
+        let seen = decoy.take();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body["model"], model);
+        assert_eq!(input_types(&seen[0].body), ["message:user", if rewrite { "message:user" } else { "agent_message" }]);
+    };
+    assert!(auto_status(&effective, version));
+    sent(true).await;
+    evidence_settles().await;
+    use codex_plus_core::multi_agent_evidence::SubagentCompatSource::{Auto, Manual};
+    assert!(evidence(state_dir, "decoy").iter().any(|row| {
+        row.model == model && row.subagent_compat && row.subagent_compat_source == Some(Auto)
+            && row.actions.rewritten_to_user == 1 && !row.probe
+    }));
+
+    for verdict in [RoundtripVerdict::PassNative, RoundtripVerdict::PassV1, RoundtripVerdict::Unknown] {
+        results.save(&roundtrip::RoundtripRecord { verdict, mode: verdict.mode(), ..record.clone() }).unwrap();
+        assert!(!auto_status(&effective, version));
+        sent(false).await;
+    }
+    for part in [roundtrip::FingerprintPart::Endpoint, roundtrip::FingerprintPart::Credential, roundtrip::FingerprintPart::CliVersion] {
+        let mut stale = record.clone();
+        match part {
+            roundtrip::FingerprintPart::Endpoint => stale.fingerprint.endpoint.push_str("old"),
+            roundtrip::FingerprintPart::Credential => stale.fingerprint.key_digest.push_str("old"),
+            roundtrip::FingerprintPart::CliVersion => stale.fingerprint.cli_version = "0.173.0".into(),
+        }
+        results.save(&stale).unwrap();
+        assert!(!auto_status(&effective, version));
+        sent(false).await;
+    }
+    results.save(&record).unwrap();
+    sent(true).await;
+    // 绕过 save 的进程内失效，模拟另一个进程把存档换掉。
+    let mut external: Value = serde_json::from_slice(&std::fs::read(results.path()).unwrap()).unwrap();
+    external["results"][0]["verdict"] = json!("unknown");
+    external["results"][0]["mode"] = Value::Null;
+    std::fs::write(results.path(), external.to_string()).unwrap();
+    sent(false).await;
+    results.save(&record).unwrap();
+    sent(true).await;
+
+    let mut native = probe("decoy", ProbeMode::Native);
+    native.model = model.into();
+    let _registration = register_probe(&native, Duration::from_secs(10)).unwrap();
+    assert_eq!(post_probe(port, &native, &[]).await.0, 200);
+    assert_eq!(input_types(&decoy.take()[0].body), ["message:user", "agent_message"]);
+
+    let mut manual = effective.clone();
+    manual.providers.iter_mut().find(|provider| provider.relay.id == "decoy").unwrap().relay.subagent_compat = true;
+    store.save(&manual).unwrap();
+    assert!(!auto_status(&manual, version));
+    sent(true).await;
+    evidence_settles().await;
+    assert!(evidence(state_dir, "decoy").iter().any(|row| row.subagent_compat_source == Some(Manual)));
+    assert!(evidence(state_dir, "decoy").iter().any(|row| {
+        row.probe_run.as_deref() == Some(native.run.as_str()) && row.subagent_compat_source.is_none()
+    }));
+    store.save(gateway).unwrap();
+    assert!(!auto_status(gateway, version));
+    sent(false).await;
+
+    unsafe {
+        if let Some(value) = previous_cli {
+            std::env::set_var("CODEX_CLI_PATH", value);
+        } else {
+            std::env::remove_var("CODEX_CLI_PATH");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roundtrip_probe_end_to_end() {
     let state = tempfile::tempdir().unwrap();
@@ -809,6 +917,7 @@ async fn roundtrip_probe_end_to_end() {
     unregistered_probe_is_rejected_without_upstream(port, &target, &decoy).await;
     probe_header_routes_requests(port, &state_dir, &target, &decoy).await;
     probe_failures_leave_live_key_health_alone(port, &target).await;
+    verified_rewrite_applies_to_live_codex_responses(port, &state_dir, &gateway, &decoy).await;
     real_cli_roundtrips(port, &state_dir, &codex_home, &gateway, &target, &decoy).await;
 
     codex_plus_core::resident_helper::stop_resident_helper();

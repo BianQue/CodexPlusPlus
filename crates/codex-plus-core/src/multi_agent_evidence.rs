@@ -80,6 +80,13 @@ pub struct AgentItemActions {
     pub dropped: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubagentCompatSource {
+    Manual,
+    Auto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultiAgentEvidence {
@@ -98,6 +105,8 @@ pub struct MultiAgentEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_agent_version: Option<String>,
     pub subagent_compat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_compat_source: Option<SubagentCompatSource>,
     pub items: AgentItemCounts,
     pub actions: AgentItemActions,
     #[serde(skip_serializing_if = "Option::is_none")]

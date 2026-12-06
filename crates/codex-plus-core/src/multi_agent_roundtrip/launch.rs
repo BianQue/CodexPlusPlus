@@ -433,11 +433,20 @@ pub fn resolve_cli() -> Option<PathBuf> {
         .load()
         .map(|settings| settings.codex_app_path)
         .unwrap_or_default();
-    let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(&saved));
-    let mut candidates: Vec<PathBuf> = std::env::var_os("CODEX_CLI_PATH")
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
+    resolve_cli_with_saved(&saved)
+}
+
+pub(super) fn resolve_cli_with_saved(saved: &str) -> Option<PathBuf> {
+    let usable = |path: &Path| {
+        path.is_file() && !crate::app_paths::is_windows_store_cli_path(&path.to_string_lossy())
+    };
+    if let Some(cli) = std::env::var_os("CODEX_CLI_PATH").map(PathBuf::from)
+        && usable(&cli)
+    {
+        return Some(cli);
+    }
+    let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(saved));
+    let mut candidates = Vec::new();
     candidates.extend(crate::remote_control::sidecar::resolve_codex_cli(
         app_dir.as_deref(),
     ));
@@ -445,9 +454,7 @@ pub fn resolve_cli() -> Option<PathBuf> {
         candidates.extend(crate::app_paths::find_standalone_codex_cli());
     }
     candidates.extend(path_candidates());
-    candidates.into_iter().find(|path| {
-        path.is_file() && !crate::app_paths::is_windows_store_cli_path(&path.to_string_lossy())
-    })
+    candidates.into_iter().find(|path| usable(path))
 }
 
 fn path_candidates() -> Vec<PathBuf> {

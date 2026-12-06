@@ -1,9 +1,11 @@
 //! 往返验证结果存档：每个（供应商, 模型）只留最新一次，连同当时的端点、凭据、CLI 版本。
 //! 读的时候和现在的比，任何一项变了就算过期（第 4 步自动应用只认没过期的）。
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -41,8 +43,17 @@ impl RoundtripFingerprint {
     /// `relay` 已换成这次用的 Key（见 `gateway::probe::select_key`）。
     pub fn for_relay(relay: &RelayProfile, key_id: &str, cli_version: &str) -> Self {
         let base_url = relay.base_url.trim().trim_end_matches('/');
-        let secret = crate::relay_config::relay_profile_api_key(relay);
-        let secret = secret.trim();
+        // 代理发的是候选的 api_key，而不是供应商界面里选中的 Key。
+        let mut secret = String::new();
+        if !relay.uses_no_auth() && !crate::relay_headers::has_authorization(&relay.custom_headers) {
+            secret.push_str(relay.api_key.trim());
+        }
+        for header in &relay.custom_headers {
+            if crate::relay_headers::is_sensitive(&header.key) {
+                secret.push_str(&format!("
+{}:{}", header.key.trim().to_ascii_lowercase(), header.value));
+            }
+        }
         Self {
             endpoint: short_digest(&format!(
                 "{:?}
@@ -53,7 +64,7 @@ impl RoundtripFingerprint {
             key_digest: if secret.is_empty() {
                 String::new()
             } else {
-                short_digest(secret)
+                short_digest(&secret)
             },
             cli_version: cli_version.to_string(),
         }
@@ -103,6 +114,7 @@ pub struct RoundtripRecord {
 pub struct RoundtripLookup {
     pub record: RoundtripRecord,
     pub changed: Vec<FingerprintPart>,
+    pub auto_compat_applied: bool,
 }
 
 impl RoundtripLookup {
@@ -146,7 +158,9 @@ impl RoundtripStore {
                 *message = sanitize_diagnostic(message);
             }
         }
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec_pretty(&file)?)
+        crate::settings::atomic_write(&self.path, &serde_json::to_vec_pretty(&file)?)?;
+        indexed().remove(&self.path);
+        Ok(())
     }
 
     pub fn list(&self, provider_id: &str) -> anyhow::Result<Vec<RoundtripRecord>> {
@@ -170,8 +184,49 @@ impl RoundtripStore {
             .find(|record| record.model == model)
             .map(|record| RoundtripLookup {
                 changed: record.fingerprint.changed_parts(current),
+                auto_compat_applied: false,
                 record,
             }))
+    }
+
+    pub(super) fn rewrite_fingerprint(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<RoundtripFingerprint> {
+        let stamp = || {
+            let metadata = std::fs::metadata(&self.path).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?, metadata.created().ok()))
+        };
+        let mut indexes = indexed();
+        let current_stamp = stamp();
+        if current_stamp.is_none() {
+            indexes.remove(&self.path);
+            return None;
+        }
+        let current_stamp = current_stamp?;
+        if indexes.get(&self.path).is_none_or(|index| index.stamp != current_stamp) {
+            indexes.remove(&self.path);
+            let results = self.read().ok()?.results;
+            // 管理器与 helper 通常同进程，但也不能把别的进程替换的文件读成旧索引。
+            if stamp() != Some(current_stamp) {
+                return None;
+            }
+            let mut records = HashMap::<String, HashMap<String, RoundtripFingerprint>>::new();
+            for record in results {
+                let rewrite = (record.verdict == RoundtripVerdict::PassRewrite).then_some(
+                    record.fingerprint
+                );
+                let models = records.entry(record.provider_id).or_default();
+                if let Some(rewrite) = rewrite {
+                    models.insert(record.model, rewrite);
+                } else {
+                    models.remove(&record.model);
+                }
+            }
+            indexes.insert(self.path.clone(), ResultIndex { stamp: current_stamp, records });
+        }
+        indexes.get(&self.path)?.records.get(provider_id)?.get(model).cloned()
     }
 
     fn read(&self) -> anyhow::Result<StoreFile> {
@@ -195,6 +250,16 @@ impl RoundtripStore {
         );
         Ok(file)
     }
+}
+
+struct ResultIndex {
+    stamp: (u64, SystemTime, Option<SystemTime>),
+    records: HashMap<String, HashMap<String, RoundtripFingerprint>>,
+}
+
+fn indexed() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ResultIndex>> {
+    static INDEX: LazyLock<Mutex<HashMap<PathBuf, ResultIndex>>> = LazyLock::new(Mutex::default);
+    INDEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Serialize, Deserialize)]

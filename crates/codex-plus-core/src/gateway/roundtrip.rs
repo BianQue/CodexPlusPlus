@@ -239,6 +239,7 @@ impl ProbeRoute {
             waiting,
             disable_on_auth_error: false,
             probe: Some(self.clone()),
+            auto_subagent_compat: false,
         })
     }
 }

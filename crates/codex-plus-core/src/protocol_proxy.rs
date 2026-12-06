@@ -4237,10 +4237,12 @@ pub async fn open_responses_proxy_request_for_relay(
 }
 
 /// 最近一次内置适配的结果。传输失败时也留给网关读取。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct AttemptAgentObservation {
     pub wire: EvidenceWire,
     pub actions: AgentItemActions,
+    pub subagent_compat_auto: bool,
+    pub upstream_model: Option<String>,
 }
 
 impl Default for AttemptAgentObservation {
@@ -4248,6 +4250,8 @@ impl Default for AttemptAgentObservation {
         Self {
             wire: EvidenceWire::Other,
             actions: AgentItemActions::default(),
+            subagent_compat_auto: false,
+            upstream_model: None,
         }
     }
 }
@@ -4261,6 +4265,7 @@ pub(crate) async fn open_responses_proxy_request_for_relay_observed(
     request_path: &str,
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
+    auto_subagent_compat: bool,
     observation: &mut AttemptAgentObservation,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     open_responses_proxy_request_with_settings_and_user_agent(
@@ -4272,7 +4277,7 @@ pub(crate) async fn open_responses_proxy_request_for_relay_observed(
         session_headers,
         live_request_id,
         Some(forced),
-        Some(observation),
+        Some((auto_subagent_compat, observation)),
     )
     .await
 }
@@ -4290,7 +4295,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
-    observation: Option<&mut AttemptAgentObservation>,
+    observation: Option<(bool, &mut AttemptAgentObservation)>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     // 拓展中间件加的请求头只在这一次请求里有效。
     crate::extension_gateway::EXTENSION_HEADERS
@@ -4317,10 +4322,10 @@ async fn open_responses_proxy_request_with_extensions(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
-    mut observation: Option<&mut AttemptAgentObservation>,
+    mut observation: Option<(bool, &mut AttemptAgentObservation)>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    if let Some(observation) = observation.as_deref_mut() {
-        *observation = AttemptAgentObservation::default();
+    if let Some((_, observation)) = observation.as_mut() {
+        **observation = AttemptAgentObservation::default();
     }
     // 拓展的网关请求中间件：在 Codex++ 自己的转换之前改写原始 Responses 请求，每个请求只跑一次
     // （失败重试不再重跑）。没有拓展声明时零开销。
@@ -4344,7 +4349,7 @@ async fn open_responses_proxy_request_with_extensions(
             session_headers,
             live_request_id,
             forced.clone(),
-            observation.as_deref_mut(),
+            observation.as_mut().map(|(auto, observation)| (*auto, &mut **observation)),
         ))
         .await?;
         if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
@@ -4397,8 +4402,10 @@ async fn open_responses_proxy_request_once(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
-    mut observation: Option<&mut AttemptAgentObservation>,
+    observation: Option<(bool, &mut AttemptAgentObservation)>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    let (auto_subagent_compat, mut observation) = observation
+        .map_or((false, None), |(auto, observation)| (auto, Some(observation)));
     // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
     set_message_phase_fill(
         settings.codex_app_third_party_reasoning_collapse
@@ -4916,6 +4923,29 @@ async fn open_responses_proxy_request_once(
         .await
         {
             return Ok(extension_rejected_response(&reason)?);
+        }
+        let final_model = upstream_body.get("model").and_then(Value::as_str);
+        let auto_compat = if auto_subagent_compat && wire_api == UpstreamWireApi::Responses
+            && !xai_upstream && !is_compaction_request && !relay.subagent_compat
+            && let Some(scope) = forced.as_ref().and_then(|forced| forced.gateway_retry.as_ref())
+            && let Some(model) = final_model
+            && upstream_body.get("input").and_then(Value::as_array).is_some_and(|items| items.iter().any(is_agent_message))
+        {
+            crate::multi_agent_roundtrip::auto_compat::applies(
+                &relay, &scope.key.key_id, model, &settings.codex_app_path,
+            ).await
+        } else {
+            false
+        };
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.upstream_model = final_model.map(str::to_owned);
+        }
+        if auto_compat {
+            let actions = normalize_plaintext_agent_tasks(&mut upstream_body);
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.subagent_compat_auto = true;
+                observation.actions = actions;
+            }
         }
         request_trace.bind_upstream_model(&upstream_body);
         if let Some(id) = live_request_id {
@@ -6141,7 +6171,7 @@ fn prepare_reasoning_content_retry(
 
 /// xAI 的 Responses 接口（api.x.ai 与 SuperGrok 订阅代理）只认 function 等内置工具类型，
 /// 不认 Codex 的 custom 工具、namespace、客户端执行的 tool_search 等，请求要先整理。
-fn upstream_rejects_custom_tools(relay: &crate::settings::RelayProfile) -> bool {
+pub(crate) fn upstream_rejects_custom_tools(relay: &crate::settings::RelayProfile) -> bool {
     reqwest::Url::parse(relay.base_url.trim())
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
@@ -6275,7 +6305,7 @@ async fn agent_evidence_survives_transport_error_but_not_adapter_error() {
     let body = json!({"input": [{"type": "agent_message", "content": "task"}]}).to_string();
     let result = open_responses_proxy_request_for_relay_observed(
         &body, Default::default(), forced.clone(), None, "/responses",
-        ProxySessionHeaders::default(), None, &mut observation,
+        ProxySessionHeaders::default(), None, false, &mut observation,
     ).await;
     assert!(result.is_err());
     broken_upstream.await.unwrap();
@@ -6291,7 +6321,7 @@ async fn agent_evidence_survives_transport_error_but_not_adapter_error() {
     ]}).to_string();
     let result = open_responses_proxy_request_for_relay_observed(
         &body, Default::default(), forced, None, "/responses",
-        ProxySessionHeaders::default(), None, &mut observation,
+        ProxySessionHeaders::default(), None, false, &mut observation,
     ).await;
     assert!(matches!(result, Err(error) if error.is::<UnsupportedInputFile>()));
     assert_eq!(observation.wire, EvidenceWire::Chat);
@@ -7141,7 +7171,7 @@ const CODEX_AUTO_REVIEW_MODEL: &str = crate::aggregate_catalog::CODEX_AUTO_REVIE
 
 /// codex-auto-review 的改写目标：供应商配置了审批模型（#1446）时返回它，否则 `None`。
 /// 目录外模型映射（#1183）也用它判断是否让路，两处共用同一条规则。
-fn auto_review_model_rewrite<'a>(
+pub(crate) fn auto_review_model_rewrite<'a>(
     relay: &'a crate::settings::RelayProfile,
     model: &str,
 ) -> Option<&'a str> {

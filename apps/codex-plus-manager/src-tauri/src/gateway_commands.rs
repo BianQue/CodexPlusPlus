@@ -1369,6 +1369,7 @@ pub fn save_gateway_options(
     key_rotation: String,
     restore_on_exit: bool,
     disable_on_auth_error: Option<bool>,
+    auto_subagent_compat: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = (|| {
         let (gateway, ()) = GatewayStore::default().update(|gateway| {
@@ -1378,6 +1379,9 @@ pub fn save_gateway_options(
             };
             if let Some(enabled) = disable_on_auth_error {
                 gateway.key_policy.disable_on_auth_error = enabled;
+            }
+            if let Some(enabled) = auto_subagent_compat {
+                gateway.auto_subagent_compat = enabled;
             }
             gateway.restore_on_exit = restore_on_exit;
             Ok(())

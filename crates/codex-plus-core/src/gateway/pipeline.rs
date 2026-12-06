@@ -13,7 +13,7 @@ use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
-use crate::multi_agent_evidence::{AgentItemCounts, EvidenceWire, MultiAgentEvidence};
+use crate::multi_agent_evidence::{AgentItemCounts, EvidenceWire, MultiAgentEvidence, SubagentCompatSource};
 use crate::protocol_proxy::{AttemptAgentObservation, ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::RequestTrace;
 use crate::settings::{BackendSettings, RelayProtocol};
@@ -314,7 +314,9 @@ async fn open_candidates(
                     observation.wire = EvidenceWire::Anthropic;
                     attempt_native(candidate, passthrough, &request).await
                 }
-                None => attempt_pipeline(settings, candidate, &request, has_more, &mut observation).await,
+                None => attempt_pipeline(
+                    settings, candidate, &request, has_more, plan.auto_subagent_compat, &mut observation,
+                ).await,
             };
             if let Some(evidence) = evidence.record(candidate, trace.attempts, &attempt, observation) {
                 // 只观测：不等写完，免得锁等待和裁剪拖慢响应、混进速度优先的首包耗时样本。
@@ -755,7 +757,7 @@ impl<'a> EvidenceContext<'a> {
             agent: self.agent.to_owned(),
             wire: observation.wire,
             provider_id: candidate.relay.id.clone(),
-            model: candidate.upstream_model.clone(),
+            model: observation.upstream_model.unwrap_or_else(|| candidate.upstream_model.clone()),
             is_subagent: self.is_subagent,
             parent_thread_id: self.parent_thread_id.clone(),
             // 探针按它验证的模式记版本，不按供应商配置。
@@ -763,7 +765,16 @@ impl<'a> EvidenceContext<'a> {
                 || configured_multi_agent_version(candidate),
                 |probe| Some(probe.mode.multi_agent_version().to_owned()),
             ),
-            subagent_compat: candidate.relay.subagent_compat,
+            subagent_compat: candidate.relay.subagent_compat || observation.subagent_compat_auto,
+            subagent_compat_source: if self.probe.is_some() {
+                None
+            } else if observation.subagent_compat_auto {
+                Some(SubagentCompatSource::Auto)
+            } else if candidate.relay.subagent_compat {
+                Some(SubagentCompatSource::Manual)
+            } else {
+                None
+            },
             items: self.items,
             actions: observation.actions,
             status,
@@ -797,6 +808,7 @@ async fn attempt_pipeline(
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
     has_more: bool,
+    auto_subagent_compat: bool,
     observation: &mut AttemptAgentObservation,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
@@ -915,6 +927,7 @@ async fn attempt_pipeline(
         request.upstream_path,
         session_headers,
         request.live_request_id,
+        auto_subagent_compat,
         observation,
     )
     .await
@@ -966,7 +979,7 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false, &mut AttemptAgentObservation::default()).await {
+    let upstream = match attempt_pipeline(settings, candidate, request, false, false, &mut AttemptAgentObservation::default()).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),

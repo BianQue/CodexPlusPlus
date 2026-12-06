@@ -7,6 +7,7 @@
 //! - [`store`]：结果存档与失效；
 //! - `launch`：隔离目录、探针配置和 `codex exec`；`observe`：从目录外读证据。
 
+pub(crate) mod auto_compat;
 mod launch;
 mod observe;
 pub mod store;
@@ -316,15 +317,29 @@ pub fn stored_results(
         .map(|record| {
             // 当时用的 Key 不在了、供应商删了：按全都变了算，结论一律过期。
             let stored_key = Some(record.fingerprint.key_id.as_str()).filter(|id| !id.is_empty());
-            let current = current_fingerprint(gateway, provider_id, stored_key, cli_version)
-                .unwrap_or_else(|_| RoundtripFingerprint {
-                    cli_version: cli_version.to_string(),
-                    ..Default::default()
+            let selected = selected_relay(gateway, provider_id, stored_key);
+            let current = selected.as_ref().map(|(relay, key_id)| {
+                RoundtripFingerprint::for_relay(relay, key_id, cli_version)
+            }).unwrap_or_else(|_| RoundtripFingerprint {
+                cli_version: cli_version.to_string(),
+                ..Default::default()
+            });
+            let changed = record.fingerprint.changed_parts(&current);
+            let auto_compat_applied = gateway.auto_subagent_compat
+                && !cli_version.is_empty()
+                && changed.is_empty()
+                && record.verdict == RoundtripVerdict::PassRewrite
+                && gateway.active_binding(&ToolId::Codex).is_some_and(|binding| {
+                    crate::gateway::route::binding_pool_relays(gateway, binding)
+                        .iter().any(|relay| relay.id == provider_id)
+                })
+                && selected.is_ok_and(|(relay, key_id)| {
+                    auto_compat::eligible(&relay)
+                        && auto_compat::key_enabled(gateway, &relay, &key_id, &record.model)
+                        && crate::gateway::route::relay_models(&relay).contains(&record.model)
+                        && crate::protocol_proxy::auto_review_model_rewrite(&relay, &record.model).is_none()
                 });
-            RoundtripLookup {
-                changed: record.fingerprint.changed_parts(&current),
-                record,
-            }
+            RoundtripLookup { changed, auto_compat_applied, record }
         })
         .collect())
 }
@@ -336,16 +351,21 @@ pub fn current_fingerprint(
     key_id: Option<&str>,
     cli_version: &str,
 ) -> anyhow::Result<RoundtripFingerprint> {
+    let (relay, key_id) = selected_relay(gateway, provider_id, key_id)?;
+    Ok(RoundtripFingerprint::for_relay(&relay, &key_id, cli_version))
+}
+
+fn selected_relay(
+    gateway: &GatewaySettings,
+    provider_id: &str,
+    key_id: Option<&str>,
+) -> anyhow::Result<(crate::settings::RelayProfile, String)> {
     let provider = gateway
         .provider(provider_id)
         .with_context(|| format!("供应商不存在：{provider_id}"))?;
     let mut relay = provider.relay.clone();
     let key_id = crate::gateway::probe::select_key(&mut relay, key_id)?;
-    Ok(RoundtripFingerprint::for_relay(
-        &relay,
-        &key_id,
-        cli_version,
-    ))
+    Ok((relay, key_id))
 }
 
 #[cfg(test)]

@@ -50,6 +50,7 @@ export type GatewaySettings = {
   bindings: Partial<Record<GatewayAgentId, AgentBinding>>;
   keyPolicy: { mode: KeyRotationMode; disableOnAuthError?: boolean };
   restoreOnExit: boolean;
+  autoSubagentCompat?: boolean;
   /** 左键点托盘图标弹出快捷面板（旧版后端没有这个字段，视为开）。 */
   trayPanel?: boolean;
   /** 多家都有的模型额外列一份「自动」（按顺序在各家之间切换）。默认关。 */

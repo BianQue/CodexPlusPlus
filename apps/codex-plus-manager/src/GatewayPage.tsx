@@ -1121,6 +1121,8 @@ function GatewayView({
   const mode = payload.gateway.keyPolicy.mode;
   const disableOnAuthError = payload.gateway.keyPolicy.disableOnAuthError !== false;
   const restoreOnExit = payload.gateway.restoreOnExit;
+  const autoSubagentCompat = payload.gateway.autoSubagentCompat === true;
+  const autoSubagentCompatLabel = t("按验证结果自动开启子代理兼容（实验）");
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
@@ -1221,6 +1223,17 @@ function GatewayView({
               label={t("Codex 用 WebSocket 连接")}
               on={responsesWebsocket}
               onToggle={() => void run("responses-websocket", "save_gateway_responses_websocket", { enabled: !responsesWebsocket }, t("保存本地服务选项"), true)}
+            />
+          </CxRow>
+          <CxRow detail={t("仅对父子往返验证中「兼容改写后通过」且仍有效的供应商、模型和 Key 开启；供应商手动设置优先。关闭立即恢复原行为。")}
+            title={autoSubagentCompatLabel}>
+            <Switch
+              pending={busy !== null}
+              label={autoSubagentCompatLabel}
+              on={autoSubagentCompat}
+              onToggle={() => void run("options", "save_gateway_options", {
+                keyRotation: mode, restoreOnExit, disableOnAuthError, autoSubagentCompat: !autoSubagentCompat,
+              }, t("保存本地服务选项"), true)}
             />
           </CxRow>
           <CxRow detail={discoveryHint} title={t("发现本机已登录的订阅账号")}>
