@@ -109,6 +109,8 @@ pub struct MultiAgentEvidence {
     /// 父子往返验证的探针流量（不是用户的真实使用）。旧记录没有这一项，按 false 读。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_run: Option<String>,
 }
 
 impl MultiAgentEvidence {
@@ -145,6 +147,7 @@ impl MultiAgentEvidence {
             }
         }
         self.parent_thread_id = self.parent_thread_id.take().filter(|id| is_identifier(id));
+        self.probe_run = self.probe_run.take().filter(|id| self.probe && is_identifier(id));
         self.multi_agent_version = self
             .multi_agent_version
             .take()
@@ -286,13 +289,13 @@ impl EvidenceStore {
         range: EvidenceRange,
         provider_id: Option<&str>,
     ) -> io::Result<EvidenceSummary> {
-        self.snapshot(range, provider_id, |_| {})
+        self.snapshot(range, provider_id, false, |_| {})
     }
 
     /// 时段内某个供应商的记录（原样，不打码）：往返验证读自己的探针记录用。
     pub fn rows(&self, range: EvidenceRange, provider_id: &str) -> io::Result<Vec<MultiAgentEvidence>> {
         let mut rows = Vec::new();
-        self.snapshot(range, Some(provider_id), |row| rows.push(row))?;
+        self.snapshot(range, Some(provider_id), true, |row| rows.push(row))?;
         Ok(rows)
     }
 
@@ -303,7 +306,7 @@ impl EvidenceStore {
         path: &Path,
     ) -> io::Result<EvidenceSummary> {
         let mut rows = Vec::new();
-        let summary = self.snapshot(range, provider_id, |row| rows.push(row))?;
+        let summary = self.snapshot(range, provider_id, false, |row| rows.push(row))?;
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少导出文件名"))?;
@@ -365,6 +368,7 @@ impl EvidenceStore {
         &self,
         range: EvidenceRange,
         provider_id: Option<&str>,
+        include_probes: bool,
         mut visit: impl FnMut(MultiAgentEvidence),
     ) -> io::Result<EvidenceSummary> {
         if range.start_ms > range.end_ms {
@@ -395,6 +399,9 @@ impl EvidenceStore {
             let Some(row) = parse_row(&line) else {
                 continue;
             };
+            if row.probe && !include_probes {
+                continue;
+            }
             let ts = row.ts_ms;
             summary.earliest_available_ts_ms = Some(
                 summary

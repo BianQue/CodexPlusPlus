@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codex_plus_core::gateway::roundtrip::{PROBE_HEADER, ProbeMode, ProbeRoute};
+use codex_plus_core::gateway::roundtrip::{PROBE_HEADER, ProbeMode, ProbeRoute, register_probe};
 use codex_plus_core::gateway::store::{
     AgentBinding, GatewayProvider, GatewaySettings, GatewayStore,
 };
@@ -400,15 +400,20 @@ async fn post_responses(port: u16, headers: &[(&str, String)], body: &Value) -> 
     (status, response.text().await.unwrap())
 }
 
-fn probe(provider: &str, mode: ProbeMode) -> (&'static str, String) {
-    let route = ProbeRoute {
-        run: format!("rt-e2e-{mode:?}").to_ascii_lowercase(),
+fn probe(provider: &str, mode: ProbeMode) -> ProbeRoute {
+    ProbeRoute {
+        run: format!("rt-{}", uuid::Uuid::new_v4().simple()),
         provider: provider.to_string(),
         model: "m-target".to_string(),
         key: None,
         mode,
-    };
-    (PROBE_HEADER, route.header_value())
+    }
+}
+
+async fn post_probe(port: u16, route: &ProbeRoute, headers: &[(&str, String)]) -> (u16, String) {
+    let mut headers = headers.to_vec();
+    headers.push((PROBE_HEADER, route.header_value()));
+    post_responses(port, &headers, &agent_message_body()).await
 }
 
 fn input_types(body: &Value) -> Vec<String> {
@@ -449,6 +454,31 @@ async fn evidence_settles() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
 
+async fn unregistered_probe_is_rejected_without_upstream(port: u16, target: &Upstream, decoy: &Upstream) {
+    let route = probe("target-on", ProbeMode::Native);
+    let verify = |status| assert_eq!((status, target.take().len(), decoy.take().len()), (400, 0, 0));
+    verify(post_probe(port, &route, &[]).await.0);
+    let expired = register_probe(&route, Duration::ZERO).unwrap();
+    verify(post_probe(port, &route, &[]).await.0);
+    drop(expired);
+    let mut changed = route.clone();
+    changed.mode = ProbeMode::Rewrite;
+    let registration = register_probe(&route, Duration::from_secs(5)).unwrap();
+    verify(post_probe(port, &changed, &[]).await.0);
+    drop(registration);
+    verify(post_probe(port, &route, &[]).await.0);
+
+    for provider in ["disabled", "claude-only"] {
+        let route = probe(provider, ProbeMode::Native);
+        let _registration = register_probe(&route, Duration::from_secs(5)).unwrap();
+        verify(post_probe(port, &route, &[]).await.0);
+    }
+    let mut route = probe("target-on", ProbeMode::Native);
+    route.model = "not-listed".into();
+    let _registration = register_probe(&route, Duration::from_secs(5)).unwrap();
+    verify(post_probe(port, &route, &[]).await.0);
+}
+
 async fn probe_header_routes_requests(
     port: u16,
     state_dir: &Path,
@@ -461,13 +491,14 @@ async fn probe_header_routes_requests(
     assert_eq!(decoy.take().len(), 1, "不带探针头时走绑定的默认模型");
     assert!(target.take().is_empty());
 
+    let live_activity = codex_plus_core::gateway::activity::snapshot();
+    let log_ids = || codex_plus_core::request_log::read_request_logs(100).unwrap()
+        .into_iter().map(|entry| entry.id).collect::<Vec<_>>();
+    let live_log_ids = log_ids();
     // 原生：钉到 target-on。它的设置里开着「子代理兼容」，探针按原生模式强制关掉，agent_message 原样透传。
-    let (status, text) = post_responses(
-        port,
-        &[probe("target-on", ProbeMode::Native)],
-        &agent_message_body(),
-    )
-    .await;
+    let native = probe("target-on", ProbeMode::Native);
+    let _native_registration = register_probe(&native, Duration::from_secs(15)).unwrap();
+    let (status, text) = post_probe(port, &native, &[]).await;
     assert_eq!(status, 200, "{text}");
     let seen = target.take();
     assert_eq!(seen.len(), 1);
@@ -484,12 +515,9 @@ async fn probe_header_routes_requests(
     assert!(decoy.take().is_empty(), "钉住的请求不走绑定");
 
     // 改写：钉到 target-off。它的设置里关着「子代理兼容」，探针按改写模式强制打开。
-    let (status, text) = post_responses(
-        port,
-        &[probe("target-off", ProbeMode::Rewrite)],
-        &agent_message_body(),
-    )
-    .await;
+    let rewrite = probe("target-off", ProbeMode::Rewrite);
+    let _rewrite_registration = register_probe(&rewrite, Duration::from_secs(15)).unwrap();
+    let (status, text) = post_probe(port, &rewrite, &[]).await;
     assert_eq!(status, 200, "{text}");
     let seen = target.take();
     assert_eq!(seen.len(), 1);
@@ -509,9 +537,7 @@ async fn probe_header_routes_requests(
         ("x-codex-turn-metadata", json!({ "thread_id": "child-thread", "turn_id": "t2", "parent_thread_id": "parent-thread",
             "parent_turn_id": "t1", "subagent_kind": "thread_spawn" }).to_string()),
     ];
-    let mut headers = child_identity.to_vec();
-    headers.push(probe("target-on", ProbeMode::Native));
-    let (status, text) = post_responses(port, &headers, &agent_message_body()).await;
+    let (status, text) = post_probe(port, &native, &child_identity).await;
     assert_eq!(status, 200, "{text}");
     assert_eq!(target.take().len(), 1);
     let registry = state_dir.join("gateway-subagent-models.sqlite");
@@ -519,6 +545,8 @@ async fn probe_header_routes_requests(
         !registry.exists() && !registry.with_extension("unreliable").exists(),
         "探针不写子代理模型登记"
     );
+    assert_eq!(codex_plus_core::gateway::activity::snapshot(), live_activity);
+    assert_eq!(log_ids(), live_log_ids);
     let (status, _) = post_responses(port, &child_identity, &agent_message_body()).await;
     assert_ne!(
         status, 200,
@@ -540,6 +568,7 @@ async fn probe_header_routes_requests(
     let on = evidence(state_dir, "target-on");
     assert_eq!(on.len(), 2, "{on:?}");
     assert!(on.iter().all(|row| row.probe
+        && row.probe_run.as_deref() == Some(native.run.as_str())
         && !row.subagent_compat
         && row.multi_agent_version.as_deref() == Some("v2")));
     assert_eq!(
@@ -549,8 +578,9 @@ async fn probe_header_routes_requests(
     let off = evidence(state_dir, "target-off");
     assert_eq!(off.len(), 1);
     assert!(off[0].probe && off[0].subagent_compat);
+    assert_eq!(off[0].probe_run.as_deref(), Some(rewrite.run.as_str()));
     assert!(
-        evidence(state_dir, "decoy").iter().all(|row| !row.probe),
+        evidence(state_dir, "decoy").iter().all(|row| !row.probe && row.probe_run.is_none()),
         "真实流量不标 probe"
     );
 }
@@ -575,12 +605,9 @@ async fn probe_failures_leave_live_key_health_alone(port: u16, target: &Upstream
     let before = touched();
     for status in [500, 500, 500, 429] {
         target.set(Personality::Status(status));
-        let (got, text) = post_responses(
-            port,
-            &[probe("target-on", ProbeMode::Native)],
-            &agent_message_body(),
-        )
-        .await;
+        let route = probe("target-on", ProbeMode::Native);
+        let _registration = register_probe(&route, Duration::from_secs(15)).unwrap();
+        let (got, text) = post_probe(port, &route, &[]).await;
         assert_eq!(got, status, "{text}");
     }
     assert!(!target.take().is_empty());
@@ -756,6 +783,8 @@ async fn roundtrip_probe_end_to_end() {
             provider("decoy", &decoy.base, "decoy-model", false),
             provider("target-on", &target.base, "m-target", true),
             provider("target-off", &target.base, "m-target", false),
+            GatewayProvider { enabled: false, ..provider("disabled", &target.base, "m-target", false) },
+            provider("claude-only", &target.base, "m-target", false),
         ],
         auto_models: false,
         ..GatewaySettings::default()
@@ -766,6 +795,7 @@ async fn roundtrip_probe_end_to_end() {
             enabled: true,
             model: "decoy-model".into(),
             token: TOKEN.into(),
+            pool_exclude: vec!["claude-only".into()],
             ..AgentBinding::default()
         },
     );
@@ -776,6 +806,7 @@ async fn roundtrip_probe_end_to_end() {
     };
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
 
+    unregistered_probe_is_rejected_without_upstream(port, &target, &decoy).await;
     probe_header_routes_requests(port, &state_dir, &target, &decoy).await;
     probe_failures_leave_live_key_health_alone(port, &target).await;
     real_cli_roundtrips(port, &state_dir, &codex_home, &gateway, &target, &decoy).await;

@@ -8,6 +8,7 @@
 | `computer_use::tests::server_entry_is_stable` | 上游 | 纯 v2.9.7 上也失败 | v2.9.7 |
 | `connect::app_server::tests::selected_project_read_failure_preserves_contact_mapping` | 上游 | 纯 v2.9.7 上也失败 | v2.9.7 |
 | `multi_worker::tests::absence_image_missing_installation_does_not_block_native_neighbor_ports` | 上游 | 纯 v2.9.7 上也失败 | v2.9.7 |
+| `multi_worker::windows_process_tree::native_tests::stopped_receipt_scope_preserves_neighbor_ports_but_rejects_same_data_replacement` | 上游/本机环境 | Windows 基线 `a4c54a2f` 同样失败 | feat/multi-agent-verifier 2026-12-07 |
 | `windows_integration::listener_owner_tests::native_loopback_listener_owner_is_captured_by_handle_and_checked_against_image` | 上游 | 纯 v2.9.7 上也失败 | v2.9.7 |
 | `agent_collaboration::executor::tests::antigravity_cancellation_and_timeout_stop_owned_descendants` | 不稳定 | 单独重跑通过 | v2.9.7 |
 | `history_turn_recovery::tests::scheduling_returns_without_waiting_for_the_frontend_result` | 不稳定 | 单独重跑通过 | v2.9.7 |

@@ -1,13 +1,16 @@
 //! 往返验证结果存档：每个（供应商, 模型）只留最新一次，连同当时的端点、凭据、CLI 版本。
 //! 读的时候和现在的比，任何一项变了就算过期（第 4 步自动应用只认没过期的）。
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{AttemptOutcome, RoundtripVerdict};
+use super::{AttemptOutcome, Reason, RoundtripVerdict};
+use crate::diagnostic_redaction::redact_message;
 use crate::gateway::roundtrip::ProbeMode;
 use crate::settings::RelayProfile;
 
@@ -127,19 +130,28 @@ impl RoundtripStore {
         let _guard = WRITE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut file = self.read();
+        let mut file = self.read()?;
         file.results
             .retain(|kept| !(kept.provider_id == record.provider_id && kept.model == record.model));
         file.results.push(record.clone());
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        for attempt in file
+            .results
+            .iter_mut()
+            .flat_map(|record| &mut record.details.attempts)
+        {
+            if let Some(message) = &mut attempt.evidence.client_error {
+                *message = sanitize_diagnostic(message);
+            }
+            if let Reason::LaunchFailed { message } = &mut attempt.reason {
+                *message = sanitize_diagnostic(message);
+            }
         }
         crate::settings::atomic_write(&self.path, &serde_json::to_vec_pretty(&file)?)
     }
 
     pub fn list(&self, provider_id: &str) -> anyhow::Result<Vec<RoundtripRecord>> {
         Ok(self
-            .read()
+            .read()?
             .results
             .into_iter()
             .filter(|record| record.provider_id == provider_id)
@@ -162,13 +174,26 @@ impl RoundtripStore {
             }))
     }
 
-    /// 读不到、读坏了都按空存档处理：结论只是建议，下次验证会重写整份文件。
-    fn read(&self) -> StoreFile {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<StoreFile>(&bytes).ok())
-            .filter(|file| file.v == SCHEMA)
-            .unwrap_or_default()
+    fn read(&self) -> anyhow::Result<StoreFile> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StoreFile::default()),
+            Err(error) => return Err(error).context("failed to read roundtrip store"),
+        };
+        let file: StoreFile = serde_json::from_slice(&bytes).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid roundtrip store JSON ({:?} at line {}, column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            )
+        })?;
+        anyhow::ensure!(
+            file.v == SCHEMA,
+            "unsupported roundtrip store schema version {} (expected {SCHEMA})",
+            file.v
+        );
+        Ok(file)
     }
 }
 
@@ -185,6 +210,10 @@ impl Default for StoreFile {
             results: Vec::new(),
         }
     }
+}
+
+pub(super) fn sanitize_diagnostic(message: &str) -> String {
+    redact_message(message).chars().take(600).collect()
 }
 
 fn short_digest(text: &str) -> String {

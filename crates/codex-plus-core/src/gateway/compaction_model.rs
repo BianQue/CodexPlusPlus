@@ -106,6 +106,9 @@ pub fn decide(
     main_plan: &RoutePlan,
     conversation: Option<&str>,
 ) -> Decision {
+    if main_plan.probe.is_some() {
+        return Decision::NotApplicable;
+    }
     let Some(binding) = gateway.active_binding(agent) else {
         return Decision::NotApplicable;
     };
@@ -294,6 +297,37 @@ fn log(agent: &ToolId, model: &str, fallback: Option<Fallback>, detail: Option<&
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn probe_compaction_does_not_switch_to_configured_model() {
+        use crate::gateway::{roundtrip::{ProbeMode, ProbeRoute}, store::GatewayProvider};
+        use crate::settings::RelayProfile;
+
+        let mut gateway = GatewaySettings::default();
+        for (id, model) in [("target", "m"), ("other", "cheap")] {
+            gateway.providers.push(GatewayProvider::new(RelayProfile {
+                id: id.into(),
+                model: model.into(),
+                protocol: RelayProtocol::ChatCompletions,
+                ..Default::default()
+            }, "test"));
+        }
+        gateway.bindings.insert("codex".into(), AgentBinding {
+            enabled: true,
+            model: "m".into(),
+            compaction_model: "cheap".into(),
+            ..Default::default()
+        });
+        let request = json!({"model":"m","input":[{"type":"compaction_trigger"}]});
+        let agent = ToolId::Codex;
+        let live = route::resolve_plan(&gateway, &agent, "m", None).unwrap();
+        assert!(matches!(decide(&gateway, &agent, &request, "/responses", &live, None), Decision::Use(_)));
+        let probe = ProbeRoute {
+            run: "test-compaction".into(), provider: "target".into(), model: "m".into(),
+            key: None, mode: ProbeMode::Native,
+        }.plan(&gateway, &agent).unwrap();
+        assert!(matches!(decide(&gateway, &agent, &request, "/responses", &probe, None), Decision::NotApplicable));
+    }
 
     #[test]
     fn detects_supported_compaction_shapes_only() {

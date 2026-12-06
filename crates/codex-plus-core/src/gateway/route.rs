@@ -73,7 +73,7 @@ pub struct RoutePlan {
     /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
     pub disable_on_auth_error: bool,
     /// 父子往返验证的探针请求：钉在一家一个模型上，按这个模式验证（见 [`super::roundtrip`]）。
-    pub probe: Option<super::roundtrip::ProbeMode>,
+    pub probe: Option<super::roundtrip::ProbeRoute>,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -131,6 +131,10 @@ fn serves(relay: &RelayProfile, model: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(model))
 }
 
+pub(super) fn belongs_to_binding_pool(provider: &GatewayProvider, binding: &AgentBinding) -> bool {
+    provider.enabled && !binding.pool_exclude.contains(&provider.relay.id)
+}
+
 /// 某个 Agent 能用的池内供应商：打开的，再去掉它「挑选」里排除的。
 pub fn binding_pool_relays<'a>(
     gateway: &'a GatewaySettings,
@@ -139,7 +143,7 @@ pub fn binding_pool_relays<'a>(
     gateway
         .providers
         .iter()
-        .filter(|provider| provider.enabled && !binding.pool_exclude.contains(&provider.relay.id))
+        .filter(|provider| belongs_to_binding_pool(provider, binding))
         .map(|provider| &provider.relay)
         .collect()
 }

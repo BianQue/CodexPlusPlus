@@ -246,7 +246,11 @@ pub(crate) async fn handle(
                 Ok(Some(_)) if agent != ToolId::Codex => {
                     return write_error(stream, &agent, 400, "只有 Codex 的请求能带往返验证请求头").await;
                 }
-                Ok(probe) => probe,
+                Ok(Some(probe)) => match probe.authorize().and_then(|()| probe.plan(&gateway, &agent)) {
+                    Ok(plan) => Some(plan),
+                    Err(error) => return write_error(stream, &agent, 400, &error.to_string()).await,
+                },
+                Ok(None) => None,
                 Err(error) => return write_error(stream, &agent, 400, &format!("{error:#}")).await,
             };
             let request_body = match decode_protocol_proxy_request_body(
@@ -515,7 +519,7 @@ pub(crate) async fn open_responses_for_agent(
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
     client: Option<&tokio::net::TcpStream>,
-    probe: Option<&super::roundtrip::ProbeRoute>,
+    probe: Option<&route::RoutePlan>,
 ) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
     let settings = SettingsStore::default().load().unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
@@ -548,7 +552,7 @@ pub(crate) async fn open_responses_for_agent(
             .map(str::to_string)
     });
     let mut plan = match probe {
-        Some(probe) => probe.plan(&gateway, agent)?,
+        Some(plan) => plan.clone(),
         None => route::resolve_plan_for_request(
             &gateway,
             agent,

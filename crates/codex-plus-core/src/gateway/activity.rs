@@ -119,6 +119,7 @@ impl Drop for InFlight {
 
 /// 记录一次网关请求的路由过程，结束时调用 [`RouteRecorder::finish`]。
 pub struct RouteRecorder {
+    probe: bool,
     agent: String,
     started: Instant,
     attempt_started: Option<Instant>,
@@ -129,6 +130,7 @@ pub struct RouteRecorder {
 impl RouteRecorder {
     pub fn new(plan: &RoutePlan, request_id: Option<&str>) -> Self {
         Self {
+            probe: plan.probe.is_some(),
             agent: plan.agent.as_str().to_string(),
             started: Instant::now(),
             attempt_started: None,
@@ -215,6 +217,9 @@ impl RouteRecorder {
 
     /// 写入该 Agent 的最近一次记录并累加计数。`answered` 为 false 表示 Agent 收到了错误。
     pub fn finish(mut self, answered: bool) {
+        if self.probe {
+            return;
+        }
         self.record.result = if answered {
             "answered"
         } else if self.record.cooling_ms.is_some() {

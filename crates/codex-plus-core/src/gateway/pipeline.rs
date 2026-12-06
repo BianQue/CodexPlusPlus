@@ -296,7 +296,7 @@ async fn open_candidates(
                 continue;
             }
             let candidate = &prepared;
-            let busy = recorder.begin(candidate);
+            let busy = live.then(|| recorder.begin(candidate));
             let started = Instant::now();
             // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
             trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
@@ -345,7 +345,7 @@ async fn open_candidates(
                         return Ok(GatewayOutcome {
                             upstream,
                             trace,
-                            busy: Some(busy),
+                            busy,
                             slot: Some(slot.take()),
                         });
                     }
@@ -359,11 +359,11 @@ async fn open_candidates(
                             &candidate.upstream_model,
                             started.elapsed(),
                         );
+                        if deferred.is_empty() {
+                            crate::gateway::route::remember_answer(plan, candidate);
+                        }
+                        observe_quota(&candidate.relay, &upstream);
                     }
-                    if deferred.is_empty() {
-                        crate::gateway::route::remember_answer(plan, candidate);
-                    }
-                    observe_quota(&candidate.relay, &upstream);
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
@@ -386,7 +386,7 @@ async fn open_candidates(
                     return Ok(GatewayOutcome {
                         upstream,
                         trace,
-                        busy: Some(busy),
+                        busy,
                         slot: Some(slot.take()),
                     });
                 }
@@ -708,7 +708,7 @@ struct EvidenceContext<'a> {
     items: AgentItemCounts,
     is_subagent: bool,
     parent_thread_id: Option<String>,
-    probe: Option<crate::gateway::roundtrip::ProbeMode>,
+    probe: Option<&'a crate::gateway::roundtrip::ProbeRoute>,
 }
 
 impl<'a> EvidenceContext<'a> {
@@ -724,7 +724,7 @@ impl<'a> EvidenceContext<'a> {
             items: AgentItemCounts::from_responses_body(&request.responses_body),
             is_subagent,
             parent_thread_id,
-            probe: plan.probe,
+            probe: plan.probe.as_ref(),
         }
     }
 
@@ -761,7 +761,7 @@ impl<'a> EvidenceContext<'a> {
             // 探针按它验证的模式记版本，不按供应商配置。
             multi_agent_version: self.probe.map_or_else(
                 || configured_multi_agent_version(candidate),
-                |mode| Some(mode.multi_agent_version().to_owned()),
+                |probe| Some(probe.mode.multi_agent_version().to_owned()),
             ),
             subagent_compat: candidate.relay.subagent_compat,
             items: self.items,
@@ -770,6 +770,7 @@ impl<'a> EvidenceContext<'a> {
             failure_class: failure_class.map(str::to_owned),
             stream_end: None,
             probe: self.probe.is_some(),
+            probe_run: self.probe.map(|probe| probe.run.clone()),
         })
     }
 }

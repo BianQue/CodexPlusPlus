@@ -30,7 +30,7 @@ pub(super) fn read(home: &Path, last_message: &Path, challenge: &str, stdout: &s
             Some("turn.failed") => event["error"]["message"].as_str(),
             _ => None,
         })
-        .map(|message| message.chars().take(600).collect())
+        .map(str::to_owned)
         .collect();
     let (threads, edges) = read_state(home);
     let parent = events

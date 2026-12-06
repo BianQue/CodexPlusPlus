@@ -19,7 +19,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gateway::roundtrip::ProbeRoute;
+use crate::gateway::roundtrip::{ProbeRoute, register_probe};
 use crate::gateway::store::GatewaySettings;
 use crate::multi_agent_evidence::{EvidenceRange, EvidenceStore};
 use crate::tools::ToolId;
@@ -84,7 +84,10 @@ impl AttemptEvidence {
                 .iter()
                 .filter_map(|hit| hit.status)
                 .collect(),
-            client_error: observation.client_errors.first().cloned(),
+            client_error: observation
+                .client_errors
+                .first()
+                .map(|message| store::sanitize_diagnostic(message)),
         }
     }
 }
@@ -174,6 +177,7 @@ pub async fn run(
     request: &RoundtripRequest,
     mut progress: impl FnMut(RoundtripProgress),
 ) -> anyhow::Result<RoundtripRecord> {
+    launch::sweep_stale_probe_dirs();
     let fingerprint = current_fingerprint(
         gateway,
         &request.provider_id,
@@ -234,6 +238,7 @@ async fn attempt(
     let challenge = launch::new_challenge();
     let launched = async {
         let dir = launch::ProbeDir::create(&route.run)?;
+        let registration = register_probe(route, env.hard_timeout)?;
         launch::write_home(&dir, &env.gateway_root, route, &env.catalog_template)?;
         let exited = launch::run_codex(
             &env.codex_cli,
@@ -247,6 +252,7 @@ async fn attempt(
             on_slow,
         )
         .await?;
+        drop(registration);
         // 网关的证据在后台线程追加：等一下再读。
         tokio::time::sleep(Duration::from_millis(400)).await;
         let mut observation =
@@ -264,7 +270,7 @@ async fn attempt(
         Err(error) => (
             AttemptVerdict::Unknown,
             Reason::LaunchFailed {
-                message: format!("{error:#}").chars().take(600).collect(),
+                message: store::sanitize_diagnostic(&format!("{error:#}")),
             },
             AttemptEvidence::default(),
         ),
@@ -278,7 +284,7 @@ async fn attempt(
     }
 }
 
-/// 这次探针在网关侧的请求：证据日志里本供应商、本模型、`probe: true`、在这次运行时段内的行。
+/// 只认这次探针的证据，不把时间窗里同模型的其他验证算进来。
 fn gateway_hits(env: &RoundtripEnv, route: &ProbeRoute, started_ms: u64) -> Vec<GatewayHit> {
     let range = EvidenceRange {
         start_ms: started_ms.saturating_sub(500),
@@ -288,7 +294,7 @@ fn gateway_hits(env: &RoundtripEnv, route: &ProbeRoute, started_ms: u64) -> Vec<
         .rows(range, &route.provider)
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.probe && row.model == route.model)
+        .filter(|row| row.probe && row.probe_run.as_deref() == Some(route.run.as_str()))
         .map(|row| GatewayHit {
             status: row.status,
             agent_items: row.items.total(),
@@ -340,4 +346,64 @@ pub fn current_fingerprint(
         &key_id,
         cli_version,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_hits_ignore_previous_runs_in_the_same_time_window() {
+        let state = tempfile::tempdir().unwrap();
+        let env = RoundtripEnv {
+            codex_cli: PathBuf::new(),
+            cli_version: String::new(),
+            gateway_root: String::new(),
+            gateway_token: String::new(),
+            catalog_template: Value::Null,
+            state_dir: state.path().to_owned(),
+            soft_timeout: SOFT_TIMEOUT,
+            hard_timeout: HARD_TIMEOUT,
+        };
+        let now = crate::launcher::current_time_ms();
+        let mut lines = Vec::new();
+        for (run, status) in [
+            (Some("rt-previous"), 429),
+            (None, 500),
+            (Some("rt-current"), 200),
+        ] {
+            let mut row = serde_json::json!({
+                "v": 1, "tsMs": now, "appVersion": "2.9.7", "requestId": "request",
+                "attempt": 1, "agent": "codex", "wire": "responses", "providerId": "provider",
+                "model": "model", "isSubagent": false, "subagentCompat": false,
+                "items": {"plaintext": 0, "opaque": 0, "topEncrypted": 0},
+                "actions": {"passedThrough": 0, "rewrittenToUser": 0, "placeholders": 0, "dropped": 0},
+                "status": status, "probe": true,
+            });
+            if let Some(run) = run {
+                row["probeRun"] = run.into();
+            }
+            lines.push(format!(
+                "{row}
+"
+            ));
+        }
+        std::fs::write(
+            state.path().join("multi-agent-evidence.jsonl"),
+            lines.concat(),
+        )
+        .unwrap();
+        let route = ProbeRoute {
+            run: "rt-current".into(),
+            provider: "provider".into(),
+            model: "model".into(),
+            key: None,
+            mode: ProbeMode::Native,
+        };
+        let statuses: Vec<_> = gateway_hits(&env, &route, now)
+            .into_iter()
+            .filter_map(|hit| hit.status)
+            .collect();
+        assert_eq!(statuses, [200]);
+    }
 }

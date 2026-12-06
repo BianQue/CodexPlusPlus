@@ -44,11 +44,6 @@ pub struct ResultsPayload {
     cli_version: String,
 }
 
-fn gateway_port() -> u16 {
-    codex_plus_core::resident_helper::resident_helper_port()
-        .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port)
-}
-
 /// 验证一家供应商的一个模型：原生 v2 → 改写 v2 → v1，第一个通过或证据不足就停，结论存进状态目录。
 /// 进度走 `multi-agent-roundtrip-progress` 事件；可用 [`cancel_multi_agent_roundtrip`] 取消（结束 Codex CLI，不存结论）。
 #[tauri::command]
@@ -65,7 +60,11 @@ pub async fn run_multi_agent_roundtrip(
         let env = {
             let gateway = gateway.clone();
             let request = request.clone();
-            tauri::async_runtime::spawn_blocking(move || RoundtripEnv::resolve(&gateway, &request, gateway_port()))
+            tauri::async_runtime::spawn_blocking(move || {
+                let port = crate::commands::sync_resident_helper()
+                    .ok_or_else(|| anyhow::anyhow!("往返验证需要管理器自己的本地服务，无法使用其他进程的网关"))?;
+                RoundtripEnv::resolve(&gateway, &request, port)
+            })
                 .await??
         };
         roundtrip::run(&env, &gateway, &request, |progress| {

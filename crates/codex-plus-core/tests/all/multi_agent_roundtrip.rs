@@ -308,19 +308,123 @@ fn stored_results_survive_reload_and_expire_when_any_key_part_changes() {
 }
 
 #[test]
-fn an_unreadable_store_reads_as_empty_and_is_replaced_on_save() {
+fn store_missing_file_is_empty_until_first_save() {
     let dir = tempfile::tempdir().unwrap();
-    let store = RoundtripStore::new(dir.path());
-    std::fs::write(store.path(), b"{ not json").unwrap();
-    assert!(
-        store
-            .lookup("relay-a", "m", &fingerprint())
-            .unwrap()
-            .is_none()
-    );
+    let store = RoundtripStore::new(&dir.path().join("new-state"));
+    assert!(store.list("relay-a").unwrap().is_empty());
+    assert!(store.lookup("relay-a", "m", &fingerprint()).unwrap().is_none());
+    assert!(!store.path().exists());
+
     let saved = record("relay-a", "m", RoundtripVerdict::PassNative, 1);
     store.save(&saved).unwrap();
     assert_eq!(store.list("relay-a").unwrap(), vec![saved]);
+}
+
+#[test]
+fn store_rejects_malformed_json_without_overwriting_it() {
+    assert_store_rejects_unchanged(b"{ not json");
+}
+
+#[test]
+fn store_rejects_future_schema_without_overwriting_it() {
+    let existing = record("relay-a", "old", RoundtripVerdict::PassNative, 1);
+    let bytes = serde_json::to_vec(&serde_json::json!({"v": 2, "results": [existing]})).unwrap();
+    assert_store_rejects_unchanged(&bytes);
+}
+
+fn assert_store_rejects_unchanged(bytes: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoundtripStore::new(dir.path());
+    std::fs::write(store.path(), bytes).unwrap();
+    let listed = store.list("relay-a");
+    let lookup = store.lookup("relay-a", "m", &fingerprint());
+    let saved = store.save(&record("relay-a", "m", RoundtripVerdict::PassNative, 2));
+    let unchanged = std::fs::read(store.path()).unwrap() == bytes;
+    assert!(
+        listed.is_err() && lookup.is_err() && saved.is_err() && unchanged,
+        "list={listed:?}; lookup={lookup:?}; save={saved:?}; unchanged={unchanged}"
+    );
+}
+
+#[test]
+fn store_returns_non_missing_read_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoundtripStore::new(dir.path());
+    std::fs::create_dir(store.path()).unwrap();
+    let sentinel = store.path().join("keep");
+    std::fs::write(&sentinel, b"untouched").unwrap();
+    let read_error = std::fs::read(store.path()).unwrap_err().kind();
+    assert_ne!(read_error, std::io::ErrorKind::NotFound);
+
+    assert!(store.list("relay-a").is_err());
+    assert!(store.lookup("relay-a", "m", &fingerprint()).is_err());
+    assert!(store.save(&record("relay-a", "m", RoundtripVerdict::PassNative, 1)).is_err());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
+}
+
+#[test]
+fn store_redacts_client_and_launch_diagnostics_before_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoundtripStore::new(dir.path());
+    let client_secret = "sk-fixture-client-only-0001";
+    let launch_secret = "abc123";
+    let client_path = "/home/client-private-name/codex/config.toml";
+    let launch_path = r"C:\Users\Launch Private Name\codex.exe";
+    let mut saved = record("relay-a", "m", RoundtripVerdict::Unknown, 1);
+    let attempt = &mut saved.details.attempts[0];
+    attempt.evidence.client_error = Some(format!(
+        "HTTP 401: {client_secret} at {client_path} {}", "测".repeat(650)
+    ));
+    attempt.reason = Reason::LaunchFailed {
+        message: format!(
+            "启动失败: \"{launch_path}\" Bearer {launch_secret}, /tmp/{} exit=7",
+            "p".repeat(650)
+        ),
+    };
+    store.save(&saved).unwrap();
+
+    let json = std::fs::read_to_string(store.path()).unwrap();
+    for private in [client_secret, launch_secret, "client-private-name", "Launch Private Name"] {
+        assert!(!json.contains(private), "存档包含未脱敏的内容：{private}");
+    }
+    let reloaded = store.list("relay-a").unwrap().pop().unwrap();
+    let attempt = &reloaded.details.attempts[0];
+    let client = attempt.evidence.client_error.as_deref().unwrap();
+    assert!(client.contains("HTTP 401"));
+    assert_eq!(client.chars().count(), 600);
+    let Reason::LaunchFailed { message } = &attempt.reason else {
+        panic!("启动失败的原因类型应保留");
+    };
+    assert!(message.contains("启动失败") && message.contains("exit=7"), "{message}");
+}
+
+#[test]
+fn store_scrubs_legacy_diagnostics_when_it_rewrites_existing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoundtripStore::new(dir.path());
+    let mut legacy = record("relay-a", "old", RoundtripVerdict::Unknown, 1);
+    let attempt = &mut legacy.details.attempts[0];
+    attempt.evidence.client_error = Some(String::from(
+        r#"HTTP 401 {"api_key":"shortKey"} from https://fixture:privatePass@relay.example.test/pathKey?token=queryKey, rejected cpx-gw-codex-privateToken"#,
+    ));
+    attempt.reason = Reason::LaunchFailed {
+        message: String::from(r"启动 Codex CLI 失败：C:\Users\Private Directory\codex.exe: os error 2"),
+    };
+    let bytes = serde_json::to_vec(&serde_json::json!({"v": 1, "results": [legacy]})).unwrap();
+    std::fs::write(store.path(), bytes).unwrap();
+
+    let saved = record("relay-b", "new", RoundtripVerdict::PassNative, 2);
+    store.save(&saved).unwrap();
+    let disk = std::fs::read_to_string(store.path()).unwrap();
+    for private in ["shortKey", "privatePass", "pathKey", "queryKey", "privateToken", "Private Directory"] {
+        assert!(!disk.contains(private), "存档包含未脱敏的内容：{private}");
+    }
+    let listed = store.list("relay-a").unwrap().pop().unwrap();
+    assert_eq!((listed.model.as_str(), listed.verdict, listed.ts_ms), ("old", RoundtripVerdict::Unknown, 1));
+    assert_eq!(store.list("relay-b").unwrap(), vec![saved]);
+    let attempt = &listed.details.attempts[0];
+    assert!(attempt.evidence.client_error.as_deref().unwrap().contains("HTTP 401"));
+    assert!(matches!(&attempt.reason, Reason::LaunchFailed { message } if message.contains("os error 2")));
 }
 
 fn gateway_with(relay: RelayProfile) -> codex_plus_core::gateway::store::GatewaySettings {
