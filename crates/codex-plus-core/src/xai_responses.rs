@@ -360,10 +360,7 @@ fn tidy_input(body: &mut Value) -> AgentItemActions {
     actions
 }
 
-/// 明文的 agent_message 改成 user 消息，开头写明谁发给谁。
-/// multi_agent v2 的真实形态是 input_text 头部（以 `Payload:` 结尾）加
-/// encrypted_content 明文载荷片段，复用 protocol_proxy 的已确认形状判定；
-/// 顶层加密的、空的、载荷 opaque 的或含其他类型内容的保持原样。
+/// 把去程的明文任务和回程的文本结果转成 user 消息，并标出发送方和接收方。
 pub(crate) fn agent_message_as_user(item: &Value) -> Option<Value> {
     if item.get("type").and_then(Value::as_str) != Some("agent_message")
         || item.get("encrypted_content").is_some()
@@ -386,6 +383,9 @@ pub(crate) fn agent_message_as_user(item: &Value) -> Option<Value> {
             {
                 body_parts.push(part.clone());
             }
+            Some("output_text") if confirmed_plaintext => {
+                body_parts.push(json!({ "type": "input_text", "text": part["text"] }));
+            }
             Some("input_image")
                 if part.get("encrypted_content").is_none()
                     && part.get("image_url").is_some_and(Value::is_string) =>
@@ -393,18 +393,7 @@ pub(crate) fn agent_message_as_user(item: &Value) -> Option<Value> {
                 body_parts.push(part.clone());
             }
             Some("encrypted_content") if confirmed_plaintext => {
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty()
-                    || crate::protocol_proxy::encrypted_content_value_is_opaque(value)
-                {
-                    // opaque 载荷没法安全当文本透传，整条 agent_message 保持原样，
-                    // 不静默丢内容。
-                    return None;
-                }
+                let value = crate::protocol_proxy::readable_agent_payload(part)?;
                 body_parts.push(json!({ "type": "input_text", "text": value }));
             }
             _ => return None,
@@ -787,6 +776,54 @@ mod tests {
                  "text": "收到任务：请核对改动并把结论整理成三段发回。"}
             ])
         );
+    }
+
+    #[test]
+    fn agent_return_survives_converting_wires() {
+        let answer: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/multi-agent-v2-final-answer.json"
+        ))
+        .unwrap();
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        let prefix = "From /root/probe to /root
+
+";
+        let request = json!({"input": [answer]});
+        for kind in ["input_text", "output_text"] {
+            let mut request = request.clone();
+            request["input"][0]["content"][0]["type"] = json!(kind);
+            request["input"][0]["content"].as_array_mut().unwrap().push(json!({
+                "type": "input_text", "text": "a second result part"
+            }));
+
+            let (xai, _, xai_actions) = shape_request_observed(request.clone()).unwrap();
+            assert_eq!(xai["input"][0], json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":prefix},
+                {"type":"input_text","text":text},
+                {"type":"input_text","text":"a second result part"}
+            ]}), "xAI {kind}");
+            let (gemini, gemini_actions) =
+                crate::gemini_bridge::responses_to_gemini_request_observed(request.clone()).unwrap();
+            assert_eq!(gemini["contents"], json!([{"role":"user","parts":[
+                {"text":prefix}, {"text":text}, {"text":"a second result part"}
+            ]}]), "Gemini {kind}");
+            let chat = crate::protocol_proxy::responses_to_chat_completions(request.clone()).unwrap();
+            assert_eq!(chat["messages"][0]["role"], "user");
+            let chat_text = chat["messages"][0]["content"].as_str().unwrap();
+            assert!(chat_text.contains(text) && chat_text.ends_with("a second result part"));
+            let (anthropic, anthropic_actions) =
+                crate::anthropic_bridge::responses_to_anthropic_messages_observed(
+                    request,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_eq!(anthropic["messages"][0]["role"], "user");
+            let anthropic_text = anthropic["messages"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(anthropic_text.contains(text) && anthropic_text.ends_with("a second result part"));
+            for actions in [xai_actions, gemini_actions, anthropic_actions] {
+                assert_eq!(actions, AgentItemActions { rewritten_to_user: 1, ..Default::default() });
+            }
+        }
     }
 
     #[test]

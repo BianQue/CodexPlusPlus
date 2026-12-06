@@ -3780,41 +3780,6 @@ fn degrade_native_compaction_history(body: &mut Value) -> usize {
 /// 加密 agent 消息（#3288）降级成的占位说明，措辞对齐 [`NATIVE_COMPACTION_PLACEHOLDER`]。
 pub(crate) const ENCRYPTED_AGENT_PLACEHOLDER: &str = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
 
-/// 判断一条消息的 content 是否携带当前协议读不了的加密 agent 内容。
-/// 与 `responses_content_to_chat_content` 的 fail-closed 判定保持一致：
-/// 只有已确认明文形态且每个片段都非 opaque 的 agent_message 才能透传，其余一律不可读。
-fn message_content_has_unreadable_encrypted_content(content: &Value) -> bool {
-    // 对象形态的 content 无法透传 encrypted_content（fail closed）。
-    if content.get("type").and_then(Value::as_str) == Some("encrypted_content") {
-        return true;
-    }
-    let Some(parts) = content.as_array() else {
-        return false;
-    };
-    let mut fragments: Vec<&str> = Vec::new();
-    for part in parts
-        .iter()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"))
-    {
-        match part
-            .get("encrypted_content")
-            .or_else(|| part.get("text"))
-            .and_then(Value::as_str)
-        {
-            Some(value) => fragments.push(value),
-            // 缺失或非字符串的加密片段同样读不了（转换层会 fail closed）。
-            None => return true,
-        }
-    }
-    if fragments.is_empty() {
-        return false;
-    }
-    !agent_message_has_confirmed_plaintext_shape(content)
-        || fragments
-            .iter()
-            .any(|value| value.is_empty() || encrypted_content_value_is_opaque(value))
-}
-
 fn unreadable_agent_message_placeholder() -> Value {
     json!({
         "type": "message",
@@ -3846,8 +3811,19 @@ fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
                             })
                     });
             }
-            item.get("content")
-                .is_some_and(message_content_has_unreadable_encrypted_content)
+            item.get("content").is_some_and(|content| {
+                if content.is_null() {
+                    return false;
+                }
+                item.get("encrypted_content").is_some()
+                    || content.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                    || (content.as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                                || part.get("encrypted_content").is_some()
+                        })
+                    }) && !agent_message_has_confirmed_plaintext_shape(content))
+            })
         };
     let mut degraded = 0;
     match body.get_mut("input") {
@@ -9734,8 +9710,16 @@ fn append_responses_item(
                     actions.dropped += usize::from(is_agent);
                     return Ok(());
                 }
-                let allow_plaintext_encrypted_content =
-                    is_agent && agent_message_has_confirmed_plaintext_shape(content);
+                let plaintext_return = (is_agent && agent_message_content_is_text_only(content))
+                    .then(|| crate::xai_responses::agent_message_as_user(item))
+                    .flatten();
+                let (role, content) = match &plaintext_return {
+                    Some(message) => ("user", &message["content"]),
+                    None => (role, content),
+                };
+                let allow_plaintext_encrypted_content = is_agent
+                    && item.get("encrypted_content").is_none()
+                    && agent_message_has_confirmed_plaintext_shape(content);
                 let mut message = json!({
                     "role": role,
                     "content": responses_content_to_chat_content(
@@ -10337,24 +10321,58 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
     Some(json!({ "type": "image_url", "image_url": image_url }))
 }
 
-/// 已确认的 multi_agent v2 agent_message 明文形态：
-/// content[] 同时包含以 `Payload:` 结尾的 input_text 头部和 encrypted_content 载荷片段。
-/// 只有这一种结构允许把 encrypted_content 片段按明文文本透传；其余一律 fail closed。
+/// 回程的结果在文本片段里，不需要单独的 `Payload:` 头部。
+fn agent_message_content_is_text_only(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        !parts.is_empty() && parts.iter().all(|part| {
+            matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "output_text"))
+                && part.get("text").is_some_and(Value::is_string)
+                && part.get("encrypted_content").is_none()
+        })
+    })
+}
+
+/// 去程有 `Payload:` 头和名为 encrypted_content 的明文载荷，回程只有文本。
+/// 顶层 encrypted_content 由调用方单独拦截或计数。
 pub(crate) fn agent_message_has_confirmed_plaintext_shape(content: &Value) -> bool {
+    if agent_message_content_is_text_only(content) {
+        return true;
+    }
     let Some(parts) = content.as_array() else {
         return false;
     };
     let has_payload_header = parts.iter().any(|part| {
         part.get("type").and_then(Value::as_str) == Some("input_text")
-            && part
-                .get("text")
-                .and_then(Value::as_str)
+            && part.get("encrypted_content").is_none()
+            && part.get("text").and_then(Value::as_str)
                 .is_some_and(|text| text.trim_end().ends_with("Payload:"))
     });
-    let has_payload_fragment = parts
-        .iter()
-        .any(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"));
-    has_payload_header && has_payload_fragment
+    if !has_payload_header {
+        return false;
+    }
+    let mut has_payload_fragment = false;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("encrypted_content") if readable_agent_payload(part).is_some() => {
+                has_payload_fragment = true;
+            }
+            Some("input_text" | "output_text")
+                if part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            Some("input_image")
+                if part.get("image_url").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            _ => return false,
+        }
+    }
+    has_payload_fragment
+}
+
+pub(crate) fn readable_agent_payload(part: &Value) -> Option<&str> {
+    part.get("encrypted_content")
+        .or_else(|| part.get("text"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !encrypted_content_value_is_opaque(value))
 }
 
 fn responses_content_to_chat_content(
@@ -10410,14 +10428,7 @@ fn responses_content_to_chat_content(
                 if !allow_plaintext_encrypted_content {
                     return Err(UnsupportedEncryptedAgentContent.into());
                 }
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty() || encrypted_content_value_is_opaque(value) {
-                    return Err(UnsupportedEncryptedAgentContent.into());
-                }
+                let value = readable_agent_payload(part).ok_or(UnsupportedEncryptedAgentContent)?;
                 chat_parts.push(json!({ "type": "text", "text": value }));
             }
             _ => {}
