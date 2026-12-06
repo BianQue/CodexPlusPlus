@@ -277,6 +277,10 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
         {"type":"input_text","text":"no payload header"},
         {"type":"encrypted_content","encrypted_content":"opaque-marker"}
     ]});
+    let sealed_return = json!({
+        "type":"agent_message", "encrypted_content":"top-level-marker",
+        "content":[{"type":"output_text","text":"sealed-return-marker"}]
+    });
     let input = json!([
         answer,
         {"type":"agent_message","content":[
@@ -288,6 +292,7 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
             {"type":"input_text","text":"Task Payload:"},
             {"type":"encrypted_content","encrypted_content":"BU6X4ClyuwRNlt8ocboDTJXeJ3C5AkuU3SZvuAFKk9wlbrcASZLbJG22_0iR2iNs"}
         ]},
+        sealed_return,
         {"type":"reasoning","encrypted_content":"reasoning-marker"}
     ]);
     assert_eq!(status(&send(input.clone(), &request_id, &identity).await.unwrap()), Some(409));
@@ -306,6 +311,8 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
     assert!(upstream["messages"].as_array().unwrap().iter().any(|message| {
         message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.contains(answer_text))
     }));
+
+    assert!(!upstream.to_string().contains("sealed-return-marker"));
 
     // 无 agent 项的普通流量不记录；owner 冲突例外用另一条请求验证。
     let quiet = MockServer::start().await;
@@ -349,13 +356,13 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
     assert_eq!(own[0]["subagentCompat"], true);
     assert_eq!(own[0]["isSubagent"], true);
     assert_eq!(own[0]["parentThreadId"], parent);
-    assert_eq!(own[0]["items"], json!({"plaintext":2,"opaque":2,"topEncrypted":0}));
-    assert_eq!(own[0]["actions"], json!({"rewrittenToUser":2,"placeholders":0,"passedThrough":2,"dropped":0}));
+    assert_eq!(own[0]["items"], json!({"plaintext":2,"opaque":2,"topEncrypted":1}));
+    assert_eq!(own[0]["actions"], json!({"rewrittenToUser":2,"placeholders":0,"passedThrough":3,"dropped":0}));
     assert_eq!(own[1]["attempt"], 2);
     assert_eq!(own[1]["status"], 409);
     assert_eq!(own[1]["wire"], "chat");
     assert_eq!(own[1]["failureClass"], "encrypted_agent_recovery_owner_conflict");
-    assert_eq!(own[1]["actions"], json!({"rewrittenToUser":2,"placeholders":2,"passedThrough":0,"dropped":0}));
+    assert_eq!(own[1]["actions"], json!({"rewrittenToUser":2,"placeholders":3,"passedThrough":0,"dropped":0}));
     assert!(!lines.iter().any(|line| line["requestId"] == quiet_id));
     let conflict = lines.iter().find(|line| line["requestId"] == "evidence-conflict-without-agent-items").unwrap();
     assert_eq!(conflict["attempt"], 2);
