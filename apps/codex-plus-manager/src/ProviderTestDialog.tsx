@@ -10,6 +10,7 @@ import { CheckCircle2, Loader2, X, XCircle, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { AppSelect } from "./AppSelect";
+import { RoundtripSection } from "./RoundtripSection";
 import { maskAccountName, maskAccountText, subscriptionBlockReason, type GatewayPoolEntry } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { useModalShell } from "./use-modal-shell";
@@ -202,6 +203,14 @@ export function ProviderTestDialog({
               )}
             </section>
           ) : null}
+
+          <RoundtripSection
+            key={JSON.stringify([entry.id, model, key])}
+            providerId={entry.id}
+            model={model}
+            keyId={key || null}
+            disabled={running || !model || Boolean(subscriptionBlocked)}
+          />
         </div>
 
         <footer className="pf-foot">

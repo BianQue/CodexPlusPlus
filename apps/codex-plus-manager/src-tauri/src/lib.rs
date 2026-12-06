@@ -17,6 +17,7 @@ mod global_dictation;
 pub mod install;
 mod lightweight;
 mod multi_agent_evidence_commands;
+mod multi_agent_roundtrip_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod runtime_health;
@@ -488,6 +489,9 @@ pub fn run() {
             gateway_commands::load_gateway,
             multi_agent_evidence_commands::preview_multi_agent_evidence,
             multi_agent_evidence_commands::export_multi_agent_evidence,
+            multi_agent_roundtrip_commands::run_multi_agent_roundtrip,
+            multi_agent_roundtrip_commands::cancel_multi_agent_roundtrip,
+            multi_agent_roundtrip_commands::load_multi_agent_roundtrip_results,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
             gateway_commands::disable_gateway_binding,
