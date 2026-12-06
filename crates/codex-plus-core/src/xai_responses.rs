@@ -790,6 +790,54 @@ mod tests {
     }
 
     #[test]
+    fn agent_return_survives_converting_wires() {
+        let answer: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/multi-agent-v2-final-answer.json"
+        ))
+        .unwrap();
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        let prefix = "From /root/probe to /root
+
+";
+        let request = json!({"input": [answer]});
+        for kind in ["input_text", "output_text"] {
+            let mut request = request.clone();
+            request["input"][0]["content"][0]["type"] = json!(kind);
+            request["input"][0]["content"].as_array_mut().unwrap().push(json!({
+                "type": "input_text", "text": "a second result part"
+            }));
+
+            let (xai, _, xai_actions) = shape_request_observed(request.clone()).unwrap();
+            assert_eq!(xai["input"][0], json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":prefix},
+                {"type":"input_text","text":text},
+                {"type":"input_text","text":"a second result part"}
+            ]}), "xAI {kind}");
+            let (gemini, gemini_actions) =
+                crate::gemini_bridge::responses_to_gemini_request_observed(request.clone()).unwrap();
+            assert_eq!(gemini["contents"], json!([{"role":"user","parts":[
+                {"text":prefix}, {"text":text}, {"text":"a second result part"}
+            ]}]), "Gemini {kind}");
+            let chat = crate::protocol_proxy::responses_to_chat_completions(request.clone()).unwrap();
+            assert_eq!(chat["messages"][0]["role"], "user");
+            let chat_text = chat["messages"][0]["content"].as_str().unwrap();
+            assert!(chat_text.contains(text) && chat_text.ends_with("a second result part"));
+            let (anthropic, anthropic_actions) =
+                crate::anthropic_bridge::responses_to_anthropic_messages_observed(
+                    request,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_eq!(anthropic["messages"][0]["role"], "user");
+            let anthropic_text = anthropic["messages"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(anthropic_text.contains(text) && anthropic_text.ends_with("a second result part"));
+            for actions in [xai_actions, gemini_actions, anthropic_actions] {
+                assert_eq!(actions, AgentItemActions { rewritten_to_user: 1, ..Default::default() });
+            }
+        }
+    }
+
+    #[test]
     fn xai_agent_evidence_preserves_opaque_items() {
         let request = json!({
             "input": [
