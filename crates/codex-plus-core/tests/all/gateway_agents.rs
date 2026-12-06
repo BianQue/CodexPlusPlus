@@ -223,7 +223,7 @@ fn editor_opens_supported_adapters_without_connecting_or_creating_files() {
     let codex = agents::editor::ConfigSnapshot { source: String::new(), contents: String::new() };
     assert!(agents::editor::config(ctx, "codex", Some((&codex, "personality = 'friendly'"))).is_err());
     assert_eq!(ctx.settings.revision().unwrap(), revision);
-    for id in agents::all().iter().map(|spec| spec.id).chain([
+    for id in agents::all().iter().filter(|spec| spec.manual.is_none()).map(|spec| spec.id).chain([
         "claude",
         "grok",
         "claude-desktop-local",
