@@ -187,7 +187,7 @@ export function GatewayPage({
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
-type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
+type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick" | "crossProviderMultiAgentV2">>;
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
 function RoutingView({ payload, busy, run, view }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests" }) {
@@ -511,6 +511,19 @@ const GroupCard = memo(function GroupCard({
           <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
         </span>
       </header>
+      {!auto ? (
+        <CxRow
+          detail={t("重启 Codex 后生效。成员显式指定 v1 或禁用时仍会收窄。换供应商可能无法恢复加密子代理历史。")}
+          title={t("跨供应商保留 v2（实验）")}
+        >
+          <Switch
+            label={t("跨供应商保留 v2（实验）")}
+            pending={disabled}
+            on={group.crossProviderMultiAgentV2 === true}
+            onToggle={() => onChange({ crossProviderMultiAgentV2: !group.crossProviderMultiAgentV2 })}
+          />
+        </CxRow>
+      ) : null}
       {sortable ? (
         <DndContext collisionDetection={routeMemberCollision} onDragCancel={() => setSorting(false)} onDragEnd={finishDrag} onDragStart={() => setSorting(true)} sensors={sensors}>
           <SortableContext items={memberKeys} strategy={verticalListSortingStrategy}>

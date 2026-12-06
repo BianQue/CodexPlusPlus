@@ -5438,6 +5438,8 @@ export const EN_BACKEND: Record<string, string> = {
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：
 // 前半句照常翻译，后半句按这里翻译，中间补一个空格。
 export const EN_APPENDED: Record<string, string> = {
+  "跨供应商保留 v2（实验）": "Keep v2 across providers (experimental)",
+  "重启 Codex 后生效。成员显式指定 v1 或禁用时仍会收窄。换供应商可能无法恢复加密子代理历史。": "Restart Codex for this change to take effect. Explicit v1 or disabled member settings still limit this group. Switching providers may prevent recovery of encrypted subagent history.",
   "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。":
     "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
 };

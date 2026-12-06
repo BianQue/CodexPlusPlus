@@ -6188,3 +6188,152 @@ fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag(
     assert_eq!(find_version("gpt-6.1-sol").as_deref(), Some("v1"), "多供应商自动组应收敛为 v1");
     assert_eq!(find_version("group/mix-v2").as_deref(), Some("v1"), "跨供应商模型组即使全 v2 也应收敛为 v1");
 }
+
+#[test]
+fn codex_gateway_cross_provider_multi_agent_v2_is_a_group_opt_in() {
+    use codex_plus_core::gateway::apply::{GroupSettingsInput, save_group_settings};
+    use codex_plus_core::gateway::store::GatewayGroup;
+
+    let fixture = fixture(57413);
+    let ctx = &fixture.ctx;
+    let store = &ctx.gateway;
+    let provider = |name: &str| {
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                base_url: format!("https://{name}.test/v1"),
+                protocol: RelayProtocol::Responses,
+                keys: vec!["sk-test".into()],
+                model: "gpt-shared".into(),
+                model_list: "gpt-shared\ngpt-legacy\ngpt-disabled".into(),
+                multi_agent: Some("v2".into()),
+                ..Default::default()
+            },
+            "",
+            None,
+        )
+        .unwrap()
+        .1
+    };
+    let a = provider("relay-a");
+    let b = provider("relay-b");
+    for id in [&a, &b] {
+        set_provider_metadata(
+            store,
+            id,
+            r#"{"gpt-legacy":{"multi_agent_version":"v1"},"gpt-disabled":{"multi_agent_version":"disabled"}}"#,
+        )
+        .unwrap();
+    }
+    store
+        .update(|gateway| {
+            gateway.auto_models = true;
+            Ok(())
+        })
+        .unwrap();
+
+    let shared_a = format!("{a}/gpt-shared");
+    let shared_b = format!("{b}/gpt-shared");
+    let legacy = format!("{b}/gpt-legacy");
+    let disabled_a = format!("{a}/gpt-disabled");
+    let disabled_b = format!("{b}/gpt-disabled");
+    let group = |id: &str, members: &[&str], image: Option<&str>| GroupInput {
+        id: id.into(),
+        name: id.into(),
+        mode: GroupMode::InOrder,
+        members: members
+            .iter()
+            .map(|model| GroupMember {
+                model: (*model).into(),
+                weight: 1,
+            })
+            .collect(),
+        image_input_model: image.map(str::to_string),
+        ..Default::default()
+    };
+    let mut daily = group("daily", &[&shared_a, &shared_b], None);
+    for input in [
+        &daily,
+        &group("other", &[&shared_a, &shared_b], None),
+        &group("legacy", &[&shared_a, &legacy], None),
+        &group("mixed-disabled", &[&shared_a, &disabled_b], None),
+        &group("disabled", &[&disabled_a, &disabled_b], None),
+        &group("image", &[&shared_a], Some(&legacy)),
+    ] {
+        save_group(store, input).unwrap();
+    }
+
+    let set_opt_in = |id: &str, enabled: bool| {
+        let patch: GroupSettingsInput = serde_json::from_value(json!({
+            "id": id,
+            "crossProviderMultiAgentV2": enabled,
+        }))
+        .unwrap();
+        save_group_settings(store, &patch).unwrap();
+    };
+    let index = |catalog: &Value, slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|entry| entry["slug"] == slug)
+            .unwrap_or_else(|| panic!("目录里没有 {slug}"))
+    };
+    let version = |catalog: &Value, slug: &str| {
+        catalog["models"][index(catalog, slug)]["multi_agent_version"].clone()
+    };
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    let baseline = codex_catalog(ctx);
+    assert_eq!(version(&baseline, "group/daily"), "v1");
+    assert_eq!(version(&baseline, "group/other"), "v1");
+    assert_eq!(version(&baseline, "gpt-shared"), "v1");
+    assert_eq!(version(&baseline, "group/image"), "v2");
+
+    set_opt_in("daily", true);
+    assert_eq!(refresh_enabled(ctx).unwrap(), 1);
+    let opted_in = codex_catalog(ctx);
+    assert_eq!(version(&opted_in, "group/daily"), "v2");
+    let mut expected = baseline.clone();
+    expected["models"][index(&baseline, "group/daily")]["multi_agent_version"] = json!("v2");
+    assert_eq!(opted_in, expected);
+
+    let serialize_daily =
+        || serde_json::to_value(store.load().unwrap().group("daily").unwrap()).unwrap();
+    let round_trip = |value: Value| {
+        serde_json::to_value(serde_json::from_value::<GatewayGroup>(value).unwrap()).unwrap()
+    };
+    let saved = serialize_daily();
+    assert_eq!(saved["crossProviderMultiAgentV2"], true);
+    assert_eq!(round_trip(saved.clone()), saved);
+
+    daily.name = "Daily renamed".into();
+    save_group(store, &daily).unwrap();
+    let patch = serde_json::from_value(json!({"id": "daily", "sticky": "session"})).unwrap();
+    save_group_settings(store, &patch).unwrap();
+    assert_eq!(serialize_daily()["crossProviderMultiAgentV2"], true);
+
+    for id in ["legacy", "mixed-disabled", "disabled", "image"] {
+        set_opt_in(id, true);
+    }
+    assert_eq!(refresh_enabled(ctx).unwrap(), 1);
+    let constrained = codex_catalog(ctx);
+    assert_eq!(version(&constrained, "group/daily"), "v2");
+    assert_eq!(version(&constrained, "group/legacy"), "v1");
+    assert_eq!(version(&constrained, "group/mixed-disabled"), "v1");
+    assert_eq!(version(&constrained, "group/disabled"), "disabled");
+    assert_eq!(version(&constrained, "group/image"), "v1");
+
+    set_opt_in("daily", false);
+    set_opt_in("image", false);
+    let saved = serialize_daily();
+    assert!(saved.get("crossProviderMultiAgentV2").is_none());
+    assert_eq!(round_trip(saved.clone()), saved);
+    let mut explicit_false = saved.clone();
+    explicit_false["crossProviderMultiAgentV2"] = json!(false);
+    assert_eq!(round_trip(explicit_false), saved);
+    assert_eq!(refresh_enabled(ctx).unwrap(), 1);
+    let reverted = codex_catalog(ctx);
+    assert_eq!(version(&reverted, "group/daily"), "v1");
+    assert_eq!(version(&reverted, "group/image"), "v2");
+}

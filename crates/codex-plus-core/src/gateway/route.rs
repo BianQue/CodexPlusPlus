@@ -204,6 +204,7 @@ fn build_auto_group(
         pick: settings.pick.clone(),
         // 自动组的成员都是同一个模型，不需要另指图像输入模型。
         image_input_model: String::new(),
+        cross_provider_multi_agent_v2: false,
         extra: Default::default(),
     })
 }
