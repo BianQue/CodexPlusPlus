@@ -19,7 +19,7 @@ function descendants(value: unknown): Node[] {
   return [node, ...descendants(node.props.children)];
 }
 
-test("取消后可立即重试，旧验证的事件和返回不会覆盖新验证", async () => {
+function fixture(results: roundtrip.RoundtripLookup[] = [], keyId: string | null = null) {
   const hooks: unknown[] = [];
   const cleanups: Array<() => void> = [];
   const requests: Array<(response: roundtrip.RoundtripResponse) => void> = [];
@@ -34,7 +34,11 @@ test("取消后可立即重试，旧验证的事件和返回不会覆盖新验�
         hooks[index] ??= initial;
         return [hooks[index], (event: roundtrip.RoundtripEvent) => { hooks[index] = reducer(hooks[index] as roundtrip.RoundtripState, event); }];
       },
-      useState: () => { cursor++; return [null, () => {}]; },
+      useState: (initial: unknown) => {
+        const index = cursor++;
+        hooks[index] ??= initial;
+        return [hooks[index], (value: unknown) => { hooks[index] = value; }];
+      },
       useRef: (current: unknown) => (hooks[cursor++] ??= { current }),
       useEffect: (effect: () => () => void) => {
         const index = cursor++;
@@ -43,7 +47,7 @@ test("取消后可立即重试，旧验证的事件和返回不会覆盖新验�
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "@tauri-apps/api/core": { invoke: (command: string) => {
-      if (command === "load_multi_agent_roundtrip_results") return Promise.resolve({ status: "ok", results: [] });
+      if (command === "load_multi_agent_roundtrip_results") return Promise.resolve({ status: "ok", results });
       if (command === "cancel_multi_agent_roundtrip") { cancellations++; return Promise.resolve(); }
       assert.equal(command, "run_multi_agent_roundtrip");
       return new Promise<roundtrip.RoundtripResponse>((resolve) => requests.push(resolve));
@@ -55,17 +59,17 @@ test("取消后可立即重试，旧验证的事件和返回不会覆盖新验�
     } },
     "lucide-react": { Loader2: "Loader2" },
     "@/components/ui/button": { Button: "Button" },
-    "./i18n": { t: (value: string) => value },
+    "./i18n": { t: (value: string) => value, tf: (value: string) => value },
     "./multi-agent-roundtrip": roundtrip,
   };
-  const exports = {} as { RoundtripSection: (props: { providerId: string; model: string; keyId: null; disabled: boolean }) => Node };
+  const exports = {} as { RoundtripSection: (props: { providerId: string; model: string; keyId: string | null; disabled: boolean }) => Node };
   vm.runInNewContext(source, { exports, require: (name: string) => {
     assert.ok(name in modules, `unexpected import ${name}`);
     return modules[name];
   } });
   const render = () => {
     cursor = 0;
-    return descendants(exports.RoundtripSection({ providerId: "relay", model: "model", keyId: null, disabled: false }));
+    return descendants(exports.RoundtripSection({ providerId: "relay", model: "model", keyId, disabled: false }));
   };
   const click = (label: string) => {
     const handler = render().find((node) => node.type === "Button" && node.props.children === label)?.props.onClick;
@@ -78,10 +82,41 @@ test("取消后可立即重试，旧验证的事件和返回不会覆盖新验�
     await flush();
   };
 
+  return { render, click, start, requests, cleanups, get cancellations() { return cancellations; }, get listener() { return listener; } };
+}
+
+test("已生效的改写结论显示自动开启兼容，不适用于另一把 Key 或过期结果", async () => {
+  const result: roundtrip.RoundtripLookup = {
+    record: {
+      providerId: "relay", model: "model", verdict: "pass_rewrite", mode: "rewrite", tsMs: 1,
+      fingerprint: { endpoint: "endpoint", keyId: "verified", keyDigest: "digest", cliVersion: "version" },
+      details: { attempts: [] },
+    },
+    changed: [],
+    autoCompatApplied: true,
+  };
+  for (const [keyId, applied, changed, expected] of [
+    ["verified", true, [], true],
+    [null, true, [], true],
+    ["another-key", true, [], false],
+    ["verified", false, [], false],
+    ["verified", true, ["endpoint"], false],
+  ] as const) {
+    const { render } = fixture([{ ...result, changed: [...changed], autoCompatApplied: applied }], keyId);
+    render();
+    await flush();
+    assert.equal(render().some((node) => node.props.children === "已自动开启兼容"), expected);
+  }
+});
+
+test("取消后可立即重试，旧验证的事件和返回不会覆盖新验证", async () => {
+  const f = fixture();
+  const { render, click, start, requests, cleanups } = f;
   await start();
   click("取消验证");
   await start();
   assert.equal(requests.length, 2);
+  const listener = f.listener;
   assert.ok(listener);
   listener({ payload: { run: 1, phase: "slow", mode: "native", elapsedMs: 60_000 } });
   listener({ payload: { run: 2, phase: "started", mode: "native" } });
@@ -93,6 +128,6 @@ test("取消后可立即重试，旧验证的事件和返回不会覆盖新验�
   assert.ok(render().some((node) => node.type === "pre" && node.props.children === "fixture failure"));
   cleanups.forEach((cleanup) => cleanup());
   await flush();
-  assert.equal(listener, undefined);
-  assert.equal(cancellations, 1);
+  assert.equal(f.listener, undefined);
+  assert.equal(f.cancellations, 1);
 });

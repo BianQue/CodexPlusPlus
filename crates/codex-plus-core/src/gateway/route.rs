@@ -74,6 +74,7 @@ pub struct RoutePlan {
     pub disable_on_auth_error: bool,
     /// 父子往返验证的探针请求：钉在一家一个模型上，按这个模式验证（见 [`super::roundtrip`]）。
     pub probe: Option<super::roundtrip::ProbeRoute>,
+    pub auto_subagent_compat: bool,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -2205,6 +2206,7 @@ fn resolve_plan_with(
         waiting: waiting_candidates,
         disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
         probe: None,
+        auto_subagent_compat: gateway.auto_subagent_compat && *agent == ToolId::Codex,
     })
 }
 

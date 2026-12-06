@@ -51,7 +51,7 @@ export type RoundtripRecord = {
   details: { attempts: AttemptOutcome[] };
 };
 
-export type RoundtripLookup = { record: RoundtripRecord; changed: FingerprintPart[] };
+export type RoundtripLookup = { record: RoundtripRecord; changed: FingerprintPart[]; autoCompatApplied?: boolean };
 
 /** `multi-agent-roundtrip-progress` 事件。`run` 是后端给这次验证的序号。 */
 export type RoundtripProgress = { run: number } & (

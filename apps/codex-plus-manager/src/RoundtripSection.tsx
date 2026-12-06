@@ -110,17 +110,22 @@ export function RoundtripSection({ providerId, model, keyId, disabled }: {
   const history = stored?.record.providerId === providerId && stored.record.model === model ? stored : null;
   const checkedAt = history && new Date(history.record.tsMs);
   const stale = history && staleText(history.changed);
+  const autoCompatApplied = history?.autoCompatApplied === true && !stale
+    && history.record.verdict === "pass_rewrite"
+    && (keyId == null || keyId === history.record.fingerprint.keyId);
+  const autoCompatLabel = t("已自动开启兼容");
   const ask = () => dispatch({ type: "ask" });
 
   return (
     <section className="pf-section">
       <h4>{t("父子往返验证")}</h4>
-      <p className="pf-note">{t("通过本地服务运行真正的 Codex CLI，只给建议，不改设置。")}</p>
+      <p className="pf-note">{t("通过本地服务运行 Codex CLI。验证不会修改供应商设置。")}</p>
 
       {state.kind === "idle" && history && checkedAt ? (
         <div className="pt-result" data-state="stored">
           <div className="pt-status">
             <strong>{tf("上次验证：{0}", [t(verdictLabel(history.record.verdict))])}</strong>
+            {autoCompatApplied ? <span className="pt-chip">{autoCompatLabel}</span> : null}
             <time className="pt-chip" dateTime={checkedAt.toISOString()}>{checkedAt.toLocaleString()}</time>
           </div>
           {stale ? <p className="pf-note">{tf(stale.text, [stale.parts.map((part) => t(part)).join(t("、"))])}</p> : null}
@@ -148,7 +153,10 @@ export function RoundtripSection({ providerId, model, keyId, disabled }: {
       {state.kind === "done" ? (
         <div className="pt-result" data-state={state.record.verdict.startsWith("pass_") ? "ok" : state.record.verdict === "native_fail" ? "failed" : "unknown"}>
           <div className="pt-status" role="status"><strong>{t(verdictLabel(state.record.verdict))}</strong></div>
-          <p className="pf-note">{t(verdictRecommendation(state.record.verdict))}</p>
+          <p className="pf-note">
+            {autoCompatApplied && history.record.tsMs === state.record.tsMs
+              ? autoCompatLabel : t(verdictRecommendation(state.record.verdict))}
+          </p>
           <AttemptList attempts={state.record.details.attempts} />
         </div>
       ) : null}

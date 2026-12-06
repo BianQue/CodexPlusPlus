@@ -19,6 +19,7 @@ fn row(ts_ms: u64) -> MultiAgentEvidence {
         parent_thread_id: Some("parent-original".into()),
         multi_agent_version: Some("v2".into()),
         subagent_compat: true,
+        subagent_compat_source: None,
         items: AgentItemCounts::default(),
         actions: AgentItemActions::default(),
         status: Some(200),
