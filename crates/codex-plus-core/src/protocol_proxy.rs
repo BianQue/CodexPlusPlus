@@ -5362,10 +5362,13 @@ async fn open_responses_proxy_request_once(
                 }
             }
             if !success && !compaction_input_rejected(status_code, &probed) {
-                if !strict_aggregate_model {
+                let owner_conflict = crate::gateway::key_pool::is_agent_recovery_owner_conflict(
+                    status_code, &probed,
+                );
+                if !owner_conflict && !strict_aggregate_model {
                     crate::relay_rotation::record_relay_request_failure(&settings);
                 }
-                if has_more_candidates {
+                if !owner_conflict && has_more_candidates {
                     continue;
                 }
                 return Ok(UpstreamProxyResponse {
@@ -5469,6 +5472,15 @@ async fn open_responses_proxy_request_once(
                 && response_includes_upstream_reasoning(&upstream);
         }
 
+        let owner_conflict = if status_code == 409 && (has_more_candidates || auto_retry.is_some()) {
+            let (body, rebuilt) =
+                buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+            upstream = rebuilt;
+            crate::gateway::key_pool::is_agent_recovery_owner_conflict(status_code, &body)
+        } else {
+            false
+        };
+
         // 内置兼容回退也可能重建请求体；最终返回的 trace 绑定最后一次发送。
         request_trace.bind_upstream_model(&upstream_body);
         if let Some(id) = live_request_id {
@@ -5489,7 +5501,8 @@ async fn open_responses_proxy_request_once(
                 "attempt": attempt + 1,
                 "candidateCount": relay_count,
                 "headerTimeoutSeconds": header_timeout.as_secs(),
-                "willFailover": has_more_candidates && !(200..300).contains(&status_code)
+                "willFailover": !owner_conflict && has_more_candidates && !(200..300).contains(&status_code),
+                "hint": if owner_conflict { crate::gateway::key_pool::FailureClass::AgentRecoveryOwnerConflict.hint() } else { None }
             }),
         );
         if exec_adapted && !(200..300).contains(&status_code)
@@ -5497,7 +5510,7 @@ async fn open_responses_proxy_request_once(
         {
             crate::responses_exec_transport::evict(key);
         }
-        if !strict_aggregate_model && (!exec_adapted || !(200..300).contains(&status_code)) {
+        if !owner_conflict && !strict_aggregate_model && (!exec_adapted || !(200..300).contains(&status_code)) {
             crate::relay_rotation::record_relay_request_event(
                 &settings,
                 if (200..300).contains(&status_code) {
@@ -5507,7 +5520,7 @@ async fn open_responses_proxy_request_once(
                 },
             );
         }
-        if !(200..300).contains(&status_code) {
+        if !owner_conflict && !(200..300).contains(&status_code) {
             if has_more_candidates {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "protocol_proxy.upstream_failover",

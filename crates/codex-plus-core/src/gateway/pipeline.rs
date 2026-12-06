@@ -1060,6 +1060,7 @@ fn log_attempt_failure(
             "keyId": candidate.key.key_id,
             "upstreamModel": candidate.upstream_model,
             "class": class.map(FailureClass::label),
+            "hint": class.and_then(FailureClass::hint),
             "error": error.map(crate::protocol_proxy::error_chain),
             "willFailover": will_failover,
         }),

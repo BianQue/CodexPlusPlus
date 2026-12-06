@@ -5263,6 +5263,77 @@ async fn aggregate_proxy_fails_over_to_next_member_in_same_request() {
     );
 }
 
+#[tokio::test]
+async fn aggregate_proxy_returns_agent_owner_conflict_without_failover() {
+    let _lock = settings_path_test_lock();
+    let first = wiremock::MockServer::start().await;
+    let second = wiremock::MockServer::start().await;
+    let conflict = r#"{"error":{"code":"encrypted_agent_recovery_owner_conflict","message":"Do not switch accounts or replay tool results"}}"#;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(409).set_body_raw(conflict, "application/json"),
+        )
+        .mount(&first)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "resp_1", "object": "response"
+        })))
+        .mount(&second)
+        .await;
+    let mut settings = aggregate_proxy_settings(
+        "owner-conflict",
+        format!("{}/v1", first.uri()),
+        format!("{}/v1", second.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+    for relay in settings.relay_profiles.iter_mut().take(2) {
+        relay.relay_mode = RelayMode::PureApi;
+        relay.no_auth = true;
+        relay.api_key.clear();
+    }
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 409);
+    assert_eq!(result.read_body().await.unwrap(), conflict.as_bytes());
+    assert_eq!(first.received_requests().await.unwrap().len(), 1);
+    assert!(second.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_replay_agent_owner_conflict() {
+    let first = wiremock::MockServer::start().await;
+    let conflict = r#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(409).set_body_raw(conflict, "application/json"),
+        )
+        .mount(&first)
+        .await;
+    let mut settings = single_relay_proxy_settings(&format!("{}/v1", first.uri()));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_status_codes = vec![409];
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 409);
+    assert_eq!(result.read_body().await.unwrap(), conflict.as_bytes());
+    assert_eq!(first.received_requests().await.unwrap().len(), 1);
+}
+
 /// 官方登录成员：聚合代理用该账号 OAuth 凭据把请求转发到 chatgpt.com 后端，
 /// 带 OAuth Bearer 与 `chatgpt-account-id`，不能带供应商 API Key。
 #[tokio::test]

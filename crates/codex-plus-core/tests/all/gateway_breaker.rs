@@ -186,6 +186,38 @@ fn status(outcome: &GatewayOutcome) -> Option<u16> {
     }
 }
 
+#[tokio::test]
+async fn owner_conflict_does_not_replay_on_another_gateway_candidate() {
+    let first = wiremock::MockServer::start().await;
+    let second = wiremock::MockServer::start().await;
+    let conflict = r#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(409).set_body_raw(conflict, "application/json"),
+        )
+        .mount(&first)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&second)
+        .await;
+    let plan = plan(&gateway(vec![
+        provider("owner-conflict-first", &format!("{}/v1", first.uri())),
+        provider("owner-conflict-second", &format!("{}/v1", second.uri())),
+    ]));
+    assert_eq!(plan.candidates.len(), 2);
+
+    let outcome = send(&plan).await.unwrap();
+
+    assert_eq!(status(&outcome), Some(409));
+    let GatewayUpstream::Pipeline(mut response) = outcome.upstream else {
+        panic!("缺少上游响应");
+    };
+    assert_eq!(response.read_body().await.unwrap(), conflict.as_bytes());
+    assert_eq!(first.received_requests().await.unwrap().len(), 1);
+    assert!(second.received_requests().await.unwrap().is_empty());
+}
+
 /// 只有一家时：连续 3 次 502 打开熔断，但下一个请求照常发到上游（上游已恢复就成功），
 /// 不再由网关本地回 429（gateway_keys_cooling）。
 #[tokio::test]

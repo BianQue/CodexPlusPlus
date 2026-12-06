@@ -801,7 +801,9 @@ pub async fn decide_retry_for(
     request_path: &str,
     attempt: usize,
 ) -> Option<RetryDecision> {
-    if middlewares.is_empty() {
+    if middlewares.is_empty()
+        || crate::gateway::key_pool::is_agent_recovery_owner_conflict(status, body)
+    {
         return None;
     }
     let text = String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_LIMIT)]).to_string();

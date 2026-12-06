@@ -297,6 +297,7 @@ export default (error, { path }) => {
   if (error.status === 429 && error.attempt < 2) return { kind: "retry", delayMs: error.json?.retryAfterMs ?? 50 };
   if (error.status === 503 && path === "/v1/responses") return { retry: true, delayMs: 999999 };
   if (error.status === 404) return { kind: "fallback", model: " gpt-5-mini " };
+  if (error.status === 409) return { retry: true };
   return null;
 };"#)]);
     let list = manager.enabled_gateway_error_middlewares().unwrap();
@@ -310,6 +311,18 @@ export default (error, { path }) => {
         decide_retry_for(&list, 404, b"", "/v1/responses", 0).await,
         Some(RetryDecision { delay: std::time::Duration::ZERO, model: Some("gpt-5-mini".into()) }),
         "降级：换模型重发"
+    );
+    assert!(decide_retry_for(&list, 409, b"{}", "/v1/responses", 0).await.is_some());
+    assert_eq!(
+        decide_retry_for(
+            &list,
+            409,
+            br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#,
+            "/v1/responses",
+            0,
+        )
+        .await,
+        None,
     );
     assert_eq!(decide_retry_for(&[], 503, b"", "/v1/responses", 0).await, None, "没有中间件时不重试");
 }
