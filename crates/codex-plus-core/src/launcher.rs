@@ -3434,6 +3434,14 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
             ),
         );
+        if crate::gateway::key_pool::is_agent_recovery_owner_conflict(
+            upstream.status_code,
+            &upstream_body,
+        ) {
+            write_http_response(stream, &status, &upstream_content_type, &upstream_body).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
         // 网关池里有好几家：Agent 看到的错误补上是哪一家、哪个模型、什么状态码（#2741）。
         if matches!(opener, ProxyOpener::Gateway(_)) {
             crate::protocol_proxy::annotate_gateway_upstream_error(
