@@ -551,6 +551,18 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
     for item in &input_items {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("message");
         match item_type {
+            "agent_message" | "encrypted_content" => {
+                let parts = crate::xai_responses::agent_message_as_user(item)
+                    .and_then(|message| {
+                        message["content"].as_array().map(|parts| {
+                            parts.iter().filter_map(responses_content_part_to_gemini).collect()
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        vec![json!({ "text": crate::protocol_proxy::ENCRYPTED_AGENT_PLACEHOLDER })]
+                    });
+                push_gemini_turn(&mut contents, "user", parts);
+            }
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 if matches!(role, "system" | "developer") {
@@ -1340,6 +1352,65 @@ mod tests {
             gemini_models_url("https://relay.example.com/google/v1beta/models/gemini-2.5-pro:generateContent"),
             "https://relay.example.com/google/v1beta/models?pageSize=1000"
         );
+    }
+
+    #[test]
+    fn gemini_preserves_confirmed_plaintext_agent_task() {
+        let request = json!({
+            "model": "gemini-3-pro",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "parent prompt"}]},
+                {"type": "agent_message", "author": "/root", "recipient": "/root/a", "content": [
+                    {"type": "input_text", "text": "Message Type: task
+Payload:"},
+                    {"type": "encrypted_content", "encrypted_content": "Return the token F7Q2"}
+                ]}
+            ]
+        });
+        let out = responses_to_gemini_request(request).unwrap();
+        assert_eq!(out["contents"], json!([{"role": "user", "parts": [
+            {"text": "parent prompt"},
+            {"text": "From /root to /root/a
+
+"},
+            {"text": "Message Type: task
+Payload:"},
+            {"text": "Return the token F7Q2"}
+        ]}]));
+    }
+
+    #[test]
+    fn gemini_replaces_unreadable_agent_items_with_context_note() {
+        let opaque = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
+        let request = json!({"input": [
+            {"type": "agent_message", "content": [
+                {"type": "input_text", "text": "Task Payload:"},
+                {"type": "encrypted_content", "encrypted_content": opaque}
+            ]},
+            {"type": "agent_message", "encrypted_content": "sealed", "content": []},
+            {"type": "encrypted_content", "encrypted_content": "sealed"},
+            {"type": "message", "role": "user", "content": "next"}
+        ]});
+        let out = responses_to_gemini_request(request).unwrap();
+        let note = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
+        assert_eq!(out["contents"], json!([{"role": "user", "parts": [
+            {"text": note}, {"text": note}, {"text": note}, {"text": "next"}
+        ]}]));
+    }
+
+    #[test]
+    fn gemini_ordinary_messages_keep_their_roles_and_text() {
+        let request = json!({"input": [
+            {"type": "message", "role": "user", "content": "question"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+            {"type": "message", "role": "user", "content": "follow-up"}
+        ]});
+        let out = responses_to_gemini_request(request).unwrap();
+        assert_eq!(out["contents"], json!([
+            {"role": "user", "parts": [{"text": "question"}]},
+            {"role": "model", "parts": [{"text": "answer"}]},
+            {"role": "user", "parts": [{"text": "follow-up"}]}
+        ]));
     }
 
     #[test]

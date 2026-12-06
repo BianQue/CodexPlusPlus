@@ -3749,7 +3749,7 @@ fn degrade_native_compaction_history(body: &mut Value) -> usize {
 }
 
 /// 加密 agent 消息（#3288）降级成的占位说明，措辞对齐 [`NATIVE_COMPACTION_PLACEHOLDER`]。
-const ENCRYPTED_AGENT_PLACEHOLDER: &str = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
+pub(crate) const ENCRYPTED_AGENT_PLACEHOLDER: &str = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
 
 /// 判断一条消息的 content 是否携带当前协议读不了的加密 agent 内容。
 /// 与 `responses_content_to_chat_content` 的 fail-closed 判定保持一致：
