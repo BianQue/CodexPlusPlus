@@ -1,0 +1,85 @@
+name: Fork CI
+
+# fork 独有的检查：上游的 pr-build 只在推送 main 时触发，而 fork 的 main 是上游镜像，
+# fork 自己的改动都在 fork-integration 上。本文件上游没有，同步时不会冲突。
+on:
+  push:
+    branches: [fork-integration]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-divergence:
+    # fork 不擅自改依赖（AGENTS.md 安全规则）。相对上游镜像 main 的合并基点，
+    # fork 改动的 Cargo.toml / Cargo.lock 必须为空；确有需要时先和用户确认，再改这一步。
+    name: Cargo files match upstream
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with upstream mirror
+        shell: bash
+        run: |
+          git fetch --no-tags origin main
+          base=$(git merge-base HEAD origin/main)
+          changed=$(git diff --name-only "$base" HEAD -- Cargo.lock '*Cargo.toml')
+          if [ -n "$changed" ]; then
+            echo "::error::fork 相对上游 $base 改了依赖文件（若刚同步上游，先确认 fork/main 已快进）："
+            echo "$changed"
+            exit 1
+          fi
+
+  windows-tests:
+    name: Windows tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-windows
+
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --package sherpa-onnx-sys
+
+      - name: Install frontend dependencies
+        working-directory: apps/codex-plus-manager
+        run: npm ci
+
+      - name: Frontend tests
+        working-directory: apps/codex-plus-manager
+        run: npm test
+
+      - name: TypeScript check
+        working-directory: apps/codex-plus-manager
+        run: npm run check
+
+      - name: Core integration tests
+        # fork 的改动集中在 core；全量 workspace 测试留给同步时按 docs/upstream-sync/README.md 跑。
+        timeout-minutes: 60
+        run: cargo test -p codex-plus-core --test all
