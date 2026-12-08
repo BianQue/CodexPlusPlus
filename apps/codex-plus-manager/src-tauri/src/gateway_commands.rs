@@ -147,6 +147,8 @@ pub struct GatewayAgentView {
     pub manual: Option<codex_plus_core::gateway::agents::connect::ManualGuide>,
     /// Claude Code 没接入、正直连共享供应商里的一家时，那一家的 id（Claude 页「直连」标「使用中」）。
     pub direct_pool_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_image_mcp_installed: Option<bool>,
 }
 
 /// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
@@ -513,6 +515,9 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                     &drift_ctx, agent, binding,
                 ),
                 manual,
+                claude_image_mcp_installed: (*agent == ToolId::Claude)
+                    .then(|| codex_plus_core::claude_image_mcp::installed().ok())
+                    .flatten(),
                 direct_pool_provider: (*agent == ToolId::Claude && !enabled)
                     .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx))
                     .flatten(),
@@ -1548,6 +1553,21 @@ pub async fn save_gateway_port(port: u32) -> CommandResult<GatewayPortPayload> {
             gateway_port_payload(),
         ),
     }
+}
+
+#[tauri::command]
+pub fn set_claude_image_mcp(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| {
+        let command = std::env::current_exe().context("无法定位 Codex++ 程序")?;
+        let state_dir = codex_plus_core::paths::default_app_state_dir();
+        codex_plus_core::claude_image_mcp::set_installed(enabled, &command, &state_dir)
+    })();
+    let success = if enabled {
+        "已启用 Claude Code 生图工具。请重启 Claude Code 后使用。"
+    } else {
+        "已移除 Claude Code 生图工具。请重启 Claude Code。"
+    };
+    respond(success, "设置 Claude Code 生图工具失败", result)
 }
 
 /// 某个 Agent 的生图模型：空串是自动，`off` 是关闭，其余是 `<供应商 id>/<模型>`。

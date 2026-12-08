@@ -578,6 +578,7 @@ pub fn run() {
             gateway_commands::save_gateway_provider_windows,
             gateway_commands::save_gateway_provider_metadata,
             gateway_commands::gateway_provider_reasoning,
+            gateway_commands::set_claude_image_mcp,
             gateway_commands::save_gateway_image_model,
             gateway_commands::save_gateway_image_inline,
             tray_panel::tray_panel_action,
