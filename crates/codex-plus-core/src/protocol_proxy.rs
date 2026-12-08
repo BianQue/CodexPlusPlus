@@ -137,6 +137,12 @@ pub fn protocol_proxy_port() -> u16 {
         .unwrap_or(DEFAULT_PROTOCOL_PROXY_PORT)
 }
 
+pub(crate) fn protocol_proxy_port_at(state_dir: &std::path::Path) -> u16 {
+    env_protocol_proxy_port()
+        .or_else(|| read_persisted_protocol_proxy_port(&state_dir.join(PROTOCOL_PROXY_PORT_FILE)))
+        .unwrap_or(DEFAULT_PROTOCOL_PROXY_PORT)
+}
+
 fn env_protocol_proxy_port() -> Option<u16> {
     std::env::var("CODEX_PLUS_PROTOCOL_PROXY_PORT")
         .ok()

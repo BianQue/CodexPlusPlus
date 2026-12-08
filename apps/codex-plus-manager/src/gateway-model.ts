@@ -374,6 +374,7 @@ export type GatewayAgentView = {
   manual?: ManualGuide | null;
   /** Claude Code 没接入、正直连共享供应商里的一家时，那一家的 id。 */
   directPoolProvider?: string | null;
+  claudeImageMcpInstalled?: boolean;
 };
 
 export type ManualWire = "chat" | "responses" | "anthropic" | "gemini";

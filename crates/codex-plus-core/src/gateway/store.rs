@@ -1298,6 +1298,15 @@ impl GatewayStore {
         Self { path: path.into() }
     }
 
+    pub(crate) fn at_state_dir(state_dir: &Path) -> Self {
+        Self::at(state_dir.join(STORE_FILE))
+    }
+
+    /// 只读状态文件，不同步 Codex 供应商引用，也不写回。
+    pub(crate) fn load_config(&self) -> anyhow::Result<GatewaySettings> {
+        parse_store(&self.path).map(|(settings, _)| settings)
+    }
+
     /// 读状态；文件不存在或为空视作全部关闭。
     ///
     /// Codex 直连供应商的引用在这里同步（见 [`crate::gateway::codex_link::sync`]）：有新引用、旧复制品转成引用

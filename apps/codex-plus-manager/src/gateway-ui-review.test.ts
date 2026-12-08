@@ -304,7 +304,9 @@ test("生图模型在 Agent 接入里按 Agent 选；共享供应商按模型改
   assert.match(agents, /"save_gateway_image_model", \{ agent, model: next \}/);
   assert.match(agents, /"save_gateway_image_inline", \{ agent, enabled: !inlineUrls \}/, "生图链接转数据可以按 Agent 关掉");
   assert.match(agents, /\{ value: "off", label: t\("关闭"\)/);
-  assert.match(agents, /agent\.agent === "codex" \? <ImageModelRow/, "目前只有 Codex 会发生图请求");
+  assert.match(agents, /agent\.agent === "codex" \|\| agent\.agent === "claude" \? <ImageModelRow/, "Codex 与 Claude Code 各选自己的生图模型");
+  assert.match(agents, /agent\.agent === "claude" && agent\.claudeImageMcpInstalled !== undefined \? \(/, "只在 Claude Code 显示生图工具开关");
+  assert.match(agents, /"set_claude_image_mcp", \{ enabled: !agent\.claudeImageMcpInstalled \}/);
   assert.doesNotMatch(read("GatewayPage.tsx"), /save_gateway_image_model/, "本地服务设置里不再有全局的生图模型");
   assert.match(read("GatewayProviders.tsx"), /const chatModels = entry\.models\.filter/, "供应商详情里生图模型单独一行");
   const dialog = read("ProviderReasoningDialog.tsx");
