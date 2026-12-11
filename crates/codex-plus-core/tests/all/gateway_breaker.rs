@@ -284,7 +284,7 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
     assert_eq!(chat.received_requests().await.unwrap().len(), 1);
     assert!(not_reached.received_requests().await.unwrap().is_empty());
 
-    // 无 agent 项的普通流量不记录；owner 冲突例外用另一条请求验证。
+    // 无 agent 项的普通流量不记录。
     let quiet = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":{"code":"ordinary_error"}})))
@@ -299,17 +299,15 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
         upstream_path: "/responses", client: None, queue_timeout: Duration::from_secs(5),
     }).await.unwrap();
     assert_eq!(status(&ordinary), Some(400));
-    assert_eq!(status(&send(json!("hello"), "evidence-conflict-without-agent-items", &[]).await.unwrap()), Some(409));
 
-    // 证据在后台写入、不阻塞响应：等到三条预期记录都落盘再断言。
+    // 证据在后台写入、不阻塞响应：等到两条预期记录都落盘再断言。
     let path = codex_plus_core::paths::default_app_state_dir().join("multi-agent-evidence.jsonl");
     let mut lines: Vec<serde_json::Value> = Vec::new();
     for _ in 0..100 {
         let log = std::fs::read_to_string(&path).unwrap_or_default();
         lines = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
         let own = lines.iter().filter(|line| line["requestId"] == request_id).count();
-        let conflict = lines.iter().any(|line| line["requestId"] == "evidence-conflict-without-agent-items");
-        if own >= 2 && conflict {
+        if own >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -331,12 +329,9 @@ async fn multi_agent_evidence_covers_each_attempt_without_replaying_owner_confli
     assert_eq!(own[1]["attempt"], 2);
     assert_eq!(own[1]["status"], 409);
     assert_eq!(own[1]["wire"], "chat");
-    assert_eq!(own[1]["failureClass"], "encrypted_agent_recovery_owner_conflict");
+    assert_eq!(own[1]["failureClass"], "client_error");
     assert_eq!(own[1]["actions"], json!({"rewrittenToUser":1,"placeholders":1,"passedThrough":0,"dropped":0}));
     assert!(!lines.iter().any(|line| line["requestId"] == quiet_id));
-    let conflict = lines.iter().find(|line| line["requestId"] == "evidence-conflict-without-agent-items").unwrap();
-    assert_eq!(conflict["attempt"], 2);
-    assert_eq!(conflict["failureClass"], "encrypted_agent_recovery_owner_conflict");
     let serialized = serde_json::to_string(&own).unwrap();
     for secret in ["plaintext-marker", "opaque-marker", "reasoning-marker", "raw-error-marker", "sk-evidence", "127.0.0.1"] {
         assert!(!serialized.contains(secret));

@@ -899,9 +899,7 @@ impl<'a> EvidenceContext<'a> {
             Err(AttemptError::Fatal(_)) => (None, Some(FailureClass::ClientError.label())),
             Err(AttemptError::Transport(_)) => (None, Some(FailureClass::ServerError.label())),
         };
-        if self.items.total() == 0 && !self.is_subagent && self.probe.is_none()
-            && failure_class != Some(FailureClass::AgentRecoveryOwnerConflict.label())
-        {
+        if self.items.total() == 0 && !self.is_subagent && self.probe.is_none() {
             return None;
         }
         Some(MultiAgentEvidence {
@@ -1339,7 +1337,6 @@ fn log_attempt_failure(
             "keyId": candidate.key.key_id,
             "upstreamModel": candidate.upstream_model,
             "class": class.map(FailureClass::label),
-            "hint": class.and_then(FailureClass::hint),
             "error": error.map(crate::protocol_proxy::error_chain),
             "willFailover": will_failover,
         }),

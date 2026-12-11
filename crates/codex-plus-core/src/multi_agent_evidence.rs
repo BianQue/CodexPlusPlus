@@ -132,8 +132,6 @@ impl MultiAgentEvidence {
         self.probe
             || self.items.total() != 0
             || self.is_subagent
-            || self.failure_class.as_deref()
-                == Some(FailureClass::AgentRecoveryOwnerConflict.label())
     }
     fn sanitize(&mut self) {
         if !matches!(self.agent.as_str(), "codex" | "claude" | "grok")
@@ -170,7 +168,7 @@ impl MultiAgentEvidence {
                     | "server_error"
                     | "failover"
                     | "client_error"
-            ) || class == FailureClass::AgentRecoveryOwnerConflict.label()
+            )
         });
         self.stream_end = self.stream_end.take().filter(|end| {
             matches!(

@@ -70,13 +70,11 @@ pub enum FailureClass {
     Failover,
     /// 请求本身的问题（400/413/422）：换谁都一样，直接返回，避免把所有 Key 都烧一遍。
     ClientError,
-    /// 加密子代理任务绑定原签发方，换候选或重发都不安全。
-    AgentRecoveryOwnerConflict,
 }
 
 impl FailureClass {
     pub fn should_failover(&self) -> bool {
-        !matches!(self, Self::ClientError | Self::AgentRecoveryOwnerConflict)
+        !matches!(self, FailureClass::ClientError)
     }
 
     pub fn label(&self) -> &'static str {
@@ -87,27 +85,8 @@ impl FailureClass {
             FailureClass::ServerError => "server_error",
             FailureClass::Failover => "failover",
             FailureClass::ClientError => "client_error",
-            FailureClass::AgentRecoveryOwnerConflict => "encrypted_agent_recovery_owner_conflict",
         }
     }
-
-    pub(crate) fn hint(&self) -> Option<&'static str> {
-        match self {
-            Self::AgentRecoveryOwnerConflict => Some("恢复原供应商/原账号，或新开会话"),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn is_agent_recovery_owner_conflict(status: u16, body: &[u8]) -> bool {
-    status == 409
-        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|error| {
-            error
-                .pointer("/error/code")
-                .or_else(|| error.get("code"))
-                .and_then(serde_json::Value::as_str)
-                == Some(FailureClass::AgentRecoveryOwnerConflict.label())
-        })
 }
 
 /// 识别 Multi-Agent 加密载荷归属冲突（#3509）：上游明确要求不得切换账号或重放，
@@ -163,8 +142,10 @@ pub fn classify_failure(
             reset_after: reset_after_from_body(&text),
         },
         400 | 413 | 422 => FailureClass::ClientError,
-        409 if is_agent_recovery_owner_conflict(status, body) => {
-            FailureClass::AgentRecoveryOwnerConflict
+        409 if text.contains("encrypted_agent_recovery_owner_conflict")
+            || text.contains("encrypted agent items have conflicting compatible owners") =>
+        {
+            FailureClass::ClientError
         }
         408 | 500..=599 => FailureClass::ServerError,
         _ => FailureClass::Failover,
@@ -821,9 +802,7 @@ pub fn record_failure_with_policy(
                 provider.consecutive_errors = 0;
             }
         }
-        FailureClass::Failover
-        | FailureClass::ClientError
-        | FailureClass::AgentRecoveryOwnerConflict => {}
+        FailureClass::Failover | FailureClass::ClientError => {}
     }
     class.should_failover()
 }
@@ -1267,42 +1246,6 @@ mod tests {
             map.insert(*name, HeaderValue::from_str(value).unwrap());
         }
         map
-    }
-
-    #[test]
-    fn only_owner_conflict_409_stops_failover() {
-        let headers = HeaderMap::new();
-        let cases: &[(u16, &[u8], bool)] = &[
-            (
-                409,
-                br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#,
-                false,
-            ),
-            (
-                409,
-                br#"{"code":"encrypted_agent_recovery_owner_conflict"}"#,
-                false,
-            ),
-            (409, br#"{"error":{"code":"conflict"}}"#, true),
-            (
-                409,
-                br#"{"error":{"message":"encrypted_agent_recovery_owner_conflict"}}"#,
-                true,
-            ),
-            (
-                500,
-                br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#,
-                true,
-            ),
-        ];
-        for &(status, body, should_failover) in cases {
-            assert_eq!(
-                classify_failure(status, &headers, body).should_failover(),
-                should_failover,
-                "{status}: {}",
-                String::from_utf8_lossy(body)
-            );
-        }
     }
 
     #[test]
