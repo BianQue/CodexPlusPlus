@@ -22,12 +22,23 @@
     return node;
   }
 
-  /** 取一个拓展项的图标：允许传 SVG 字符串，没给就用默认字形。 */
+  /** 取一个拓展项的图标：允许传校验通过的 SVG 字符串，没给就用默认字形。 */
   function codexPlusExtensionIconMarkup(definition) {
     const icon = definition?.icon;
     if (typeof icon !== "string" || !icon.trim()) return `<span aria-hidden="true">◇</span>`;
-    // 只接受 svg 或文本字形：注入任意 HTML 会让拓展有机会破坏内置 UI 结构。
-    if (/^\s*<svg[\s>]/i.test(icon)) return `<span class="codex-plus-ext-icon" aria-hidden="true">${icon}</span>`;
+    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、事件属性、危险协议及尾部杂物。
+    const safeSvg = typeof isSafeCodexPlusSvgMarkup === "function"
+      ? isSafeCodexPlusSvgMarkup(icon)
+      : (() => {
+        const text = icon.trim();
+        return /^<svg[\s>]/i.test(text)
+          && /<\/svg>$/i.test(text)
+          && text.toLowerCase().indexOf("</svg>") === text.length - 6
+          && !/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)
+          && !/\bon[a-z]+\s*=/i.test(text)
+          && !/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text);
+      })();
+    if (safeSvg) return `<span class="codex-plus-ext-icon" aria-hidden="true">${icon.trim()}</span>`;
     return `<span class="codex-plus-ext-icon" aria-hidden="true">${escapeHtml(icon)}</span>`;
   }
 
@@ -58,6 +69,7 @@
     overlay.className = codexPlusPageClass;
     overlay.dataset.codexPlusPage = "true";
     overlay.dataset.codexPlusExtensionPage = id;
+    markCodexPlusExtensionNode(overlay, definition.scriptKey || id);
     applyCodexPlusTheme(overlay);
     // 必须在写 innerHTML 之前设好缩放，否则内部 calc 会先按 1 算一遍（见内置实现注释）。
     applyCodexPlusZoom(overlay);
@@ -67,7 +79,7 @@
           <div class="codex-plus-modal-title"><span class="codex-plus-backend-indicator" data-codex-backend-indicator="true" data-status="checking"></span><span>${escapeHtml(definition.title || "拓展页面")}</span></div>
         </div>
         <div class="codex-plus-modal-body">
-          <div class="codex-plus-panel" data-codex-plus-panel="extension" data-codex-plus-extension-panel="${id}"></div>
+          <div class="codex-plus-panel" data-codex-plus-panel="extension" data-codex-plus-extension-panel="${escapeHtml(id)}"></div>
         </div>
       </div>
     `;
@@ -81,15 +93,24 @@
     // 注意必须连拓展自己的入口一起排除：拓展入口 id 是动态生成的，不在那三个内置
     // id 里，若只排除内置项，点自己的入口会被当成「点了原生按钮」，页面刚打开就
     // 被这条监听关掉。
+    window.__codexPlusExtensionRailClickCleanup?.();
+    window.__codexPlusExtensionRailClickCleanup = null;
     const rail = document.querySelector(codexPlusRailSelector);
-    rail?.addEventListener("click", (event) => {
-      const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-      if (target?.closest(`#${codexPlusRailNavId}, #${codexPlusRailProviderId}, #${codexPlusRailExtensionsId}, #${codexPlusRailSponsorId}, #${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;
-      if (target?.closest(`[${codexPlusExtensionConstants.extensionAttribute}]`)) return;
-      if (target?.closest("button, a")) closeCodexPlusPageAfterNativeNavigation();
-    }, true);
+    if (rail) {
+      const onRailClick = (event) => {
+        const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+        if (target?.closest(`#${codexPlusRailNavId}, #${codexPlusRailProviderId}, #${codexPlusRailExtensionsId}, #${codexPlusRailSponsorId}, #${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;
+        if (target?.closest(`[${codexPlusExtensionConstants.extensionAttribute}]`)) return;
+        if (target?.closest("button, a")) closeCodexPlusPageAfterNativeNavigation();
+      };
+      rail.addEventListener("click", onRailClick, true);
+      window.__codexPlusExtensionRailClickCleanup = () => rail.removeEventListener("click", onRailClick, true);
+    }
 
-    const panel = overlay.querySelector(`[data-codex-plus-extension-panel="${id}"]`);
+    const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(String(id))
+      : String(id).replace(/["\\]/g, "\\$&");
+    const panel = overlay.querySelector(`[data-codex-plus-extension-panel="${escapedId}"]`);
     if (!panel) return;
     // 拓展的 render 每次打开都重新调用，禁止缓存 DOM——见 91 顶部的生命周期约定。
     const outcome = runCodexPlusExtensionCallback(definition.scriptKey, "page.render", () =>
@@ -145,11 +166,21 @@
         cleanup();
       } catch {}
     }
+    const railCleanup = window.__codexPlusExtensionRailClickCleanup;
+    window.__codexPlusExtensionRailClickCleanup = null;
+    if (typeof railCleanup === "function") {
+      try {
+        railCleanup();
+      } catch {}
+    }
     window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
     window.__codexPlusPageResizeHandler = null;
     window.__codexPlusPageLayoutObserver?.disconnect();
     window.__codexPlusPageLayoutObserver = null;
     window.__codexPlusPageLayoutTargets = null;
+    if (typeof codexPlusActiveSelectMenuClose === "function") codexPlusActiveSelectMenuClose(false);
+    if (typeof closeCodexPlusExtConfigMenu === "function") closeCodexPlusExtConfigMenu(false);
+    if (typeof closeCodexPlusServiceMenu === "function") closeCodexPlusServiceMenu(false);
     // 设置页里画着的拓展分区先收掉，让拓展的清理函数跑（40-backend-settings.js）。
     if (typeof unmountCodexPlusSettingsSections === "function") unmountCodexPlusSettingsSections();
     document.querySelectorAll(`.${codexPlusPageClass}`).forEach((node) => node.remove());
@@ -270,17 +301,15 @@
       if (!hostFooters.has(node.parentElement)) node.remove();
     });
     if (!items.length) return;
-    if (!document.getElementById("codex-plus-composer-actions-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-composer-actions-style";
-      markCodexPlusExtensionNode(style, "builtin-composer-actions");
-      style.textContent = `[data-codex-plus-composer-actions]{display:inline-flex;align-items:center;gap:2px;margin-inline:2px}
+    if (typeof ensureCodexPlusScopedStyle === "function") ensureCodexPlusScopedStyle(
+      "codex-plus-composer-actions-style",
+      `[data-codex-plus-composer-actions]{display:inline-flex;align-items:center;gap:2px;margin-inline:2px}
         .codex-plus-composer-action{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--color-token-text-primary,currentColor);opacity:.9;cursor:pointer;font-size:15px;line-height:1}
-        .codex-plus-composer-action:hover{background:color-mix(in srgb,currentColor 12%,transparent);opacity:1}
-        .codex-plus-composer-action:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-        .codex-plus-composer-action svg{width:16px;height:16px}`;
-      document.head.append(style);
-    }
+        .codex-plus-composer-action:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent));opacity:1}
+        .codex-plus-composer-action:focus-visible{outline:2px solid var(--codex-plus-focus,currentColor);outline-offset:2px}
+        .codex-plus-composer-action svg{width:16px;height:16px}`,
+      "builtin-composer-actions",
+    );
     const renderKey = items.map((item) => `${item.id}|${item.label || ""}|${item.icon || ""}`).join("\n");
     for (const { footer, editor } of hosts) {
       let root = [...footer.children].find((node) => node.hasAttribute?.("data-codex-plus-composer-actions"));
@@ -419,16 +448,14 @@
   function installCodexPlusCommandHandlers() {
     if (codexPlusCommandHandlersInstalled) return;
     codexPlusCommandHandlersInstalled = true;
-    if (!document.getElementById("codex-plus-command-hints-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-command-hints-style";
-      markCodexPlusExtensionNode(style, "builtin-commands");
-      style.textContent = `#codex-plus-command-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px}
+    if (typeof ensureCodexPlusScopedStyle === "function") ensureCodexPlusScopedStyle(
+      "codex-plus-command-hints-style",
+      `#codex-plus-command-hints{position:fixed;z-index:var(--codex-plus-z-hints,2147483645);display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.25));font-size:13px}
         .codex-plus-command-hint{display:flex;gap:10px;align-items:baseline;padding:6px 10px;border:0;border-radius:8px;background:transparent;color:inherit;text-align:left;cursor:pointer}
-        .codex-plus-command-hint:hover,.codex-plus-command-hint:focus-visible{background:color-mix(in srgb,currentColor 10%,transparent)}
-        .codex-plus-command-hint span{opacity:.65}`;
-      document.head.append(style);
-    }
+        .codex-plus-command-hint:hover,.codex-plus-command-hint:focus-visible{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 10%,transparent))}
+        .codex-plus-command-hint span{opacity:.65}`,
+      "builtin-commands",
+    );
     const onKeyDown = (event) => {
       if (event.isComposing) return;
       const editor = codexPlusComposerEditorFrom(event.target);
@@ -479,11 +506,12 @@
       if (prefix && codexPlusRegistry.commands.size) showCodexPlusCommandHints(editor, prefix[1]);
       else hideCodexPlusCommandHints();
     };
+    window.removeEventListener("keydown", window.__codexPlusCommandKeyHandler, true);
     document.removeEventListener("keydown", window.__codexPlusCommandKeyHandler, true);
     document.removeEventListener("input", window.__codexPlusCommandInputHandler, true);
     window.__codexPlusCommandKeyHandler = onKeyDown;
     window.__codexPlusCommandInputHandler = onInput;
-    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("input", onInput, true);
   }
 
@@ -506,7 +534,7 @@
       let control;
       if (typeof item.onChange === "function") {
         const enabled = typeof item.toggleValue === "function" ? item.toggleValue() === true : false;
-        control = `<button type="button" class="codex-plus-toggle" data-codex-plus-ext-setting="${escapeHtml(item.id)}" data-enabled="${String(enabled)}" aria-pressed="${String(enabled)}"><span></span></button>`;
+        control = `<button type="button" class="codex-plus-toggle" data-codex-plus-ext-setting="${escapeHtml(item.id)}" data-enabled="${String(enabled)}" role="switch" aria-checked="${String(enabled)}" aria-label="${title}"><span></span></button>`;
       } else {
         control = `<button type="button" class="codex-plus-action-button" data-codex-plus-ext-action="${escapeHtml(item.id)}">${escapeHtml(item.buttonLabel || "打开")}</button>`;
       }
@@ -541,7 +569,7 @@
       if (!item) return true;
       const next = toggle.getAttribute("data-enabled") !== "true";
       toggle.setAttribute("data-enabled", String(next));
-      toggle.setAttribute("aria-pressed", String(next));
+      toggle.setAttribute("aria-checked", String(next));
       runCodexPlusExtensionCallback(item.scriptKey, "menuItem.onChange", () => item.onChange(next));
       return true;
     }

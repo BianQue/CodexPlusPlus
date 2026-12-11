@@ -136,9 +136,17 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     </td>
     <td><a href="https://www.deepsiderapi.com/?utm_source=codexplus"><strong>DeepSider API</strong></a><br>感谢 DeepSider API 赞助本项目！一站式接入 GPT、Claude、Gemini、DeepSeek 等全球主流模型 API。采用大厂官方渠道，非号池、非逆向。调用价格低至官方定价 2.9 折。支持实时用量监控，消费透明、用量清晰，助你以更低成本轻松调用 AI。欢迎<a href="https://www.deepsiderapi.com/?utm_source=codexplus">注册使用</a>。</td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://www.mxouai.com/register?aff=UMWL33UGJEG7">
+        <img src="docs/images/sponsor-mxouai.png" alt="1元中转" width="96">
+      </a>
+    </td>
+    <td><a href="https://www.mxouai.com/register?aff=UMWL33UGJEG7"><strong>1元中转</strong></a><br>感谢 1元中转 赞助本项目！1元中转专注低价 GPT API 中转，模型保真可查。7x24小时高可用，适合日常写代码、反复调试，也适合需要持续调用 GPT 的线上应用。欢迎<a href="https://www.mxouai.com/register?aff=UMWL33UGJEG7">注册使用</a>。</td>
+  </tr>
 </table>
 
-想支持项目或展示品牌？[联系维护者](mailto:1727532@qq.com)。
+想支持项目或展示品牌？[联系维护者](mailto:sponsor@codexpp.cc)。
 
 ## 功能一览
 
@@ -471,7 +479,15 @@ API Key 只保存在本机，界面里只显示打码后的样子；提交反馈
 <details>
   <summary><strong>增强功能可以关闭吗？官方应用更新后还能用吗？</strong></summary>
 
-可以分别关闭，也可以关闭「启用内置拓展」总开关。Codex++ 依赖官方桌面应用的页面结构、CDP 和本地数据格式；官方应用更新后，部分功能可能需要跟随适配。修改供应商配置或会话数据前，请保留备份。
+可以分别关闭，也可以关闭「启用内置拓展」总开关。只用「第三方模型 + 启动管理」、长期关着增强是受支持的用法：
+
+- **照常可用**：供应商与模型目录（写进 `config.toml` 的 `model_catalog_json`，官方 Codex 启动时自己读）、协议转换与本地服务、官方登录 + 第三方模型、MCP 与 Skills、用量统计、多开与启动管理。需要本地代理的供应商，Codex++ 仍会在启动时拉起本地代理，但不往 Codex 页面里注入任何脚本。
+- **会少的**：Codex 窗口里的界面增强，例如模型选择器热刷新与按供应商分组、悬停删除会话、导出 Markdown、容量错误自动重试、Codex 里的「Codex++」设置页和拓展、桌宠等。关着增强时，在 Codex++ 里增删模型后要重启一次 Codex，模型列表才会更新。
+- **从开始菜单 / 程序坞直接打开官方 Codex 也能用**：聚合模式下只要 Codex++ 在运行（本地服务在监听）即可；直连且不需要本地代理的供应商，退出 Codex++ 也不受影响。
+
+开着增强觉得卡，可以先关掉占用页面最多的几项：Dream Skin 主题、桌宠等内置拓展、自己装的用户脚本，再看是否改善。
+
+Codex++ 依赖官方桌面应用的页面结构、CDP 和本地数据格式；官方应用更新后，部分功能可能需要跟随适配。修改供应商配置或会话数据前，请保留备份。
 
 </details>
 

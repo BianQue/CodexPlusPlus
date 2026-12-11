@@ -128,9 +128,12 @@ var codexPlusProviderEditing = (() => {
 
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
-    return zh;
+    const translate = globalThis.__codexPlusTranslateText;
+    return typeof translate === "function" ? translate(zh) : zh;
   }
   function tf(key, args) {
+    const translateTemplate = globalThis.__codexPlusTranslateTemplate;
+    if (typeof translateTemplate === "function") return translateTemplate(key, args);
     return String(key).replace(/\{(\d+)\}/g, (match, index) => {
       const value = args[Number(index)];
       return value === void 0 || value === null ? match : String(value);
@@ -1166,7 +1169,12 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -1475,6 +1483,17 @@ ${key} = ${value}`]);
       aggregate?.autoReviewRelayId,
       new Set(members.map((member) => member.profileId))
     );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1482,7 +1501,12 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1632,7 +1656,12 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }
@@ -1749,6 +1778,7 @@ ${key} = ${value}`]);
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
+    allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -1785,8 +1815,10 @@ ${key} = ${value}`]);
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
+    groupOwner: () => groupOwner,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
+    groupsForAgent: () => groupsForAgent,
     imageModelLabel: () => imageModelLabel,
     importCandidates: () => importCandidates,
     isDirectProxy: () => isDirectProxy,
@@ -1811,6 +1843,8 @@ ${key} = ${value}`]);
     parseKeyLimit: () => parseKeyLimit,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
+    payloadForAgent: () => payloadForAgent,
+    payloadForGroupEditor: () => payloadForGroupEditor,
     pendingImportCount: () => pendingImportCount,
     pendingImports: () => pendingImports,
     pickerSections: () => pickerSections,
@@ -1846,6 +1880,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
@@ -2337,6 +2372,40 @@ ${count + 1}`;
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function groupOwner(agent) {
+    return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+  }
+  function groupsForAgent(payload, agent) {
+    const owner = groupOwner(agent);
+    return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+  }
+  var agentPayloads = /* @__PURE__ */ new WeakMap();
+  function payloadForAgent(payload, agent) {
+    if (!payload) return payload;
+    const groups = groupsForAgent(payload, agent);
+    if (groups === payload.groups) return payload;
+    let cache2 = agentPayloads.get(payload);
+    if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
+    let scoped = cache2.get(agent);
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    return scoped;
+  }
+  function allGroups(payload) {
+    const seen = /* @__PURE__ */ new Set();
+    const groups = [];
+    for (const group of [...payload?.groups ?? [], ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      groups.push(group);
+    }
+    return groups;
+  }
+  function payloadForGroupEditor(payload, agent) {
+    const scoped = payloadForAgent(payload, agent);
+    if (!scoped) return scoped;
+    const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
   }
@@ -2516,7 +2585,8 @@ ${count + 1}`;
   }
   function groupDisplayName(payload, model) {
     const key = model.trim().toLowerCase();
-    return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    return found(payload?.groups ?? []) ?? found(allGroups(payload));
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2799,7 +2869,7 @@ ${count + 1}`;
     const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
     const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
     if (record.groupId) {
-      const group = payload?.groups.find((item) => item.id === record.groupId);
+      const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId) ?? allGroups(payload).find((item) => item.id === record.groupId);
       lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
       if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
     } else {
@@ -2932,7 +3002,7 @@ ${count + 1}`;
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
       section,
-      apiKeyUrl: preset.apiKeyUrl
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
   function gatewayPresets(sponsors = []) {
@@ -3086,7 +3156,8 @@ ${count + 1}`;
     }
   }
   function formatMoney(amount, currency) {
-    return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+    const formatted = Number.isFinite(amount) ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : amount.toFixed(2);
+    return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
@@ -3640,10 +3711,23 @@ ${count + 1}`;
   function upstreamUrl(profile) {
     return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
   }
+  function isLoopbackBaseUrl(raw) {
+    const text = raw.trim();
+    if (!text) return false;
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost");
+    } catch {
+      return false;
+    }
+  }
   function relayBillingProbeEligible(profile) {
     if (profile.relayMode === "aggregate" || profile.noAuth) return false;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+    const url = upstreamUrl(profile);
+    if (!url || isLoopbackBaseUrl(url)) return false;
+    return Boolean(activeApiKey(profile));
   }
   function fingerprint(text) {
     let hash = 2166136261;
@@ -3658,7 +3742,7 @@ ${count + 1}`;
 ${activeApiKey(profile)}`)}`;
   }
   function relayBillingGatewayCacheKey(entry) {
-    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
     const url = entry.baseUrl.trim().replace(/\/+$/, "");
     const access = entry.newapiAccess ? `
 ${entry.newapiAccess.masked}

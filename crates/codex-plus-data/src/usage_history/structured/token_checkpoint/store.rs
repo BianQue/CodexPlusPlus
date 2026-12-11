@@ -1,18 +1,23 @@
 use super::{Checkpoint, FileState, Observation, UsageEvent};
+use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::path::Path;
 use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn checked_version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        matches!(version, 0 | 1 | 2),
+        matches!(version, 0..=4),
         "unsupported Token snapshot version {version}"
     );
     if version == 0 {
@@ -121,6 +126,22 @@ impl Store {
                  PRAGMA user_version = 2;",
             )?;
         }
+        if version < 4 {
+            // 将原生终态的类型持久化，范围查询无需反复解析载荷。
+            tx.execute_batch(
+                "ALTER TABLE token_observations ADD COLUMN is_terminal INTEGER NOT NULL DEFAULT 0
+                    CHECK (is_terminal IN (0, 1));",
+            )?;
+            if version == 3 {
+                tx.execute(
+                    "UPDATE token_observations SET is_terminal = 1
+                     WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text'",
+                    [],
+                )?;
+            }
+            // 旧读取器无法识别独立终态，不能把新观察当作累计记录读取。
+            tx.pragma_update(None, "user_version", 4)?;
+        }
         tx.commit()?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self { db })
@@ -200,10 +221,10 @@ impl Store {
                     source_id, revision, position, session_id, event_id, original_id, payload,
                     day, model, provider, provider_source, role, input_tokens, cached_input_tokens,
                     output_tokens, total_tokens, reasoning_output_tokens, cached_known,
-                    count_uncertain, count_incomplete, count_pending, rollout_ordinal
+                    count_uncertain, count_incomplete, count_pending, rollout_ordinal, is_terminal
                  )
                  SELECT ?1, ?2, ?3, id, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+                    ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
                  FROM token_sessions WHERE session = ?4",
             )?;
             // 观察按原文件位置追加，旧日志即使没有 ordinal 也能区分两条同 ID 的记录。
@@ -235,6 +256,7 @@ impl Store {
                     event.count_incomplete,
                     event.count_pending,
                     event.rollout_position.map(|position| position.0),
+                    event.terminal_response.is_some(),
                 ])?;
             }
         }
@@ -259,19 +281,82 @@ impl Store {
         .transpose()
     }
 
-    #[cfg(test)]
-    pub(super) fn observations(&self, source: &[u8]) -> Result<Vec<UsageEvent>> {
-        self.read_observations(source, None)
+    pub(super) fn source_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.db.prepare("SELECT source FROM token_sources")?;
+        let mut rows = stmt.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            // 非 UTF-8 路径仍按普通扫描读取，不改变已经存储的键格式。
+            if let Ok(path) = std::str::from_utf8(row.get_ref(0)?.as_blob()?) {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        Ok(paths)
     }
 
-    fn read_observations(&self, source: &[u8], from: Option<&str>) -> Result<Vec<UsageEvent>> {
+    pub(super) fn relocate_source(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        expected_revision: i64,
+    ) -> Result<i64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = tx.query_row(
+            "UPDATE token_revision SET revision = revision + 1 RETURNING revision",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        ensure!(
+            tx.execute(
+                "UPDATE token_sources SET source = ?1, revision = ?2
+                 WHERE source = ?3 AND revision = ?4",
+                params![
+                    new.as_os_str().as_encoded_bytes(),
+                    revision,
+                    old.as_os_str().as_encoded_bytes(),
+                    expected_revision
+                ],
+            )? == 1,
+            "Token source changed before relocation"
+        );
+        tx.commit()?;
+        Ok(revision)
+    }
+
+    #[cfg(test)]
+    pub(super) fn observations(&self, source: &[u8]) -> Result<Vec<UsageEvent>> {
+        self.read_observations(source, None, None)
+    }
+
+    fn read_observations(
+        &self,
+        source: &[u8],
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<UsageEvent>> {
+        let before = from
+            .and_then(|day| day.pred_opt())
+            .map(|day| day.to_string());
+        let after = to.and_then(|day| day.succ_opt()).map(|day| day.to_string());
         let mut stmt = self.db.prepare(
             "SELECT o.event_id, s.session, o.payload, o.original_id, o.position FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
              JOIN token_sessions s ON s.id = o.session_id
-             WHERE t.source = ?1 AND (?2 IS NULL OR o.day >= ?2) ORDER BY o.position",
+             WHERE t.source = ?1 AND (?4 IS NULL OR o.day >= ?4)
+                 AND (?5 IS NULL OR o.day <= ?5)
+                 AND (((?2 IS NULL OR o.day >= ?2) AND (?3 IS NULL OR o.day <= ?3))
+                    OR o.is_terminal = 1)
+             ORDER BY o.position",
         )?;
-        let mut rows = stmt.query(params![source, from])?;
+        let mut rows = stmt.query(params![
+            source,
+            from.map(|day| day.to_string()),
+            to.map(|day| day.to_string()),
+            before,
+            after
+        ])?;
         let mut observations = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_blob()?.try_into()?;
@@ -285,25 +370,39 @@ impl Store {
     pub(super) fn projection_source(
         &self,
         source: &[u8],
-        cutoff: NaiveDate,
+        days: (NaiveDate, Option<NaiveDate>),
         remaining_events: usize,
+        remaining_terminal_receipts: usize,
     ) -> Result<Option<(i64, FileState)>> {
         let read = self.db.unchecked_transaction()?;
         let Some((revision, mut state)) = self.checkpoint(source)? else {
             return Ok(None);
         };
-        let day = cutoff.to_string();
-        let count: usize = self.db.query_row(
-            "SELECT COUNT(*) FROM token_observations o
+        let day = days.0.to_string();
+        let to = days.1.map(|day| day.to_string());
+        // 两分钟配对窗口可跨本地零点；相邻日期的回执仅作证明，不计入查询日。
+        let before = days.0.pred_opt().map(|day| day.to_string());
+        let after = days
+            .1
+            .and_then(|day| day.succ_opt())
+            .map(|day| day.to_string());
+        let (count, receipts): (usize, usize) = self.db.query_row(
+            "SELECT COUNT(*) - COALESCE(SUM(o.is_terminal), 0),
+                    COALESCE(SUM(o.is_terminal), 0)
+             FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
-             WHERE t.source = ?1 AND o.day >= ?2",
-            params![source, day],
-            |row| row.get(0),
+             WHERE t.source = ?1 AND (?4 IS NULL OR o.day >= ?4)
+                 AND (?5 IS NULL OR o.day <= ?5)
+                 AND ((o.day >= ?2 AND (?3 IS NULL OR o.day <= ?3))
+                    OR o.is_terminal = 1)",
+            params![source, day, to, before, after],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if count > remaining_events {
+        if count > remaining_events || receipts > remaining_terminal_receipts {
             return Ok(None);
         }
-        state.events = self.read_observations(source, Some(&day))?;
+        state.events = self.read_observations(source, Some(days.0), days.1)?;
+        state.terminal_receipt_count = receipts;
         // 逐日跨越保留边界时，持久观察的旧累计水位仍参与分段前缀解析。
         let expired: Option<Vec<u8>> = self
             .db
@@ -311,6 +410,7 @@ impl Store {
                 "SELECT o.payload FROM token_observations o
                  JOIN token_sources t ON t.id = o.source_id
                  WHERE t.source = ?1 AND o.day < ?2 AND o.rollout_ordinal IS NOT NULL
+                 AND o.is_terminal = 0
                  ORDER BY o.rollout_ordinal DESC, o.position DESC LIMIT 1",
                 params![source, day],
                 |row| row.get(0),
@@ -328,5 +428,113 @@ impl Store {
         }
         read.commit()?;
         Ok(Some((revision, state)))
+    }
+
+    pub(super) fn retained_archives(
+        &self,
+        home: &Path,
+        present: &HashSet<PathBuf>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<(BTreeSet<PathBuf>, usize)> {
+        let root = home.join("archived_sessions");
+        let prefix = root.join("_");
+        let prefix = prefix
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_suffix(b"_")
+            .unwrap();
+        let mut statement = self.db.prepare(
+            "SELECT source FROM token_sources
+             WHERE substr(source, 1, ?1) = ?2 AND id IN (
+                 SELECT source_id FROM token_observations WHERE day >= ?3 AND day <= ?4
+             )",
+        )?;
+        let mut rows = statement.query(params![
+            prefix.len(),
+            prefix,
+            from.to_string(),
+            to.to_string()
+        ])?;
+        let mut result = BTreeSet::new();
+        let mut unavailable = 0;
+        let active_ids = present
+            .iter()
+            .filter_map(|path| rollout_id(path))
+            .collect::<HashSet<_>>();
+        let mut catalogs = None;
+        while let Some(row) = rows.next()? {
+            let source = row.get_ref(0)?.as_blob()?;
+            let Ok(filename) = std::str::from_utf8(&source[prefix.len()..]) else {
+                continue;
+            };
+            let path = root.join(filename);
+            if path.parent() != Some(&root) || path.as_os_str().as_encoded_bytes() != source {
+                continue;
+            }
+            let Some(id) = rollout_id(&path).filter(|id| !active_ids.contains(id)) else {
+                continue;
+            };
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => continue,
+            }
+            if catalogs.is_none() {
+                let mut databases = Vec::new();
+                for db_path in codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home)
+                {
+                    if !db_path.try_exists()? {
+                        continue;
+                    }
+                    let db =
+                        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    db.busy_timeout(BUSY_TIMEOUT)?;
+                    if db
+                        .prepare(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'",
+                        )?
+                        .exists([])?
+                    {
+                        databases.push(db);
+                    }
+                }
+                catalogs = Some(databases);
+            }
+            // 原生目录仍明确登记同一归档时才使用已提交的观察；删除或任何已发现的副本优先。
+            // 按原生目录优先顺序识别线程，已移回的线程不能被旧目录中的归档记录覆盖。
+            let mut recorded: Option<String> = None;
+            let id = id.to_string();
+            for db in catalogs.as_ref().unwrap() {
+                let mut lookup = db.prepare_cached(
+                    "SELECT CASE WHEN archived = 1 THEN rollout_path END FROM threads WHERE id = ?1",
+                )?;
+                if let Some(archived_path) = lookup.query_row([&id], |r| r.get(0)).optional()? {
+                    recorded = archived_path;
+                    break;
+                }
+            }
+            if recorded
+                .as_deref()
+                .and_then(|name| Path::new(name).file_name())
+                == path.file_name()
+            {
+                if self.checkpoint(source)?.is_some_and(|(_, state)| {
+                    state.stamp.is_some()
+                        && !state.session.is_empty()
+                        && !state.resume_pending
+                        && !state.skipping
+                        && !state.invalid_counts
+                        && !state.identity_conflict
+                        && !state.rollout_out_of_order
+                        && state.issues == 0
+                }) {
+                    result.insert(path);
+                } else {
+                    unavailable += 1;
+                }
+            }
+        }
+        Ok((result, unavailable))
     }
 }

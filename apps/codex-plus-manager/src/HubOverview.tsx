@@ -14,6 +14,7 @@ import {
   type GatewayPayload,
   type RouteRecordView,
   type UsageSummary,
+  allGroups,
 } from "./gateway-model";
 import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";
@@ -21,12 +22,12 @@ import { gatewayJump, publishGatewayPayload, useGatewayPayload, useGatewayState 
 // 今日用量与 Agent 图标在 hub-shared.tsx：常驻的页面也要用，不必为它们加载整个网关总览。
 import { AgentGlyph, useTodayUsage } from "./hub-shared";
 import { AgentConnectDialog } from "./GatewayAgents";
-import { busyLinks, liveFlowRoutes, flowRoutePosition, flowAgent, pulseHops, type FlowEntry, type LiveFlowRoute } from "./request-flow-model";
+import { agentLinkKey, busyLinks, liveFlowRoutes, flowRoutePosition, flowAgent, providerLinkKey, pulseHops, type FlowEntry, type LiveFlowRoute } from "./request-flow-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
 import { ProviderAdder } from "./GatewayProviders";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
-import { CxCard, CxEmpty, CxSection, CxStats } from "./cx-layout";
+import { CxCard, CxEmpty, CxLoading, CxSection, CxStats } from "./cx-layout";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -55,7 +56,8 @@ export function HubOverview({
     () => (usage ? new Map(usage.byProvider.map((group) => [group.key, group.calls])) : null),
     [usage],
   );
-  const agents = hubAgents(payload, codex);
+  // 侧栏「显示的 Agent」已经不包含 Grok：总览里只在已接入本地服务时展示它，未接入时不再占一行灰项。
+  const agents = hubAgents(payload, codex).filter((agent) => agent.id !== "grok" || agent.enabled);
   const providers = hubProviders(payload, callsByProvider);
   // 连线的「活跃」改由真实请求决定：有请求在进行的连线流动，每条请求一颗来回的光点。
   const links = hubLinks(agents, providers).map((link) => (link.tone === "live" ? { ...link, tone: "idle" as const } : link));
@@ -111,7 +113,7 @@ export function HubOverview({
           <div className="hub-col">
             <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
             {agents.map((agent) => (
-              <AgentNode agent={agent} key={agent.id} onOpen={() => openAgent(agent.id)} />
+              <AgentNode agent={agent} busy={flow.busy.has(agentLinkKey(agent.id))} key={agent.id} onOpen={() => openAgent(agent.id)} />
             ))}
             <button className="hub-node hub-node-ghost" onClick={() => setAdding("agent")} type="button">
               <Plus aria-hidden="true" className="h-4 w-4" />
@@ -119,7 +121,7 @@ export function HubOverview({
             </button>
           </div>
 
-          <div className="hub-core" data-node="hub" data-running={payload?.helperRunning ?? false}>
+          <div className="hub-core" data-busy={flow.busy.size > 0 || undefined} data-node="hub" data-running={payload?.helperRunning ?? false}>
             <div className="hub-core-head">
               <img alt="" src={APP_LOGO_URL} />
               <span>
@@ -141,11 +143,11 @@ export function HubOverview({
                 t("按模型名路由"),
                 t("协议互转"),
                 payload?.gateway.keyPolicy.mode === "roundRobin" ? t("逐请求轮换 Key") : t("会话粘性 Key"),
-                ...(payload?.groups.length ? [tf("{0} 个模型组", [payload.groups.length])] : []),
+                ...(allGroups(payload).length ? [tf("{0} 个模型组", [allGroups(payload).length])] : []),
               ].join(" · ")}
             </p>
             <dl>
-              <div><dt>{t("请求")}</dt><dd>{totals.requests}</dd></div>
+              <div title={t("本次启动后经过本地服务的近期请求数")}><dt>{t("近期请求")}</dt><dd>{totals.requests}</dd></div>
               <div><dt>{t("换上游")}</dt><dd data-tone={totals.rerouted ? "warn" : undefined}>{totals.rerouted}</dd></div>
               <div><dt>{t("冷却 Key")}</dt><dd data-tone={totals.coolingKeys ? "warn" : undefined}>{totals.coolingKeys}</dd></div>
               <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>
@@ -164,8 +166,9 @@ export function HubOverview({
             ) : null}
             {providers.map((provider) => {
               const entry = payload?.pool.find((item) => item.id === provider.id);
+              const providerBusy = flow.busy.has(providerLinkKey(provider.id)) || provider.status.state === "busy";
               return (
-              <button className="hub-node" data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => openProvider(provider.id)} title={provider.name} type="button">
+              <button className="hub-node" data-busy={providerBusy || undefined} data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => openProvider(provider.id)} title={provider.name} type="button">
                 <i className="flow-provider-mark" aria-hidden="true" />
                 <Avatar baseUrl={provider.baseUrl} name={provider.name} size="sm" />
                 <span className="hub-node-text">
@@ -201,7 +204,7 @@ export function HubOverview({
       >
         <CxCard>
           {!requestFlow.loaded ? (
-            <CxEmpty title={t("读取中…")} />
+            <CxLoading rows={3} />
           ) : feed.length === 0 ? (
             <CxEmpty title={t("还没有请求经过本地服务")} detail={t("在已接入的 Agent 里发一条消息试试。")} />
           ) : (
@@ -228,14 +231,14 @@ export function HubOverview({
 }
 
 /** 左列一个 Agent：名字和当前模型同排，一行一个，省出纵向空间多放几个。 */
-function AgentNode({ agent, onOpen }: { agent: ReturnType<typeof hubAgents>[number]; onOpen: () => void }) {
+function AgentNode({ agent, busy = false, onOpen }: { agent: ReturnType<typeof hubAgents>[number]; busy?: boolean; onOpen: () => void }) {
   const detail = agent.direct
     ? (agent.detail ? tf("直连 · {0}", [agent.detail]) : t("直连模式"))
     : !agent.enabled ? t("未接入本地服务")
       : agent.manualModels !== undefined ? tf("手动接入 · {0} 个模型", [agent.manualModels])
         : agent.detail || t("已接入");
   return (
-    <button className="hub-node" data-node={`agent:${agent.id}`} data-off={!agent.enabled && !agent.direct} onClick={onOpen} title={`${agent.name} · ${detail}`} type="button">
+    <button className="hub-node" data-busy={busy || undefined} data-node={`agent:${agent.id}`} data-off={!agent.enabled && !agent.direct} onClick={onOpen} title={`${agent.name} · ${detail}`} type="button">
       <span className="hub-node-icon"><AgentGlyph agent={agent.id} /></span>
       <span className="hub-node-text">
         <strong>

@@ -4,7 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
+import { Eye, EyeOff, Globe, ImageIcon, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -13,6 +13,10 @@ import { TopbarActions } from "./TopbarActions";
 import { AgentGlyph } from "./hub-shared";
 import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { filterVisibleMcpAgents } from "./sidebar-agents";
+import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
+import { IMAGE_SERVER_ID, imageBodies, imageMcpAgents, isImageRow, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
+import { Switch } from "./gateway-ui";
+import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -49,9 +53,13 @@ export function PageHeader({ actions }: { icon?: ReactNode; title?: string; acti
 export function Menu({ label = t("更多操作"), children }: { label?: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const pendingFocusRef = useRef<"first" | "last" | null>(null);
   // 菜单挂到 body 上、按按钮位置定位：放在 overflow: hidden 的卡片里（供应商行、连接方式）也不会被裁掉。
   const [position, setPosition] = useState<{ top: number; right: number; up: boolean } | null>(null);
+  const getMenuItems = () =>
+    [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)') ?? [])];
   const place = () => {
     const box = ref.current?.getBoundingClientRect();
     if (!box) return;
@@ -64,11 +72,21 @@ export function Menu({ label = t("更多操作"), children }: { label?: string; 
   }, [open]);
   useEffect(() => {
     if (!open) return;
+    const items = getMenuItems();
+    const target = pendingFocusRef.current === "last" ? items.at(-1) : items[0];
+    pendingFocusRef.current = null;
+    target?.focus();
     const close = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (!ref.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
+      const targetNode = e.target as Node;
+      if (!ref.current?.contains(targetNode) && !menuRef.current?.contains(targetNode)) setOpen(false);
     };
-    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
     const reposition = () => place();
     document.addEventListener("mousedown", close); document.addEventListener("keydown", escape);
     window.addEventListener("resize", reposition); document.addEventListener("scroll", reposition, true);
@@ -77,10 +95,36 @@ export function Menu({ label = t("更多操作"), children }: { label?: string; 
       window.removeEventListener("resize", reposition); document.removeEventListener("scroll", reposition, true);
     };
   }, [open]);
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = getMenuItems();
+    if (!items.length) return;
+    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(currentIndex + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(currentIndex - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      setOpen(false);
+    }
+  };
   const menu = open ? (
     <div
       className="mg-menu mg-menu-floating"
-      onClick={() => setOpen(false)}
+      onClick={(event) => {
+        // 仅点击有效菜单项时关闭；点分组标签或禁用项不意外关闭菜单。
+        if ((event.target as HTMLElement | null)?.closest('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)')) {
+          setOpen(false);
+        }
+      }}
+      onKeyDown={handleMenuKeyDown}
       ref={menuRef}
       role="menu"
       style={position ? { position: "fixed", top: position.top, right: position.right, transform: position.up ? "translateY(-100%)" : undefined } : undefined}
@@ -90,7 +134,13 @@ export function Menu({ label = t("更多操作"), children }: { label?: string; 
   ) : null;
   // 单独渲染组件（测试）时没有 document：退回原地渲染。
   const portal = typeof document !== "undefined" && document.body && typeof createPortal === "function";
-  return <div className="mg-menu-wrap" ref={ref}><button type="button" className="mg-icon-button" aria-label={label} aria-expanded={open} aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); setOpen(!open); }}><MoreHorizontal size={17} /></button>{menu && portal ? createPortal(<div className="shell-portal">{menu}</div>, document.body) : menu}</div>;
+  return <div className="mg-menu-wrap" ref={ref}><button ref={triggerRef} type="button" className="mg-icon-button" aria-label={label} aria-expanded={open} aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); pendingFocusRef.current = "first"; setOpen(!open); }} onKeyDown={(event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      pendingFocusRef.current = event.key === "ArrowUp" ? "last" : "first";
+      setOpen(true);
+    }
+  }}><MoreHorizontal size={17} /></button>{menu && portal ? createPortal(<div className="shell-portal">{menu}</div>, document.body) : menu}</div>;
 }
 /** 菜单项；传了 `checked` 就是单选项（例如 Skill 的分组），选中的项右侧打勾。 */
 export function MenuItem({ children, onClick, disabled, danger, checked, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; danger?: boolean; checked?: boolean; title?: string }) {
@@ -101,20 +151,24 @@ export function MenuSeparator() {
   return <div className="mg-menu-sep" role="separator" />;
 }
 /** 默认从右侧滑出；`modal` 改成居中弹窗：`confirm` 是确认框宽度，`form` 是表单宽度，`workspace` 是带侧栏的大弹窗。 */
-export function ManagementDrawer({ title, onClose, children, footer, modal, dismissOnBackdrop = true }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; modal?: "confirm" | "form" | "workspace"; dismissOnBackdrop?: boolean }) {
+export function ManagementDrawer({ title, onClose, children, footer, modal, dismissOnBackdrop = true, closeDisabled = false }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; modal?: "confirm" | "form" | "workspace"; dismissOnBackdrop?: boolean; closeDisabled?: boolean }) {
   const ref = useRef<HTMLElement>(null);
   const closeRef = useRef(onClose); closeRef.current = onClose;
+  const closeDisabledRef = useRef(closeDisabled); closeDisabledRef.current = closeDisabled;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const root = ref.current;
-    root?.querySelector<HTMLElement>("button, input, textarea, select")?.focus();
+    root?.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, a[href]")?.focus();
     const keyboard = (e: KeyboardEvent) => {
       // 多层抽屉只让最上层处理 Escape/Tab，保留下层页面的状态。
       const layers = document.querySelectorAll(".mg-drawer-backdrop");
       if (e.defaultPrevented || layers.item(layers.length - 1) !== root?.parentElement) return;
-      if (e.key === "Escape") { e.preventDefault(); closeRef.current(); }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!closeDisabledRef.current) closeRef.current();
+      }
       if (e.key !== "Tab" || !root) return;
-      const nodes = [...root.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]')];
+      const nodes = [...root.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, a[href], [tabindex="0"]')];
       const first = nodes[0]; const last = nodes.at(-1);
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
@@ -122,7 +176,7 @@ export function ManagementDrawer({ title, onClose, children, footer, modal, dism
     document.addEventListener("keydown", keyboard);
     return () => { document.removeEventListener("keydown", keyboard); previous?.focus({ preventScroll: true }); };
   }, []);
-  return <div className={"mg-drawer-backdrop" + (modal ? " mg-modal-backdrop" : "")} onMouseDown={(e) => { if (dismissOnBackdrop && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (modal ? ` mg-modal mg-modal-${modal}` : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction label={t("关闭窗口")} onClick={onClose}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
+  return <div className={"mg-drawer-backdrop" + (modal ? " mg-modal-backdrop" : "")} onMouseDown={(e) => { if (dismissOnBackdrop && !closeDisabled && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (modal ? ` mg-modal mg-modal-${modal}` : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction disabled={closeDisabled} label={t("关闭窗口")} onClick={onClose}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
 }
 const agentLabel = (agent: McpAgentId) => (agent === "codex" ? "Codex" : agent === "claude" ? "Claude Code" : "Grok");
 /** 行内的一个 Agent 开关胶囊：图标 + 名字，开了是实心。悬停显示它的配置文件位置。 */
@@ -137,17 +191,17 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, showGrok = false }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
-  onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[];
+  onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[]; showGrok?: boolean;
 }) {
   const [query, setQuery] = useState("");
   // 插件配置挪到了「Codex 插件」页的「本机配置」；这一页只管 MCP。
   const kind = "mcp" as const;
   const agents = useMemo<McpAgentId[]>(
-    () => filterVisibleMcpAgents(kind === "mcp" ? MCP_AGENTS : ["codex"], hiddenAgents),
-    [kind, hiddenAgents],
+    () => filterVisibleMcpAgents(kind === "mcp" ? MCP_AGENTS : ["codex"], hiddenAgents, showGrok),
+    [kind, hiddenAgents, showGrok],
   );
   const remoteAgents = useMemo<Array<"claude" | "grok">>(
     () => (["claude", "grok"] as const).filter((agent) => agents.includes(agent)),
@@ -195,12 +249,36 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const visibleCodexEntries = agents.includes("codex")
     ? codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled }))
     : [];
-  const rows = kind === "mcp"
+  const allRows = kind === "mcp"
     ? mergeMcpRows(visibleCodexEntries, {
       claude: agents.includes("claude") ? agentConfigs.claude?.entries : undefined,
       grok: agents.includes("grok") ? agentConfigs.grok?.entries : undefined,
     })
     : mergeMcpRows(visibleCodexEntries, {});
+  // Codex++ 自带的 DeepSeek 工具、生图工具单独成一节（DeepSeek 的 Key 与能力在它自己的抽屉里设置），不混进通用列表。
+  const rows = allRows.filter((row) => !isDeepseekRow(row)).filter((row) => !isImageRow(row));
+  const deepseekRow: McpRow = allRows.find(isDeepseekRow) ?? { id: DEEPSEEK_SERVER_ID, body: "", byAgent: {} };
+  const [deepseek, setDeepseek] = useState<DeepseekToolsStatus | null>(null);
+  const [deepseekOpen, setDeepseekOpen] = useState(false);
+  const deepseekBodiesKey = JSON.stringify(deepseekBodies(deepseekRow));
+  useEffect(() => {
+    let active = true;
+    invoke<DeepseekToolsStatus>("deepseek_tools_request", { action: "status", bodies: JSON.parse(deepseekBodiesKey) })
+      .then((status) => { if (active) setDeepseek(status); })
+      .catch(() => { if (active) setDeepseek(null); });
+    return () => { active = false; };
+  }, [deepseekBodiesKey]);
+  // 生图工具：默认不写进任何 Agent，用户在行里按 Agent 打开。
+  const imageRow: McpRow = allRows.find(isImageRow) ?? { id: IMAGE_SERVER_ID, body: "", byAgent: {} };
+  const [image, setImage] = useState<ImageMcpStatus | null>(null);
+  const imageBodiesKey = JSON.stringify(imageBodies(imageRow));
+  useEffect(() => {
+    let active = true;
+    invoke<ImageMcpStatus>("image_mcp_request", { bodies: JSON.parse(imageBodiesKey) })
+      .then((status) => { if (active) setImage(status); })
+      .catch(() => { if (active) setImage(null); });
+    return () => { active = false; };
+  }, [imageBodiesKey]);
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
@@ -224,12 +302,103 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     if (agent === "codex") return writeAgent("codex", row.id, enabledBody(row.byAgent.codex?.tomlBody ?? row.body, !on));
     return writeAgent(agent, row.id, on ? null : enabledBody(row.body, true));
   });
+  const toggleDeepseek = (agent: McpAgentId) => {
+    if (!deepseek) return;
+    const on = mcpOn(deepseekRow, agent);
+    // 还没有 Key 时先去填 Key：写进去的条目调用必定失败。
+    if (!on && !deepseek.config.configured) { setDeepseekOpen(true); return; }
+    void write(async () => {
+      // 打开时总用最新的表体，顺带修好挪过位置的启动路径。
+      if (agent === "codex") return writeAgent("codex", DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, !on));
+      return writeAgent(agent, DEEPSEEK_SERVER_ID, on ? null : enabledBody(deepseek.tomlBody, true));
+    });
+  };
+  /** 应用挪了位置后，把各 Agent 里的条目改成当前程序；启停状态不变。 */
+  const updateDeepseekEntries = () => void write(async () => {
+    if (!deepseek) return false;
+    for (const agent of deepseek.staleAgents) {
+      const entry = deepseekRow.byAgent[agent];
+      if (!entry || !agents.includes(agent)) continue;
+      if (!(await writeAgent(agent, DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, entry.enabled)))) return false;
+    }
+    return true;
+  });
+  const toggleImage = (agent: ImageMcpAgent) => {
+    const body = image?.tomlBodies[agent];
+    if (!body) return;
+    const on = mcpOn(imageRow, agent);
+    // 打开时总用最新的表体，顺带修好挪过位置的启动路径；关掉就是从这个 Agent 的配置里移除。
+    void write(async () => {
+      const saved = await writeAgent(agent, IMAGE_SERVER_ID, on ? null : enabledBody(body, true));
+      if (saved && !on) await notify(t("生图工具"), image?.gatewayReady ? tf("已接入 {0}，新开会话后可用。", [agentLabel(agent)]) : t("已接入。生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式。"), "ok");
+      return saved;
+    });
+  };
+  const updateImageEntries = () => void write(async () => {
+    if (!image) return false;
+    for (const agent of image.staleAgents) {
+      const entry = imageRow.byAgent[agent];
+      const body = image.tomlBodies[agent];
+      if (!entry || !body || !agents.includes(agent)) continue;
+      if (!(await writeAgent(agent, IMAGE_SERVER_ID, enabledBody(body, true)))) return false;
+    }
+    return true;
+  });
+  const imageAgents = imageMcpAgents(agents);
+  const imageVisible = kind === "mcp" && Boolean(image) && imageAgents.length > 0 && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
+  const renderImageRow = (status: ImageMcpStatus) => {
+    const on = imageAgents.filter((agent) => mcpOn(imageRow, agent));
+    const stale = status.staleAgents.filter((agent) => imageAgents.includes(agent));
+    const models = status.imageModels.length
+      ? tf("可用模型：{0}", [status.imageModels.join(" · ")])
+      : t("本地服务里还没有生图模型：给供应商加上生图模型，或登录 ChatGPT 账号");
+    return <CxRow
+      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><ImageIcon size={16} /></CxStatusIcon>}
+      title={t("生图工具")}
+      badges={<>{!status.gatewayReady ? <CxBadge tone="warn" title={t("生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式")}>{t("本地服务未开启")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
+      detail={[t("把本地服务里的生图模型作为 generate_image 工具交给 Agent"), models, tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
+    >
+      <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
+        {imageAgents.map((agent) => <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={mcpOn(imageRow, agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />)}
+      </div>
+      <Menu><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+    </CxRow>;
+  };
+  const deepseekVisible = kind === "mcp" && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
+  const renderDeepseekRow = (status: DeepseekToolsStatus) => {
+    const on = agents.filter((agent) => mcpOn(deepseekRow, agent));
+    const stale = status.staleAgents.filter((agent) => agents.includes(agent));
+    const capabilities = deepseekCapabilities(status.config).map((capability) => capability === "search" ? t("联网搜索") : t("网页读取"));
+    const detail = !status.config.configured
+      ? t("填写 DeepSeek API Key 后，把联网搜索和网页读取作为工具交给 Agent")
+      : [capabilities.length ? capabilities.join(" · ") : t("没有开放任何能力"), tf("Key {0}", [status.config.keyHint])].join(" · ");
+    return <CxRow
+      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><Globe size={16} /></CxStatusIcon>}
+      title={t("DeepSeek 搜索与网页读取")}
+      badges={<>{!status.config.configured ? <CxBadge tone="warn">{t("未设置 Key")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
+      detail={detail}
+      onClick={busy ? undefined : () => setDeepseekOpen(true)}
+    >
+      <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
+        {agents.map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(deepseekRow, agent)} key={agent} name={DEEPSEEK_SERVER_ID} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggleDeepseek(agent)} />)}
+      </div>
+      <Menu><MenuItem onClick={() => setDeepseekOpen(true)}>{t("设置 Key 与能力")}</MenuItem>{stale.length ? <MenuItem onClick={updateDeepseekEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+    </CxRow>;
+  };
   const refreshAll = async () => { await Promise.all([onRefresh(), loadAgents()]); };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
   const connected = visible.filter((row) => agents.some((agent) => mcpOn(row, agent)));
   const idle = visible.filter((row) => !agents.some((agent) => mcpOn(row, agent)));
   const noun = kind === "mcp" ? t("服务器") : t("插件");
+  const hiddenAgentsForRow = (row: McpRow): McpAgentId[] => {
+    const hidden = MCP_AGENTS.filter((agent) => !agents.includes(agent));
+    return hidden.filter((agent) => {
+      if (row.byAgent[agent]) return true;
+      if (agent === "codex") return codexEntries.some((item) => item.id === row.id);
+      return Boolean(agentConfigs[agent]?.entries?.some((item) => item.id === row.id));
+    });
+  };
   const renderRow = (row: McpRow) => {
     const on = agents.filter((agent) => mcpOn(row, agent));
     return <CxRow
@@ -254,9 +423,10 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
+    {(deepseekVisible && deepseek) || (imageVisible && image) ? <CxSection title={t("Codex++ 提供")}><CxCard>{deepseekVisible && deepseek ? renderDeepseekRow(deepseek) : null}{imageVisible && image ? renderImageRow(image) : null}</CxCard></CxSection> : null}
     {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
     {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
-    {!visible.length ? <CxCard>{rows.length
+    {!visible.length && !deepseekVisible && !imageVisible ? <CxCard>{rows.length
       ? <CxEmpty title={tf("没有匹配的{0}", [noun])}><button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button></CxEmpty>
       : kind === "mcp" && agentsLoading
         ? <CxLoading label={t("正在读取各 Agent 的 MCP 配置…")} />
@@ -269,6 +439,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       entry={editor.row ? { kind, id: editor.row.id, title: editor.row.id, tomlBody: editor.row.body, enabled: true } : undefined}
       kind={kind}
       present={editor.row ? mcpPresent(editor.row) : null}
+      hiddenAffected={editor.row ? hiddenAgentsForRow(editor.row) : []}
       agents={agents}
       onClose={() => { if (!busy) setEditor(null); }}
       onSave={(id, body, targets) => write(async () => {
@@ -289,9 +460,69 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
         return true;
       })}
       notify={notify} busy={busy} />}
+    {deepseekOpen && deepseek && <DeepseekToolsDrawer status={deepseek} onClose={() => setDeepseekOpen(false)} onSaved={setDeepseek} notify={notify} bodies={JSON.parse(deepseekBodiesKey)} />}
     {importing && <McpImport onClose={() => { if (!busy) setImporting(false); }} onImport={(json) => write(async () => { const saved = await onImport(json); if (saved) setImporting(false); return saved; })} busy={busy} />}
-    {deleteTarget && <ManagementDrawer modal="confirm" title={t("删除服务器")} onClose={() => { if (!busy) setDeleteTarget(null); }} footer={<><Action onClick={() => setDeleteTarget(null)} disabled={busy}>{t("取消")}</Action><Action danger disabled={busy} onClick={() => void write(async () => { for (const agent of mcpPresent(deleteTarget)) { if (!(await writeAgent(agent, deleteTarget.id, null))) return false; } setDeleteTarget(null); return true; })}>{t("确认删除")}</Action></>}><strong className="mg-confirm-target">{deleteTarget.id}</strong><p className="mg-confirm-text">{t("删除后会从这些 Agent 的配置中移除：")}{mcpPresent(deleteTarget).map(agentLabel).join("、")}</p></ManagementDrawer>}
+    {deleteTarget && (() => {
+      const targets = mcpPresent(deleteTarget);
+      const hiddenInTargets = targets.filter((agent) => !agents.includes(agent));
+      const hiddenUntouched = hiddenAgentsForRow(deleteTarget).filter((agent) => !targets.includes(agent));
+      return <ManagementDrawer modal="confirm" closeDisabled={busy} title={t("删除服务器")} onClose={() => { if (!busy) setDeleteTarget(null); }} footer={<><Action onClick={() => setDeleteTarget(null)} disabled={busy}>{t("取消")}</Action><Action danger disabled={busy} onClick={() => void write(async () => { for (const agent of targets) { if (!(await writeAgent(agent, deleteTarget.id, null))) return false; } setDeleteTarget(null); return true; })}>{t("确认删除")}</Action></>}><strong className="mg-confirm-target">{deleteTarget.id}</strong><p className="mg-confirm-text">{t("删除后会从这些 Agent 的配置中移除：")}{targets.map(agentLabel).join(t("、"))}</p>{hiddenInTargets.length ? <p className="mg-warning">{tf("注意：其中包含已隐藏的 Agent：{0}", [hiddenInTargets.map(agentLabel).join(t("、"))])}</p> : null}{hiddenUntouched.length ? <p className="mg-muted">{tf("已隐藏的 Agent（{0}）也配置了同名服务器，本次不会改动。", [hiddenUntouched.map(agentLabel).join(t("、"))])}</p> : null}</ManagementDrawer>;
+    })()}
   </div>;
+}
+/** DeepSeek 工具的 Key 与开放的能力。Key 只存在本机 Codex++ 状态目录，界面只拿得到末四位。 */
+function DeepseekToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status: DeepseekToolsStatus; bodies: Record<string, string>; onClose: () => void; onSaved: (status: DeepseekToolsStatus) => void; notify: Notify }) {
+  const [apiKey, setApiKey] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [search, setSearch] = useState(status.config.search);
+  const [fetchPage, setFetchPage] = useState(status.config.fetch);
+  const [busy, setBusy] = useState<"save" | "verify" | "clear" | null>(null);
+  const [error, setError] = useState("");
+  const [verified, setVerified] = useState("");
+  const request = (action: string, extra: Record<string, unknown> = {}) =>
+    invoke<DeepseekToolsStatus>("deepseek_tools_request", { action, bodies, ...extra });
+  const run = async (kind: "save" | "verify" | "clear", task: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(kind); setError(""); setVerified("");
+    try { await task(); } catch (e) { setError(String(e)); } finally { setBusy(null); }
+  };
+  const save = () => run("save", async () => {
+    const next = await request("save", { apiKey: apiKey.trim() || null, search, fetch: fetchPage });
+    onSaved(next);
+    await notify("DeepSeek", t("已保存。Agent 新开会话后生效。"), "ok");
+    onClose();
+  });
+  const verify = () => run("verify", async () => {
+    const next = await request("verify", { apiKey: apiKey.trim() || null });
+    setVerified(tf("Key 可用，测试搜索返回 {0} 条结果。", [String(next.verified?.results ?? 0)]));
+  });
+  const clear = () => run("clear", async () => {
+    const next = await request("save", { apiKey: "" });
+    onSaved(next);
+    setApiKey("");
+  });
+  const canVerify = Boolean(apiKey.trim() || status.config.configured);
+  return <ManagementDrawer modal="form" closeDisabled={Boolean(busy)} dismissOnBackdrop={false} title={t("DeepSeek 搜索与网页读取")} onClose={() => { if (!busy) onClose(); }} footer={<>
+    <Action onClick={() => void verify()} disabled={Boolean(busy) || !canVerify} title={t("实际搜索一次，按次计费")}>{busy === "verify" ? t("正在测试…") : t("测试 Key")}</Action>
+    <Action onClick={onClose} disabled={Boolean(busy)}>{t("取消")}</Action>
+    <Action primary onClick={() => void save()} disabled={Boolean(busy)}>{busy === "save" ? t("保存中…") : t("保存")}</Action>
+  </>}>
+    <p className="mg-muted">{t("把 DeepSeek 的联网搜索和网页读取作为 MCP 工具交给 Agent，和客户端自带的搜索并存。保存后在列表行里按 Agent 打开。")}</p>
+    <Field label="DeepSeek API Key" hint={t("在 platform.deepseek.com 创建。Key 只保存在本机 Codex++，不写进各 Agent 的配置，也不会出现在对话里。")}>
+      <div className="mg-input-action">
+        <input type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={status.config.configured ? tf("已保存 {0}，留空则不修改", [status.config.keyHint]) : "sk-…"} />
+        <IconAction label={showKey ? t("隐藏 Key") : t("显示 Key")} onClick={() => setShowKey((old) => !old)}>{showKey ? <EyeOff size={15} /> : <Eye size={15} />}</IconAction>
+        {status.config.configured ? <Action danger onClick={() => void clear()} disabled={Boolean(busy)}>{t("清除 Key")}</Action> : null}
+      </div>
+    </Field>
+    <section className="mg-field"><span>{t("开放的能力")}</span>
+      <div className="mg-deepseek-capability"><div><strong>{t("联网搜索")}</strong><small>{t("deepseek_search：查最新信息、中文资料和出处链接，返回标题、链接与摘要。")}</small></div><Switch label={t("联网搜索")} on={search} disabled={Boolean(busy)} onToggle={() => setSearch((old) => !old)} /></div>
+      <div className="mg-deepseek-capability"><div><strong>{t("网页读取")}</strong><small>{t("deepseek_fetch：读取网址正文，返回 Markdown；长页面分段续读。")}</small></div><Switch label={t("网页读取")} on={fetchPage} disabled={Boolean(busy)} onToggle={() => setFetchPage((old) => !old)} /></div>
+    </section>
+    <p className="mg-muted">{t("两项都按成功调用次数计费（各 5 元 / 千次），失败和空结果不计费。改了开放的能力后，Agent 新开会话才会看到。")}</p>
+    {verified ? <p role="status" className="mg-notice">{verified}</p> : null}
+    {error ? <p role="alert" className="mg-error">{error}</p> : null}
+  </ManagementDrawer>;
 }
 function enabledBody(body: string, enabled: boolean) {
   // enabled 是根字段，必须放在第一个子表之前，不能落进 env / headers。
@@ -300,7 +531,13 @@ function enabledBody(body: string, enabled: boolean) {
   return `enabled = ${enabled}\n${withoutState}`;
 }
 function mcpSummary(body: string) {
-  return body.split("\n").filter((line) => /^(command|args|url)\s*=/.test(line)).join(" · ") || t("自定义配置");
+  const raw = body.split("\n").filter((line) => /^(command|args|url)\s*=/.test(line)).join(" · ");
+  if (!raw) return t("自定义配置");
+  return raw
+    .replace(/\/Users\/[^/"'\s]+(?=\/)/g, "~")
+    .replace(/\/home\/[^/"'\s]+(?=\/)/g, "~")
+    .replace(/[A-Za-z]:\\\\Users\\\\[^\\"'\s]+(?=\\\\)/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\"'\s]+(?=\\)/g, "~");
 }
 type Pair = { key: string; value: string };
 type McpForm = { transport: "stdio" | "http"; command: string; args: string[]; env: Pair[]; cwd: string; url: string; httpHeaders: Pair[]; bearerToken: string; startupTimeoutSec: string; enabled: boolean; extraToml: string };
@@ -310,10 +547,11 @@ function PairEditor({ label, pairs, onChange }: { label: string; pairs: Pair[]; 
   return <section className="mg-field"><div className="mg-field-heading"><span>{label}</span><IconAction label={t("添加字段")} onClick={() => onChange([...pairs, { key: "", value: "" }])}><Plus size={15} /></IconAction></div>{pairs.map((pair, index) => <div className="mg-pair" key={index}><input aria-label={`${label} ${t("键名")} ${index + 1}`} placeholder="KEY" value={pair.key} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, key: e.target.value } : p))} /><input aria-label={`${label} ${t("值")} ${index + 1}`} placeholder={t("值")} value={pair.value} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, value: e.target.value } : p))} /><IconAction label={t("移除字段")} onClick={() => onChange(pairs.filter((_, i) => i !== index))}><X size={14} /></IconAction></div>)}</section>;
 }
 /** `present` 为 null 表示新建：可勾选写入哪些 Agent；编辑时同步写到已有这台服务器的所有 Agent。 */
-function McpEditor({ entry, kind, present, agents, onClose, onSave, notify, busy }: { entry?: ContextEntry; kind: "mcp" | "plugin"; present: McpAgentId[] | null; agents: McpAgentId[]; onClose: () => void; onSave: (id: string, body: string, targets: McpAgentId[]) => Promise<boolean>; notify: Notify; busy: boolean }) {
+function McpEditor({ entry, kind, present, hiddenAffected = [], agents, onClose, onSave, notify, busy }: { entry?: ContextEntry; kind: "mcp" | "plugin"; present: McpAgentId[] | null; hiddenAffected?: McpAgentId[]; agents: McpAgentId[]; onClose: () => void; onSave: (id: string, body: string, targets: McpAgentId[]) => Promise<boolean>; notify: Notify; busy: boolean }) {
   const [id, setId] = useState(entry?.id || ""); const [form, setForm] = useState<McpForm>(emptyMcp);
   const [targets, setTargets] = useState<McpAgentId[]>(present ?? agents);
   const [body, setBody] = useState(entry?.tomlBody || ""); const [mode, setMode] = useState<"form" | "toml">(kind === "plugin" ? "toml" : "form");
+  const [showToken, setShowToken] = useState(false);
   const [error, setError] = useState(""); const [loading, setLoading] = useState(Boolean(entry && kind === "mcp")); const [saving, setSaving] = useState(false);
   const loadBody = async (value: string) => {
     const result = await invoke<Result & { form: McpForm }>("parse_mcp_entry", { tomlBody: value });
@@ -344,19 +582,32 @@ function McpEditor({ entry, kind, present, agents, onClose, onSave, notify, busy
     } catch (e) { setError(String(e)); }
   };
   const save = async () => {
-    if (saving || busy || loading) return; setSaving(true); setError("");
+    if (saving || busy || loading) return;
+    if (mode === "form") {
+      if (form.transport === "stdio" && !form.command.trim()) {
+        setError(t("请填写启动命令。"));
+        return;
+      }
+      if (form.transport === "http" && !form.url.trim()) {
+        setError(t("请填写服务器 URL。"));
+        return;
+      }
+    }
+    setSaving(true); setError("");
     try {
       let next = body;
       if (mode === "form") { const result = await invoke<Result & { tomlBody: string }>("build_mcp_entry", { form }); if (!succeeded(result)) throw new Error(result.message); next = result.tomlBody; }
       await onSave(id.trim(), next, targets);
     } catch (e) { setError(String(e)); await notify("MCP", String(e), "failed"); } finally { setSaving(false); }
   };
-  return <ManagementDrawer modal="form" dismissOnBackdrop={false} title={entry ? t("编辑 MCP 服务器") : t("添加 MCP 服务器")} onClose={() => { if (!saving) onClose(); }} footer={<><Action onClick={onClose} disabled={saving || busy}>{t("取消")}</Action><Action primary disabled={!id.trim() || !targets.length || saving || busy || loading} onClick={() => void save()}>{saving || busy ? t("保存中…") : t("保存")}</Action></>}>
+  const hiddenInTargets = (present ?? []).filter((agent) => !agents.includes(agent));
+  const hiddenUntouched = hiddenAffected.filter((agent) => !(present ?? []).includes(agent));
+  return <ManagementDrawer modal="form" closeDisabled={saving || busy} dismissOnBackdrop={false} title={entry ? t("编辑 MCP 服务器") : t("添加 MCP 服务器")} onClose={() => { if (!saving) onClose(); }} footer={<><Action onClick={onClose} disabled={saving || busy}>{t("取消")}</Action><Action primary disabled={!id.trim() || !targets.length || saving || busy || loading} onClick={() => void save()}>{saving || busy ? t("保存中…") : t("保存")}</Action></>}>
     <div className="mg-mcp-head"><Field label={t("服务器 ID")} hint={t("唯一标识，添加后不可更改。") }><input value={id} disabled={Boolean(entry)} onChange={(e) => setId(e.target.value)} placeholder="context7" /></Field>
-      {kind === "mcp" && <div className="mg-tabs"><button type="button" data-active={mode === "form"} disabled={loading || saving} onClick={() => void switchMode("form")}>{t("表单")}</button><button type="button" data-active={mode === "toml"} disabled={loading || saving} onClick={() => void switchMode("toml")}>TOML</button></div>}</div>
+      {kind === "mcp" && <div aria-label={t("编辑模式")} className="mg-tabs" onKeyDown={onTabListKeyDown} role="tablist"><button aria-selected={mode === "form"} data-active={mode === "form"} disabled={loading || saving} onClick={() => void switchMode("form")} role="tab" tabIndex={mode === "form" ? 0 : -1} type="button">{t("表单")}</button><button aria-selected={mode === "toml"} data-active={mode === "toml"} disabled={loading || saving} onClick={() => void switchMode("toml")} role="tab" tabIndex={mode === "toml" ? 0 : -1} type="button">TOML</button></div>}</div>
     {loading ? <p role="status">{t("正在读取配置…")}</p> : mode === "toml" ? <Field label={t("配置内容")} hint={t("保留自定义字段，保存时由 Codex 配置解析器校验。") }><textarea className="mg-code" value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} rows={16} /></Field> : <>
       <div className="mg-mcp-row mg-mcp-transport"><section className="mg-field"><span>{t("传输类型")}</span><AppSelect ariaLabel={t("传输类型")} onChange={(next) => update({ transport: next })} options={[{ value: "stdio", label: "stdio" }, { value: "http", label: "HTTP / SSE" }] as { value: McpForm["transport"]; label: string }[]} value={form.transport} /></section>
-        {form.transport === "stdio" ? <Field label={t("启动命令")}><div className="mg-input-action"><input value={form.command} onChange={(e) => update({ command: e.target.value })} placeholder="npx" /><Action disabled={checkingCommand || saving || busy || !form.command.trim()} onClick={() => void checkCommand()}>{checkingCommand ? t("正在检查…") : t("检查启动路径")}</Action></div></Field> : <Field label="URL"><input value={form.url} onChange={(e) => update({ url: e.target.value })} placeholder="https://example.com/mcp" /></Field>}</div>
+        {form.transport === "stdio" ? <Field label={t("启动命令")}><div className="mg-input-action"><input required value={form.command} onChange={(e) => update({ command: e.target.value })} placeholder="npx" /><Action disabled={checkingCommand || saving || busy || !form.command.trim()} onClick={() => void checkCommand()}>{checkingCommand ? t("正在检查…") : t("检查启动路径")}</Action></div></Field> : <Field label="URL"><input required value={form.url} onChange={(e) => update({ url: e.target.value })} placeholder="https://example.com/mcp" /></Field>}</div>
       {form.transport === "stdio" ? <>
         {commandCheck && <div role="status" className="mg-notice"><p>{t(commandCheck.message)}</p>{commandCheck.replacementCommand && <><code>{commandCheck.replacementCommand}</code><Action onClick={() => update({ command: commandCheck.replacementCommand! })}>{t("将新入口放入草稿")}</Action><small>{t("检查不会重启 MCP；确认草稿后再保存。")}</small></>}</div>}
         <Field label={t("命令参数")} hint={t("每行一个参数。") }><textarea className="mg-code" rows={3} value={form.args.join("\n")} onChange={(e) => update({ args: e.target.value.split("\n") })} placeholder={'-y\n@upstash/context7-mcp'} /></Field>
@@ -364,17 +615,19 @@ function McpEditor({ entry, kind, present, agents, onClose, onSave, notify, busy
         <div className="mg-mcp-row"><Field label={t("工作目录")}><input value={form.cwd} onChange={(e) => update({ cwd: e.target.value })} placeholder={t("可选")} /></Field><Field label={t("启动超时（秒）")}><input inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
       </> : <>
         <PairEditor label="HTTP Headers" pairs={form.httpHeaders} onChange={(httpHeaders) => update({ httpHeaders })} />
-        <div className="mg-mcp-row"><Field label="Bearer Token"><input type="password" value={form.bearerToken} onChange={(e) => update({ bearerToken: e.target.value })} /></Field><Field label={t("启动超时（秒）")}><input inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
+        <div className="mg-mcp-row"><Field label="Bearer Token"><div className="mg-input-action"><input type={showToken ? "text" : "password"} value={form.bearerToken} onChange={(e) => update({ bearerToken: e.target.value })} /><IconAction label={showToken ? t("隐藏 Token") : t("显示 Token")} onClick={() => setShowToken((old) => !old)}>{showToken ? <EyeOff size={15} /> : <Eye size={15} />}</IconAction></div></Field><Field label={t("启动超时（秒）")}><input inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
       </>}
       {form.extraToml && <details><summary>{t("其他配置字段")}</summary><textarea className="mg-code" value={form.extraToml} onChange={(e) => update({ extraToml: e.target.value })} rows={5} /></details>}
       <div className="mg-write-to"><span>{t("保存目标")}</span>
-        {present ? <strong>{present.map(agentLabel).join("、")}</strong> : <div className="mg-target-list">{agents.map((agent) => <label className="mg-check-line" key={agent}><input checked={targets.includes(agent)} onChange={(e) => { const checked = e.target.checked; setTargets((old) => checked ? [...old, agent] : old.filter((item) => item !== agent)); }} type="checkbox" /><AgentGlyph agent={agent} />{agentLabel(agent)}</label>)}</div>}
-        <small>{present ? t("会同步写入已有这台服务器的所有 Agent；启停请在列表行操作。") : t("保存后立即写入勾选的 Agent，写前自动备份原配置。")}</small></div>
+        {present ? <strong>{present.map(agentLabel).join(t("、"))}</strong> : <div className="mg-target-list">{agents.map((agent) => <label className="mg-check-line" key={agent}><input checked={targets.includes(agent)} onChange={(e) => { const checked = e.target.checked; setTargets((old) => checked ? [...old, agent] : old.filter((item) => item !== agent)); }} type="checkbox" /><AgentGlyph agent={agent} />{agentLabel(agent)}</label>)}</div>}
+        <small>{present ? t("会同步写入已有这台服务器的所有 Agent；启停请在列表行操作。") : t("保存后立即写入勾选的 Agent，写前自动备份原配置。")}</small>
+        {hiddenInTargets.length ? <small className="mg-warning">{tf("注意：保存也会同步更新已隐藏的 Agent：{0}", [hiddenInTargets.map(agentLabel).join(t("、"))])}</small> : null}
+        {hiddenUntouched.length ? <small>{tf("已隐藏的 Agent（{0}）也配置了同名服务器，本次不会改动。", [hiddenUntouched.map(agentLabel).join(t("、"))])}</small> : null}</div>
     </>}{error && <p role="alert" className="mg-error">{error}</p>}
   </ManagementDrawer>;
 }
 function McpImport({ onClose, onImport, busy }: { onClose: () => void; onImport: (json: string) => Promise<boolean>; busy: boolean }) {
   const [json, setJson] = useState(""); const [preview, setPreview] = useState<(Result & { entries: { id: string; tomlBody: string }[]; warnings: string[] }) | null>(null); const [checking, setChecking] = useState(false); const [error, setError] = useState("");
   const check = async () => { setChecking(true); setError(""); try { const result = await invoke<NonNullable<typeof preview>>("preview_mcp_servers_json", { json }); setPreview(succeeded(result) ? result : null); if (!succeeded(result)) setError(result.message); } catch (e) { setError(String(e)); } finally { setChecking(false); } };
-  return <ManagementDrawer modal="form" dismissOnBackdrop={false} title={t("导入 MCP JSON")} onClose={onClose} footer={<><Action onClick={() => void check()} disabled={!json.trim() || checking || busy}>{checking ? t("正在解析…") : t("预览")}</Action><Action onClick={() => void onImport(json)} disabled={!preview || busy} primary>{t("确认导入")}</Action></>}><p className="mg-muted">{t("粘贴 mcpServers、servers 或单个服务器配置。")}</p><Field label={t("MCP 配置 JSON")}><textarea rows={18} className="mg-code" spellCheck={false} value={json} onChange={(e) => { setJson(e.target.value); setPreview(null); }} placeholder={'{\n  "mcpServers": {\n    "context7": {\n      "command": "npx",\n      "args": ["-y", "@upstash/context7-mcp"]\n    }\n  }\n}'} /></Field>{preview && <div className="mg-notice"><strong>{t("将导入：")}{preview.entries.map((e) => e.id).join("、")}</strong>{preview.warnings.map((warning) => <p key={warning}>{warning}</p>)}</div>}{error && <p role="alert" className="mg-error">{error}</p>}</ManagementDrawer>;
+  return <ManagementDrawer modal="form" closeDisabled={busy} dismissOnBackdrop={false} title={t("导入 MCP JSON")} onClose={onClose} footer={<><Action onClick={() => void check()} disabled={!json.trim() || checking || busy}>{checking ? t("正在解析…") : t("预览")}</Action><Action onClick={() => void onImport(json)} disabled={!preview || busy} primary>{t("确认导入")}</Action></>}><p className="mg-muted">{t("粘贴 mcpServers、servers 或单个服务器配置。")}</p><Field label={t("MCP 配置 JSON")}><textarea rows={18} className="mg-code" spellCheck={false} value={json} onChange={(e) => { setJson(e.target.value); setPreview(null); }} placeholder={'{\n  "mcpServers": {\n    "context7": {\n      "command": "npx",\n      "args": ["-y", "@upstash/context7-mcp"]\n    }\n  }\n}'} /></Field>{preview && <div className="mg-notice"><strong>{t("将导入：")}{preview.entries.map((e) => e.id).join(t("、"))}</strong>{preview.warnings.map((warning) => <p key={warning}>{warning}</p>)}</div>}{error && <p role="alert" className="mg-error">{error}</p>}</ManagementDrawer>;
 }

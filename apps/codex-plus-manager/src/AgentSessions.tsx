@@ -6,11 +6,11 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { RefreshCw, TriangleAlert, Undo2 } from "lucide-react";
+import { RefreshCw, TriangleAlert, Undo2, X } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
 import { agentName, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
-import { AGENT_ICONS, AgentIcon, type Notify } from "./gateway-ui";
+import { AgentIcon, type Notify } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxSection, CxToolbar } from "./cx-layout";
 import { matchesManagementQuery, normalizeProjectPath } from "./management-model";
 import { SessionRow, useCopyFeedback } from "./ProjectSessionPage";
@@ -56,7 +56,7 @@ async function loadAgentSessions(agent: SessionAgent, codexQuery: string): Promi
 }
 
 /** 传入 `agent` 时由外层页签决定显示哪个 Agent 的会话，不再显示本组件自己的筛选条。 */
-export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[] }) {
+export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok = false }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
   const [lists, setLists] = useState<Partial<Record<SessionAgent, AgentList>>>(memo.lists);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
   const agent = fixedAgent ?? ownAgent;
@@ -68,9 +68,10 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
     memo.agent = next;
     setAgentState(next);
   };
-  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents), [hiddenAgents]);
+  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents, showGrok), [hiddenAgents, showGrok]);
+  const effectiveAgent: SessionAgent | "all" = !fixedAgent && agent !== "all" && !visibleSessionAgents.includes(agent) ? "all" : agent;
   // 「全部」只读未隐藏 Agent 的会话。
-  const wanted = useMemo(() => (agent === "all" ? visibleSessionAgents : [agent]), [agent, visibleSessionAgents]);
+  const wanted = useMemo(() => (effectiveAgent === "all" ? visibleSessionAgents : [effectiveAgent]), [effectiveAgent, visibleSessionAgents]);
   const requests = useRef(new Map<SessionAgent, number>());
 
   const load = async (agents: SessionAgent[], searchQuery = codexQuery) => {
@@ -191,10 +192,12 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
   };
 
   const filters: Array<{ id: SessionAgent | "all"; label: string; count?: number }> = [
-    { id: "all", label: t("全部"), count: SESSION_AGENTS.every((item) => lists[item]) ? SESSION_AGENTS.reduce((sum, item) => sum + (lists[item]?.total ?? 0), 0) : undefined },
-    { id: "codex", label: "Codex", count: lists.codex?.total },
-    { id: "claude", label: "Claude Code", count: lists.claude?.total },
-    { id: "grok", label: "Grok", count: lists.grok?.total },
+    { id: "all", label: t("全部"), count: visibleSessionAgents.every((item) => lists[item]) ? visibleSessionAgents.reduce((sum, item) => sum + (lists[item]?.total ?? 0), 0) : undefined },
+    ...visibleSessionAgents.map((item) => ({
+      id: item,
+      label: item === "codex" ? "Codex" : item === "claude" ? "Claude Code" : "Grok",
+      count: lists[item]?.total,
+    })),
   ];
   // 按项目分节（最近用过的项目在前）；每节先露几条，其余点「再显示」。
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
@@ -222,10 +225,10 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
       <CxToolbar onQuery={search} placeholder={t("搜索标题或目录")} query={query} />
       {fixedAgent ? null : (
         <CxFilters
-          items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <img alt="" className="gw-tab-icon" src={AGENT_ICONS[item.id === "codex" ? "codexApp" : item.id]} /> : undefined }))}
+          items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <AgentIcon agent={item.id} className="gw-tab-icon" /> : undefined }))}
           label={t("按 Agent 查看会话")}
           onChange={setAgent}
-          value={agent}
+          value={effectiveAgent}
         />
       )}
       {failed.length ? (
@@ -236,6 +239,9 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
       {undo ? (
         <CxBanner tone="ok" icon={<Undo2 />} title={tf("已删除「{0}」", [undo.title])} detail={t("删除前已备份，可以撤销。")}>
           <button className="cx-secondary" onClick={() => void undoDelete()} type="button">{t("撤销")}</button>
+          <button aria-label={t("关闭")} className="mg-icon-button" onClick={() => setUndo(null)} title={t("关闭")} type="button">
+            <X size={14} aria-hidden="true" />
+          </button>
         </CxBanner>
       ) : null}
       {total > shown.length ? <p className="cx-session-limit" role="status">{tf("显示前 {0} 个，共 {1} 个；搜索可以找到其余会话。", [shown.length, total])}</p> : null}

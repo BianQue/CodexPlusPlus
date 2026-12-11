@@ -900,6 +900,11 @@ export function normalizeAggregateProfilesFromRelayProfiles(profiles: RelayProfi
       defaultRelayId: aggregate.defaultRelayId ?? "",
       syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
       autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+      memoryRelayId: aggregate.memoryRelayId ?? "",
+      memoryExtractModel: aggregate.memoryExtractModel ?? "",
+      memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+      titleRelayId: aggregate.titleRelayId ?? "",
+      titleModel: aggregate.titleModel ?? "",
     };
   });
 }
@@ -1246,6 +1251,19 @@ export function normalizeAggregateConfig(
     aggregate?.autoReviewRelayId,
     new Set(members.map((member) => member.profileId)),
   );
+  // 记忆成员同样必须是当前成员；成员被移出时一并清空记忆成员与两阶段模型（#3539）。
+  const memoryRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.memoryRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+  const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+  // 命名成员同样必须是当前成员；成员被移出时一并清空命名成员与命名模型（#3560）。
+  const titleRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.titleRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
   return {
     strategy: modelAggregationEnabled ? "failover" : strategy,
     modelAggregationEnabled,
@@ -1254,6 +1272,11 @@ export function normalizeAggregateConfig(
     defaultRelayId,
     syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
     autoReviewRelayId,
+    memoryRelayId,
+    memoryExtractModel,
+    memoryConsolidationModel,
+    titleRelayId,
+    titleModel,
   };
 }
 
@@ -1440,6 +1463,11 @@ export function hydrateAggregateRelayProfile(profile: RelayProfile, aggregate: A
       defaultRelayId: aggregate.defaultRelayId ?? "",
       syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
       autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+      memoryRelayId: aggregate.memoryRelayId ?? "",
+      memoryExtractModel: aggregate.memoryExtractModel ?? "",
+      memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+      titleRelayId: aggregate.titleRelayId ?? "",
+      titleModel: aggregate.titleModel ?? "",
     },
   };
 }

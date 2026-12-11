@@ -102,6 +102,49 @@ fn ensure_routable(gateway: &GatewaySettings, binding: &AgentBinding) -> anyhow:
     Ok(())
 }
 
+/// 判断上游是否指向 Anthropic 官方原生直通端点（`https://api.anthropic.com`）。
+fn is_official_anthropic_native_upstream(relay: &RelayProfile) -> bool {
+    if relay.protocol != RelayProtocol::AnthropicMessages {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(relay.base_url.trim()) else {
+        return false;
+    };
+    url.scheme().eq_ignore_ascii_case("https")
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// 判断 Claude 当前绑定的实际目标模型集合（默认模型 + opus / sonnet / haiku / subagent）
+/// 是否需要禁用 auto mode 服务端分类器检查（#3467）：
+/// 仅当实际命中的全部候选供应商均为 `AnthropicMessages` 且指向官方原生直通端点
+/// `api.anthropic.com` 时，认为支持官方 `safeguards` 服务端分类器；否则注入
+/// `CLAUDE_CODE_AUTO_MODE_SERVER=0`，避免非官方或协议转换路径反复弹出兼容提示。
+fn claude_binding_needs_auto_mode_server_disabled(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    target_models: &[&str],
+) -> bool {
+    let mut checked_any = false;
+    for model in target_models {
+        let model = model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        checked_any = true;
+        let candidates = route::preview_binding_model_relays(gateway, binding, model);
+        if candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|relay| !is_official_anthropic_native_upstream(relay))
+        {
+            return true;
+        }
+    }
+    !checked_any
+}
+
 /// 写给 Claude Code 的托管供应商。
 pub fn claude_gateway_provider(
     gateway: &GatewaySettings,
@@ -125,20 +168,18 @@ pub fn claude_gateway_provider(
     env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), json!(binding.token));
     env.insert("ANTHROPIC_MODEL".to_string(), json!(default_model));
     let opus = role(&binding.claude_roles.opus);
+    let sonnet = role(&binding.claude_roles.sonnet);
+    let haiku = role(&binding.claude_roles.haiku);
+    let subagent = (!binding.claude_roles.subagent.trim().is_empty())
+        .then(|| role(&binding.claude_roles.subagent));
     env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(), json!(opus));
     env.insert("ANTHROPIC_DEFAULT_FABLE_MODEL".to_string(), json!(opus));
-    env.insert(
-        "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
-        json!(role(&binding.claude_roles.sonnet)),
-    );
-    env.insert(
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
-        json!(role(&binding.claude_roles.haiku)),
-    );
-    if !binding.claude_roles.subagent.trim().is_empty() {
+    env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(), json!(sonnet));
+    env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), json!(haiku));
+    if let Some(subagent_model) = subagent.as_deref() {
         env.insert(
             "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
-            json!(role(&binding.claude_roles.subagent)),
+            json!(subagent_model),
         );
     }
     // Claude Code 只有一个窗口设置：按默认模型的窗口（共享供应商里写的），没写用 Agent 的默认窗口。
@@ -156,6 +197,13 @@ pub fn claude_gateway_provider(
     }
     if binding.claude_enable_effort {
         env.insert("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT".to_string(), json!("1"));
+    }
+    let mut target_models: Vec<&str> = vec![&default_model, &opus, &sonnet, &haiku];
+    if let Some(subagent_model) = subagent.as_deref() {
+        target_models.push(subagent_model);
+    }
+    if claude_binding_needs_auto_mode_server_disabled(gateway, binding, &target_models) {
+        env.insert("CLAUDE_CODE_AUTO_MODE_SERVER".to_string(), json!("0"));
     }
     ClaudeProvider {
         id: GATEWAY_PROVIDER_ID.to_string(),
@@ -268,7 +316,12 @@ fn write_agent_config(
     reapply: bool,
 ) -> anyhow::Result<(Option<String>, bool)> {
     // 拓展声明的供应商也写进 Agent 的模型资料（只读，不落盘）。
-    let gateway = ctx.gateway.load()?.with_extension_providers();
+    // 路由组按 Agent 各自一份（#2972）：模型列表、模型目录只列这个 Agent 的路由组。
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(agent);
     let default_model = binding_default_model(&gateway, binding);
     let (selected_model, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     route::check_selected_default(
@@ -1120,20 +1173,79 @@ pub struct ModelEntryCatalogCaps {
     pub max_output_tokens: Option<u64>,
 }
 
+/// 一次模型列表求解里复用的成员目录缓存。
+///
+/// [`model_entry_catalog_caps`] 每叫一次都会把成员目录整份重建一遍：`build_member_catalog`
+/// 要重新生成该成员**全部**模型的目录，再序列化、反序列化一次。逐项求解一份模型列表时，
+/// 这就成了「模型数 × 全量目录重建」——上游有上百个模型时，保存供应商要卡几十秒，而它
+/// 与这次到底勾了几个模型无关。把「池里各家 + 各自目录」提到一次求解的外面，同一个成员只建一次。
+/// （#3574）
+pub(crate) struct MemberCatalogCache<'a> {
+    relays: Vec<&'a RelayProfile>,
+    catalogs: Vec<Option<Vec<Value>>>,
+    /// 已经解出来的条目，键是 `(成员下标, 小写模型名)`。
+    ///
+    /// 除了省掉「同一个模型问两次」，这一层还覆盖 [`member_catalog_entry_from_profile`] 的
+    /// **回退分支**：模型不在成员已发布列表里时会 clone 一份只含该模型的 profile 再整份重建目录，
+    /// 那条分支不在 `catalogs` 里，不在此处记结果的话就是「每个未公布模型一次重建」。
+    entries: std::collections::HashMap<(usize, String), Option<Value>>,
+}
+
+impl<'a> MemberCatalogCache<'a> {
+    pub(crate) fn new(gateway: &'a GatewaySettings, binding: &AgentBinding) -> Self {
+        let relays = route::binding_pool_relays(gateway, binding);
+        Self {
+            catalogs: vec![None; relays.len()],
+            relays,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.relays.iter().position(|candidate| candidate.id == id)
+    }
+
+    /// 池里第 `index` 家的成员目录条目；它的目录在这个缓存里只建一次。
+    fn entry(&mut self, gateway: &GatewaySettings, index: usize, upstream: &str) -> Option<Value> {
+        let key = (index, upstream.to_ascii_lowercase());
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let Self {
+            relays, catalogs, ..
+        } = self;
+        let value = member_catalog_entry(gateway, catalogs, relays, index, upstream);
+        self.entries.insert(key, value.clone());
+        value
+    }
+}
+
 /// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
+///
+/// 只解一个模型时用它；逐项求解一整份模型列表时用
+/// [`model_entry_catalog_caps_cached`]，免得每个模型都把成员目录重建一遍。
 pub fn model_entry_catalog_caps(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
 ) -> ModelEntryCatalogCaps {
-    let relays = route::binding_pool_relays(gateway, binding);
-    let mut cache = vec![None; relays.len()];
+    let mut cache = MemberCatalogCache::new(gateway, binding);
+    model_entry_catalog_caps_cached(&mut cache, gateway, binding, model)
+}
+
+/// 同 [`model_entry_catalog_caps`]，复用调用方的成员目录缓存。
+pub(crate) fn model_entry_catalog_caps_cached(
+    cache: &mut MemberCatalogCache<'_>,
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> ModelEntryCatalogCaps {
     let members = route::model_entry_members(gateway, binding, model);
     let member_fields: Vec<Map<String, Value>> = members
         .iter()
         .filter_map(|(relay, upstream)| {
-            let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
-            member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+            let index = cache.index_of(&relay.id)?;
+            cache.entry(gateway, index, upstream)
         })
         .map(|entry| catalog_ui_fields(&entry))
         .collect();
@@ -1153,10 +1265,8 @@ pub fn model_entry_catalog_caps(
             route::group_image_input_members(gateway, binding, group)
                 .iter()
                 .filter_map(|(relay, upstream)| {
-                    let index = relays
-                        .iter()
-                        .position(|candidate| candidate.id == relay.id)?;
-                    member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+                    let index = cache.index_of(&relay.id)?;
+                    cache.entry(gateway, index, upstream)
                 })
                 .map(|entry| catalog_ui_fields(&entry))
                 .collect();
@@ -2198,9 +2308,10 @@ fn enable_binding_inner(
     mut binding: AgentBinding,
 ) -> anyhow::Result<(GatewaySettings, bool)> {
     let gateway = ctx.gateway.load()?;
-    ensure_routable(&gateway, &binding)?;
+    // 路由组按 Agent 各自一份（#2972）：检查默认模型能不能路由时只看这个 Agent 的。
+    ensure_routable(&gateway.for_agent(agent), &binding)?;
     if *agent == ToolId::Codex {
-        validate_codex_model(&ctx.settings.load()?, &gateway, &binding)?;
+        validate_codex_model(&ctx.settings.load()?, &gateway.for_agent(agent), &binding)?;
     }
     let previous = gateway.binding(agent).cloned();
     binding.token = previous
@@ -2248,7 +2359,7 @@ fn enable_binding_inner(
         previous_model.eq_ignore_ascii_case(&selected_model)
             && previous.default_model_selection == binding.default_model_selection
     });
-    let gateway_with_extensions = gateway.clone().with_extension_providers();
+    let gateway_with_extensions = gateway.clone().with_extension_providers().into_agent_scope(agent);
     let model_to_check = if unchanged {
         binding_default_model(&gateway_with_extensions, &binding)
     } else {
@@ -2329,7 +2440,7 @@ pub fn reset_model_selections(
 ) -> anyhow::Result<GatewaySettings> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (gateway, ()) = store.update(|gateway| {
-        let runtime = gateway.clone().with_extension_providers();
+        let runtime = gateway.clone().with_extension_providers().into_agent_scope(agent);
         let Some(binding) = gateway.bindings.get_mut(agent.as_str()) else {
             bail!("还没有配置本地服务绑定");
         };
@@ -3089,7 +3200,7 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     Ok(changed)
 }
 
-/// 退出 Codex++（用户打开了「退出时恢复直连」，默认开）或安装更新前（`force`，不看开关）
+/// 退出 Codex++（用户打开了「退出时恢复直连」，默认关）或安装更新前（`force`，不看开关）
 /// 恢复所有走网关的 Agent。绑定保留为开启状态，并记下「已恢复」，下次启动时由 [`reapply_enabled`]
 /// 重新指回网关。某个 Agent 还原失败时继续还原其它的，最后返回第一个错误。
 pub fn restore_all_for_exit(
@@ -3188,6 +3299,101 @@ pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
     match first_error {
         Some(error) => Err(error),
         None => Ok(count),
+    }
+}
+
+/// [`refresh_enabled`] 的结果：自己跑的返回刷新了几个 Agent，并进别人的那一轮则返回 `Coalesced`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Refreshed(usize),
+    Coalesced,
+}
+
+/// 共享供应商或路由组变化后刷新一次，但重叠的请求合并：同一时刻只有一份在跑，
+/// 期间进来的请求只记一笔，跑完再补跑一轮。
+///
+/// 模型多的时候单轮较慢，请求叠起来会把 tokio 的阻塞线程池填满，
+/// 每个线程都在等同一把 `AGENT_CONFIG_LOCK`（issue #3599）。合并之后重叠的调用立即返回，
+/// 不再各占一个线程，CPU 只剩一份刷新的量。
+pub fn refresh_enabled_coalesced(ctx: &ApplyContext) -> anyhow::Result<RefreshOutcome> {
+    Ok(match REFRESH_GATE.run(|| refresh_enabled(ctx))? {
+        Some(count) => RefreshOutcome::Refreshed(count),
+        None => RefreshOutcome::Coalesced,
+    })
+}
+
+static REFRESH_GATE: RefreshGate = RefreshGate::new();
+
+/// 单飞闸门：同一时刻只有一份在工作，重叠的请求只记一笔，跑完至多补跑一轮。
+struct RefreshGate {
+    state: Mutex<RefreshGateState>,
+}
+
+#[derive(Default)]
+struct RefreshGateState {
+    running: bool,
+    pending: bool,
+}
+
+impl RefreshGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(RefreshGateState {
+                running: false,
+                pending: false,
+            }),
+        }
+    }
+
+    /// 自己跑时返回 `Some(结果)`；已有工作在跑时只记一笔，立即返回 `None`。
+    fn run<T>(&self, mut work: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        {
+            let mut state = self.lock();
+            if state.running {
+                state.pending = true;
+                return Ok(None);
+            }
+            state.running = true;
+        }
+        let _finish = RefreshFinish { gate: self };
+        let mut result = work();
+        // 判断「还跑不跑」和放开闸门在同一把锁里：这之间到达的请求要么被看见，
+        // 要么看到 `running = false` 后自己当 leader，不会丢。
+        let rerun = {
+            let mut state = self.lock();
+            if state.pending {
+                state.pending = false;
+                true
+            } else {
+                state.running = false;
+                false
+            }
+        };
+        if rerun {
+            // 补跑这一轮读到的就是请求方写下的最新状态；补跑期间再来的请求不再叠加。
+            result = work();
+            let mut state = self.lock();
+            state.pending = false;
+            state.running = false;
+        }
+        result.map(Some)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefreshGateState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// 工作里 panic 也要放开闸门，否则后面的刷新都只会并进这一轮已经没了的刷新。
+struct RefreshFinish<'a> {
+    gate: &'a RefreshGate,
+}
+
+impl Drop for RefreshFinish<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.running = false;
+        state.pending = false;
     }
 }
 
@@ -3463,7 +3669,7 @@ pub fn codex_aggregates(
                 mode,
                 sticky,
                 imported: gateway
-                    .groups
+                    .groups_for(ToolId::Codex.as_str())
                     .iter()
                     .any(|group| group.name == aggregate.name),
             }
@@ -3638,15 +3844,18 @@ pub fn import_codex_aggregate(
     // 成员已经进池了：建组失败也照实返回已导入的数目，失败原因写进 notes。
     let saved = (|| {
         // 同名模型组已存在就覆盖它，重复搬不会多出一个组。
+        // 搬的是 Codex 的聚合供应商：建成 Codex 自己的路由组（#2972）。
+        let codex = ToolId::Codex.as_str();
         let existing = store
             .load()?
-            .groups
+            .groups_for(codex)
             .iter()
             .find(|group| group.name == aggregate.name)
             .map(|group| group.id.clone())
             .unwrap_or_default();
-        save_group(
+        save_group_for(
             store,
+            Some(codex),
             &GroupInput {
                 id: existing,
                 name: aggregate.name.clone(),
@@ -4147,12 +4356,12 @@ pub(crate) fn custom_key_name(name: &str) -> Option<String> {
 }
 
 /// Key 打码：只露头尾，露出的总长不超过 Key 的三分之一左右。
-/// 长 Key 露前 6 位和后 4 位；短 Key 按长度少露，4 位及以下一个字符都不露。
+/// 长 Key 露前 6 位和后 4 位；短 Key 按长度少露，7 位及以下（凑不出头尾）一个字符都不露。
 pub fn mask_api_key(key: &str) -> String {
     let chars: Vec<char> = key.trim().chars().collect();
     let head = (chars.len() / 5).min(6);
     let tail = (chars.len() / 8).min(4);
-    if head == 0 {
+    if head == 0 || tail == 0 {
         return "••••".to_string();
     }
     let start: String = chars[..head].iter().collect();
@@ -4677,8 +4886,10 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
         }
         // `<id>/…` 的成员一般指向它；但模型名本身带 `/`、被别的供应商声明的（如 OpenRouter 的
         // `openai/gpt-5`），以及还能匹配到别家模型的通配符，留着。
-        let remaining = &gateway.providers;
-        for group in &mut gateway.groups {
+        // 共用的那份和各 Agent 自己的路由组都要清（#2972）。
+        let remaining = gateway.providers.clone();
+        let remaining = &remaining;
+        for group in gateway.all_groups_mut().flatten() {
             group
                 .members
                 .retain(|member| route::member_outlives_provider(remaining, id, &member.model));
@@ -4829,7 +5040,30 @@ pub fn save_group(
     store: &GatewayStore,
     input: &GroupInput,
 ) -> anyhow::Result<(GatewaySettings, String)> {
-    store.update(|gateway| save_group_in(gateway, input))
+    save_group_for(store, None, input)
+}
+
+/// 同 [`save_group`]，改的是某个 Agent 自己的路由组（#2972）；`agent` 为空时改共用的那份。
+/// 这个 Agent 第一次改路由组时先从共用的那份复制，别的 Agent 不受影响。
+pub fn save_group_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    input: &GroupInput,
+) -> anyhow::Result<(GatewaySettings, String)> {
+    store.update(|gateway| save_group_in(gateway, agent, input))
+}
+
+/// 要改的那份路由组里按 id 找组。
+fn group_in<'a>(
+    gateway: &'a mut GatewaySettings,
+    agent: Option<&str>,
+    id: &str,
+) -> anyhow::Result<&'a mut GatewayGroup> {
+    gateway
+        .groups_mut_for(agent)
+        .iter_mut()
+        .find(|group| group.id == id)
+        .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))
 }
 
 /// 模型组卡片设置。省略的字段沿用当前设置。
@@ -4849,12 +5083,17 @@ pub fn save_group_settings(
     store: &GatewayStore,
     input: &GroupSettingsInput,
 ) -> anyhow::Result<GatewaySettings> {
+    save_group_settings_for(store, None, input)
+}
+
+/// 同 [`save_group_settings`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn save_group_settings_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    input: &GroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == input.id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{}", input.id))?;
+        let group = group_in(gateway, agent, &input.id)?;
         if let Some(mode) = input.mode {
             group.mode = mode;
         }
@@ -4913,12 +5152,18 @@ pub fn reorder_group_members(
     id: &str,
     models: &[String],
 ) -> anyhow::Result<GatewaySettings> {
+    reorder_group_members_for(store, None, id, models)
+}
+
+/// 同 [`reorder_group_members`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn reorder_group_members_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        let group = group_in(gateway, agent, id)?;
         validate_order_mode(group.mode)?;
         let members = ordered_group_members(
             group
@@ -4939,19 +5184,29 @@ pub fn set_group_enabled(
     id: &str,
     enabled: bool,
 ) -> anyhow::Result<GatewaySettings> {
+    set_group_enabled_for(store, None, id, enabled)
+}
+
+/// 同 [`set_group_enabled`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn set_group_enabled_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+    enabled: bool,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        let group = group_in(gateway, agent, id)?;
         group.disabled = !enabled;
         Ok(())
     })?;
     Ok(gateway)
 }
 
-fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::Result<String> {
+fn save_group_in(
+    gateway: &mut GatewaySettings,
+    agent: Option<&str>,
+    input: &GroupInput,
+) -> anyhow::Result<String> {
     let name = input.name.trim();
     if name.is_empty() {
         bail!("请填写模型组名称");
@@ -4978,12 +5233,14 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
     if members.is_empty() {
         bail!("模型组至少要有一个成员");
     }
+    let groups = gateway.groups_mut_for(agent);
+    let existing = groups.iter().find(|known| known.id == id);
     let mut group = GatewayGroup {
         id: id.clone(),
         name: name.to_string(),
-        disabled: input.disabled.unwrap_or_else(|| {
-            gateway.group(&id).is_some_and(|existing| existing.disabled)
-        }),
+        disabled: input
+            .disabled
+            .unwrap_or_else(|| existing.is_some_and(|existing| existing.disabled)),
         mode: input.mode,
         sticky: input.sticky,
         members,
@@ -4991,8 +5248,7 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
         pick: input.pick.trim().to_string(),
         image_input_model: match &input.image_input_model {
             Some(model) => model.trim().to_string(),
-            None => gateway
-                .group(&id)
+            None => existing
                 .map(|existing| existing.image_input_model.clone())
                 .unwrap_or_default(),
         },
@@ -5002,14 +5258,14 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
     if group.image_input_model.eq_ignore_ascii_case(&own) {
         bail!("图像输入模型不能是这个组自己");
     }
-    match gateway.groups.iter_mut().find(|known| known.id == id) {
+    match groups.iter_mut().find(|known| known.id == id) {
         Some(existing) => {
             // 更新版本写的未知字段跟着原来的组走。
             group.extra = std::mem::take(&mut existing.extra);
             group.cross_provider_multi_agent_v2 = existing.cross_provider_multi_agent_v2;
             *existing = group;
         }
-        None => gateway.groups.push(group),
+        None => groups.push(group),
     }
     Ok(id)
 }
@@ -5184,14 +5440,24 @@ pub fn set_auto_group_enabled(
 
 /// 删除模型组：其它组里引用它的成员一并去掉。
 pub fn delete_group(store: &GatewayStore, id: &str) -> anyhow::Result<GatewaySettings> {
+    delete_group_for(store, None, id)
+}
+
+/// 同 [`delete_group`]，删的是某个 Agent 自己的路由组（#2972），只清这个 Agent 的组里对它的引用。
+pub fn delete_group_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let before = gateway.groups.len();
-        gateway.groups.retain(|group| group.id != id);
-        if gateway.groups.len() == before {
+        let groups = gateway.groups_mut_for(agent);
+        let before = groups.len();
+        groups.retain(|group| group.id != id);
+        if groups.len() == before {
             bail!("模型组不存在：{id}");
         }
         let reference = format!("{GROUP_MODEL_PREFIX}{id}");
-        for group in &mut gateway.groups {
+        for group in groups.iter_mut() {
             group.members.retain(|member| member.model != reference);
             if group.image_input_model.eq_ignore_ascii_case(&reference) {
                 group.image_input_model.clear();
@@ -5672,6 +5938,11 @@ mod tests {
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -5687,8 +5958,11 @@ mod tests {
             outcome.notes
         );
         let gateway = store.load().unwrap();
-        let group = gateway.group(outcome.group.as_deref().unwrap()).unwrap();
+        // 搬的是 Codex 的聚合供应商：建成 Codex 自己的模型组（#2972）。
+        let id = outcome.group.as_deref().unwrap();
+        let group = gateway.groups_for("codex").iter().find(|group| group.id == id).unwrap();
         assert_eq!(group.members.len(), 2, "出错的成员之外照常建组");
+        assert!(gateway.shared_groups().is_empty(), "不进共用的那份");
         assert_eq!(gateway.providers.len(), 2);
         assert!(gateway.providers.iter().all(|provider| provider.linked_codex_relay.is_some()));
     }
@@ -5946,5 +6220,98 @@ mod tests {
         ] {
             assert_eq!(pretty_model_name(raw), pretty, "{raw}");
         }
+    }
+
+    /// 未公布模型（限定名指向成员没声明的模型）走「单模型 profile 重建目录」的回退分支：
+    /// 同一条接线里重复问它，不该重复重建（#3574）。
+    #[test]
+    fn member_catalog_cache_reuses_unpublished_fallback() {
+        use crate::gateway::store::AgentBinding;
+        use crate::settings::{RelayProfile, RelayProtocol};
+
+        let mut relay = RelayProfile {
+            id: "a".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: "https://gateway.test/v1".into(),
+            api_key: "sk-test".into(),
+            ..RelayProfile::default()
+        };
+        relay.model = "m0".into();
+        relay.model_list = "m0\nm1".into();
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(serde_json::from_value(json!({ "relay": relay })).unwrap());
+        let binding = AgentBinding {
+            model: "m0".into(),
+            ..AgentBinding::default()
+        };
+
+        let mut cache = MemberCatalogCache::new(&gateway, &binding);
+        let index = cache.index_of("a").expect("成员要在池里");
+
+        let before = crate::aggregate_catalog::member_catalog_builds();
+        let first = cache.entry(&gateway, index, "unlisted-model");
+        let after_first = crate::aggregate_catalog::member_catalog_builds() - before;
+        let second = cache.entry(&gateway, index, "unlisted-model");
+        let after_second = crate::aggregate_catalog::member_catalog_builds() - before;
+
+        assert!(after_first >= 1, "未公布模型要先走一次回退重建");
+        assert_eq!(first, second, "同一个未公布模型两次结果要一致");
+        assert_eq!(
+            after_second, after_first,
+            "重复问同一个未公布模型不该再重建目录"
+        );
+    }
+
+    #[test]
+    fn refresh_gate_coalesces_overlapping_requests() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = RefreshGate::new();
+        let runs = AtomicUsize::new(0);
+        let started = Barrier::new(2);
+        let release = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                gate.run(|| {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.wait();
+                        release.wait();
+                    }
+                    Ok(())
+                })
+            });
+
+            started.wait();
+            let joiners: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.run(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            for joiner in joiners {
+                assert_eq!(
+                    joiner.join().unwrap().unwrap(),
+                    None,
+                    "重叠的请求应并进正在跑的那一轮"
+                );
+            }
+            release.wait();
+            assert_eq!(leader.join().unwrap().unwrap(), Some(()));
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "第一轮 + 一次补跑");
+        assert_eq!(
+            gate.run(|| Ok(())).unwrap(),
+            Some(()),
+            "跑完之后的新请求自己当 leader"
+        );
     }
 }

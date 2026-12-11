@@ -24,6 +24,13 @@
 
   async function refreshRecentConversationsForHost() {
     try {
+      // 26.1201+（rspack）：manager 搬进了宿主进程，旧的 refresh-recent-conversations-for-host 消息已没有，
+      // 改调宿主 facade 的 refreshRecentConversations（原生删除、导入后刷新列表也是这一个）。
+      if (typeof codexRspackRuntime === "function" && await codexRspackRuntime()) {
+        const client = await codexPlusAppServerClient("local");
+        await client.refreshRecentConversations();
+        return true;
+      }
       const signals = await loadOptionalCodexAppModule("app-server-manager-signals-");
       const sendRequest = Object.values(signals || {}).find((candidate) => {
         if (typeof candidate !== "function") return false;
@@ -108,6 +115,9 @@
     }
     const toast = document.createElement("div");
     toast.className = "codex-delete-toast";
+    toast.setAttribute("data-codex-plus-ext", "builtin-toast");
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
     if (type) toast.dataset.toastType = type;
     const icon = codexPlusToastIcons[type === "warning" ? "warn" : type];
     if (icon) {
@@ -119,14 +129,15 @@
     }
     const text = document.createElement("span");
     text.className = "codex-delete-toast-text";
-    text.textContent = message;
+    text.textContent = typeof codexPlusT === "function" ? codexPlusT(String(message ?? "")) : message;
     toast.appendChild(text);
     if (undoToken) {
       const undo = document.createElement("button");
-      undo.textContent = "撤销";
+      undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
         const result = await postJson("/undo", { undo_token: undoToken });
-        text.textContent = result.message || "撤销完成";
+        const undoneMessage = result.message || "撤销完成";
+        text.textContent = typeof codexPlusT === "function" ? codexPlusT(undoneMessage) : undoneMessage;
         undo.remove();
         if (result.status === "undone") {
           settings.onUndone?.();
@@ -138,7 +149,7 @@
       toast.appendChild(undo);
     } else if (settings.actionLabel && typeof settings.onAction === "function") {
       const action = document.createElement("button");
-      action.textContent = settings.actionLabel;
+      action.textContent = typeof codexPlusT === "function" ? codexPlusT(String(settings.actionLabel)) : settings.actionLabel;
       action.addEventListener("click", async () => {
         action.disabled = true;
         try {
@@ -151,6 +162,13 @@
       });
       toast.appendChild(action);
     }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "codex-delete-toast-close";
+    close.setAttribute("aria-label", typeof codexPlusT === "function" ? codexPlusT("关闭提示") : "关闭提示");
+    close.textContent = "×";
+    close.addEventListener("click", () => dismissCodexPlusToast(toast));
+    toast.appendChild(close);
     document.body.appendChild(toast);
     // append 之后统一重排：此时这条才进入 DOM，索引才是它真实的层号。
     layoutCodexPlusToasts();
@@ -179,10 +197,14 @@
   }
 
   function confirmDelete(title, hostId = "local", uncreated = false) {
-    document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => node.remove());
+    document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
+      node.__codexDeleteConfirmCleanup?.();
+      node.remove();
+    });
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "codex-delete-confirm-overlay";
+      overlay.setAttribute("data-codex-plus-ext", "builtin-delete-confirm");
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
@@ -193,10 +215,24 @@
           </div>
         </div>
       `;
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        codexPlusTranslateInjectedSubtree(overlay);
+      }
+      let done = false;
+      const onKeyDown = (event) => {
+        if (event.key === "Escape") finish(false, event);
+      };
+      const cleanup = () => {
+        window.removeEventListener("keydown", onKeyDown, true);
+      };
+      overlay.__codexDeleteConfirmCleanup = cleanup;
       const finish = (value, event) => {
+        if (done) return;
+        done = true;
         event?.preventDefault();
         event?.stopPropagation();
         event?.target?.blur?.();
+        cleanup();
         overlay.remove();
         resolve(value);
       };
@@ -209,9 +245,7 @@
           finish(true, event);
         }
       }, true);
-      overlay.addEventListener("keydown", (event) => {
-        if (event.key === "Escape") finish(false, event);
-      }, true);
+      window.addEventListener("keydown", onKeyDown, true);
       document.body.appendChild(overlay);
       overlay.querySelector("[data-codex-delete-cancel]")?.focus();
     });
@@ -476,7 +510,7 @@
         if (/^(?:归档对话|置顶对话|Archive (?:chat|thread)|Pin (?:chat|thread))$/i.test(label)) return false;
         const text = (button.textContent || "").trim();
         if (!text) return false;
-        if (text === "确认") return true;
+        if (/^(?:确认|Confirm)$/i.test(text)) return true;
         const rect = button.getBoundingClientRect();
         return rect.width > 0 && rect.width <= 36 && rect.x > (right ??= row.getBoundingClientRect().right) - 50;
       });
@@ -549,7 +583,7 @@
           // 也按规范 uuid 记下，侧栏重建出的同一会话照样隐藏（#2671）。
           hiddenRowIds = hideDeletedSessionRows(rawThreadId, ref.session_id);
           const refreshed = await refreshRecentConversationsForHost();
-          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
+          // 刷新不可用时缓存里仍留着这条会话，只能靠上面的隐藏兜底。
           if (!refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
         }
         showToast(navigationNotice || result.message || "删除成功", {

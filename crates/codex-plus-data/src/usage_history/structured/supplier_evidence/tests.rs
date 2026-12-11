@@ -9,6 +9,7 @@ fn event(number: u8) -> UsageEvent {
     UsageEvent {
         source_end: 0,
         native_response_id: None,
+        terminal_response: None,
         id: [number; 32],
         original_id: [number; 32],
         session: "00000000-0000-4000-8000-000000000001".into(),
@@ -70,7 +71,7 @@ fn apply(cache: &mut Cache, settings: &Path, events: Vec<UsageEvent>) -> Snapsho
         count_cache_available: true,
         ..Snapshot::default()
     };
-    cache.supplement(settings, &mut snapshot);
+    cache.supplement(settings, &mut snapshot, &HashSet::new());
     snapshot
 }
 
@@ -117,6 +118,35 @@ fn positive_preserves_native_and_exposes_model_conflict() {
     let query = Query::parse(&json!({"period":"all"}), original.date).unwrap();
     let response = result.response_page(&query, false, 1, None, None);
     assert_eq!(response["supplierEvidence"]["modelConflictEvents"], 1);
+}
+
+#[test]
+fn prepared_supplier_matches_keep_deferred_and_duplicate_events_unclassified() {
+    let directory = sandbox();
+    let first = event(1);
+    let second = event(2);
+    let third = event(3);
+    let path = settings(
+        directory.path(),
+        vec![row(&first, 1), row(&second, 2), row(&third, 3)],
+    );
+    let mut snapshot = Snapshot {
+        events: vec![first.clone(), second.clone(), second.clone(), third.clone()],
+        ..Snapshot::default()
+    };
+    let mut cache = Cache::default();
+    cache.apply_document(
+        read_document(&path),
+        &mut snapshot,
+        &HashSet::from([third.id]),
+    );
+    assert_eq!(snapshot.events[0].provider, "supplier-test");
+    assert!(snapshot.events[1] == second);
+    assert!(snapshot.events[2] == second);
+    assert!(snapshot.events[3] == third);
+    assert_eq!(snapshot.supplier_evidence["appliedEvents"], 1);
+    assert_eq!(snapshot.supplier_evidence["conflictedEvents"], 2);
+    assert_eq!(snapshot.supplier_evidence["unmatchedRecords"], 2);
 }
 
 #[test]
@@ -371,7 +401,9 @@ fn v1_schema_and_model_guard_remain_strict_and_sources_do_not_mix() {
     index.supplement_legacy_evidence(&path, &mut snapshot);
     assert!(snapshot.events[0] == original);
     assert_eq!(snapshot.provider_evidence["signatureMismatches"], 1);
-    index.supplier_evidence.supplement(&path, &mut snapshot);
+    index
+        .supplier_evidence
+        .supplement(&path, &mut snapshot, &HashSet::new());
     assert_eq!(snapshot.events[0].provider, "supplier-test");
     let mut extra = legacy;
     extra["upstreamModel"] = json!("extra");
@@ -382,7 +414,9 @@ fn v1_schema_and_model_guard_remain_strict_and_sources_do_not_mix() {
         ..Snapshot::default()
     };
     index.supplement_legacy_evidence(&path, &mut fresh);
-    index.supplier_evidence.supplement(&path, &mut fresh);
+    index
+        .supplier_evidence
+        .supplement(&path, &mut fresh, &HashSet::new());
     assert!(fresh.events[0] == original);
 }
 
@@ -465,7 +499,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     fs::create_dir_all(home.join("sessions")).unwrap();
     let home = fs::canonicalize(home).unwrap();
     let path = directory.path().join("settings.json");
-    fs::write(&path, r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#).unwrap();
+    fs::write(&path, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#).unwrap();
     let request_log = directory.path().join("requests.jsonl");
     fs::write(&request_log, "").unwrap();
     let timestamp = (Local::now() - Days::seconds(60)).to_rfc3339();
@@ -592,7 +626,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     let before = opened.metadata().unwrap();
     assert_eq!(
         observed_file_identity(&evidence, &before).unwrap(),
-        identity
+        Some(identity)
     );
     let bytes = fs::read(&evidence).unwrap();
     fs::rename(&evidence, evidence.with_extension("old")).unwrap();
@@ -608,7 +642,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     assert_eq!(replaced.modified().unwrap(), before.modified().unwrap());
     assert_ne!(
         observed_file_identity(&evidence, &replaced).unwrap(),
-        identity
+        Some(identity)
     );
     assert_eq!(
         codex_plus_core::codex_sqlite::opened_file_identity(&opened).unwrap(),

@@ -219,6 +219,149 @@ pub fn auto_choice(gateway: &GatewaySettings) -> Option<ImageOption> {
         .cloned()
 }
 
+/// OpenAI `gpt-image-*` 专属可选参数：Codex 内置生图工具会默认附带，
+/// 但许多第三方非 OpenAI 生图模型/队列会 400 拒收（#3503）。
+const OPENAI_GPT_IMAGE_ONLY_FIELDS: &[&str] = &[
+    "background",
+    "quality",
+    "output_format",
+    "output_compression",
+    "moderation",
+];
+
+/// 第三方生图接口普遍接受的最小通用字段集，用于上游 400 参数拒收时的兜底重试。
+const UNIVERSAL_IMAGE_FIELDS: &[&str] = &[
+    "model",
+    "prompt",
+    "size",
+    "n",
+    "response_format",
+    "ratio",
+    "aspect_ratio",
+];
+
+/// 判断目标上游与模型是否属于 OpenAI 原生生图家族（保留全部 `gpt-image-*` 扩展参数）。
+fn is_openai_image_target(relay: &RelayProfile, model: Option<&str>) -> bool {
+    if is_chatgpt_account(relay) {
+        return true;
+    }
+    let Some(model) = model else {
+        return false;
+    };
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.starts_with("gpt-image")
+        || name.starts_with("chatgpt-image")
+        || name.starts_with("dall-e")
+}
+
+/// 组装发往生图上游的请求体：
+/// - 替换 `model` 字段（若目标显式指定了模型名）；
+/// - 当目标不是 ChatGPT 官方订阅且不是 OpenAI `gpt-image-*` / `dall-e-*` 模型时，
+///   剥离 `background` / `quality` / `output_format` / `output_compression` / `moderation` 等 OpenAI 专属可选字段（#3503）。
+pub fn prepare_request_body(
+    body: &[u8],
+    content_type: &str,
+    relay: &RelayProfile,
+    model: Option<&str>,
+) -> Vec<u8> {
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return match model {
+            Some(model) => rewrite_model(body, content_type, model),
+            None => body.to_vec(),
+        };
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(map) = value.as_object_mut() else {
+        return body.to_vec();
+    };
+    if let Some(model) = model {
+        map.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.to_string()),
+        );
+    }
+    let effective_model = model.or_else(|| map.get("model").and_then(serde_json::Value::as_str));
+    if !is_openai_image_target(relay, effective_model) {
+        for field in OPENAI_GPT_IMAGE_ONLY_FIELDS {
+            map.remove(*field);
+        }
+        normalize_third_party_size(map);
+    }
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// 第三方生图默认尺寸：几乎所有接口都认的 `宽x高` 写法。
+const THIRD_PARTY_DEFAULT_SIZE: &str = "1024x1024";
+
+/// Codex 内置生图工具缺省时发 `size: "auto"`，这是 OpenAI 独有的取值，第三方普遍拒收
+/// （如「size has invalid value "auto"; must be one of: 1K, 2K, 3K, 4K, or WIDTHxHEIGHT」，#3568）。
+/// 合法的 `宽x高` 与 `1K`~`8K` 档位原样透传（用户显式要的尺寸），其余值（auto、空串、非字符串）
+/// 改写成通用默认尺寸；没带 size 的请求不补，交给上游自己的默认值。
+fn normalize_third_party_size(map: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(size) = map.get("size") else {
+        return;
+    };
+    if size.as_str().is_some_and(is_portable_image_size) {
+        return;
+    }
+    map.insert(
+        "size".to_string(),
+        serde_json::Value::String(THIRD_PARTY_DEFAULT_SIZE.to_string()),
+    );
+}
+
+fn is_portable_image_size(size: &str) -> bool {
+    let size = size.trim();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if let Some((width, height)) = size.split_once(['x', 'X', '*']) {
+        return digits(width) && digits(height);
+    }
+    size.strip_suffix(['K', 'k']).is_some_and(digits)
+}
+
+/// 判断上游错误是否像「拒绝了某个不支持的可选参数」（如 `background is not supported` / `unknown parameter`）。
+pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let param_rejected = text.contains("is not supported")
+        || text.contains("unsupported parameter")
+        || text.contains("unknown parameter")
+        || text.contains("unrecognized")
+        || text.contains("extra inputs are not permitted")
+        || text.contains("not allowed");
+    if !param_rejected {
+        return false;
+    }
+    // 排除与请求参数无关的 400（例如模型本身不支持、余额不足等）。
+    !text.contains("insufficient") && !text.contains("quota") && !text.contains("balance")
+}
+
+/// 从 JSON 生图请求体中剥离非通用扩展字段，只保留最小通用字段集；若未发生删减返回 `None`。
+pub fn strip_optional_json_fields(body: &[u8], content_type: &str) -> Option<Vec<u8>> {
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return None;
+    }
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let map = value.as_object_mut()?;
+    let before = map.len();
+    map.retain(|key, _| UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()));
+    if map.len() == before {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
+
 /// 请求里的模型名换成选中的生图模型。JSON（generations）改 `model` 字段；multipart（edits）
 /// 改 `model` 那一段的值，没有这一段就不动（上游按自己的默认模型画）。
 pub fn rewrite_model(body: &[u8], content_type: &str, model: &str) -> Vec<u8> {
@@ -536,5 +679,109 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("name=\"model\"\r\n\r\nflux-1\r\n--b"));
         assert!(text.contains("cat"));
+    }
+
+    #[test]
+    fn prepare_request_body_strips_openai_fields_for_non_openai_models() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "agnes-ai".into();
+        third_party.base_url = "https://example.com/v1".into();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-image-2",
+            "prompt": "a cute cat",
+            "size": "1024x1024",
+            "ratio": "1:1",
+            "background": "transparent",
+            "quality": "high",
+            "output_format": "png",
+            "output_compression": 80,
+            "moderation": "auto"
+        }))
+        .unwrap();
+
+        let rewritten = prepare_request_body(
+            &body,
+            "application/json",
+            &third_party,
+            Some("agnes-image-2.5-flash"),
+        );
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["model"], "agnes-image-2.5-flash");
+        assert_eq!(value["prompt"], "a cute cat");
+        assert_eq!(value["size"], "1024x1024");
+        assert_eq!(value["ratio"], "1:1");
+        assert!(value.get("background").is_none());
+        assert!(value.get("quality").is_none());
+        assert!(value.get("output_format").is_none());
+        assert!(value.get("output_compression").is_none());
+        assert!(value.get("moderation").is_none());
+
+        // OpenAI 原生生图模型保留这些参数。
+        let kept = prepare_request_body(
+            &body,
+            "application/json",
+            &third_party,
+            Some("gpt-image-1"),
+        );
+        let kept_value: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(kept_value["model"], "gpt-image-1");
+        assert_eq!(kept_value["background"], "transparent");
+        assert_eq!(kept_value["quality"], "high");
+    }
+
+    #[test]
+    fn third_party_size_auto_becomes_a_portable_default() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "third".into();
+        third_party.base_url = "https://example.com/v1".into();
+        let size_of = |size: serde_json::Value, model: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"prompt": "cat", "size": size})).unwrap();
+            let out = prepare_request_body(&body, "application/json", &third_party, Some(model));
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()["size"].clone()
+        };
+        assert_eq!(size_of("auto".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of("".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of(serde_json::Value::Null, "seedream-4"), "1024x1024");
+        // 用户显式指定的合法尺寸原样透传。
+        assert_eq!(size_of("2K".into(), "seedream-4"), "2K");
+        assert_eq!(size_of("1536x1024".into(), "seedream-4"), "1536x1024");
+        // OpenAI 生图模型认 auto，不改。
+        assert_eq!(size_of("auto".into(), "gpt-image-1"), "auto");
+        // 没带 size 的不补。
+        let body = br#"{"prompt":"cat"}"#;
+        let out = prepare_request_body(body, "application/json", &third_party, Some("seedream-4"));
+        assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("size").is_none());
+    }
+
+    #[test]
+    fn unsupported_param_detection_and_minimal_fallback_work() {
+        assert!(looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"background is not supported by text image queue","type":"invalid_request"}}"#
+        ));
+        assert!(looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"Unknown parameter: 'style'"}}"#
+        ));
+        assert!(!looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"insufficient quota, model is not supported for free tier"}}"#
+        ));
+        assert!(!looks_like_unsupported_param_error(
+            500,
+            br#"{"error":{"message":"background is not supported"}}"#
+        ));
+
+        let with_extra = br#"{"model":"flux-1","prompt":"cat","size":"1024x1024","style":"vivid","user":"u1"}"#;
+        let stripped = strip_optional_json_fields(with_extra, "application/json").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(value["model"], "flux-1");
+        assert_eq!(value["prompt"], "cat");
+        assert_eq!(value["size"], "1024x1024");
+        assert!(value.get("style").is_none());
+        assert!(value.get("user").is_none());
+        // 再次调用无多余字段可删，返回 None 避免重复请求。
+        assert!(strip_optional_json_fields(&stripped, "application/json").is_none());
     }
 }

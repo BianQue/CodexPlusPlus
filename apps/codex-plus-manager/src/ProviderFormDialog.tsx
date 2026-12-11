@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
@@ -38,7 +38,7 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { RelayHeaderRows } from "./RelayHeaderRows";
@@ -65,9 +65,11 @@ export function ProviderFormDialog({
   onCancel,
   agentPicks,
   windowsEntry,
-  onEditWindows,
+  onEditWindows: onEditWindowsProp,
+  onRefreshQuota,
   keyList,
   accessField,
+  resetCredits,
   submitLabel,
   defaultProtocol,
   renderTabs,
@@ -87,6 +89,8 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  onRefreshQuota?: () => void;
+  resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
@@ -114,11 +118,21 @@ export function ProviderFormDialog({
   const [attempted, setAttempted] = useState(false);
   const [compatOpen, setCompatOpen] = useState<boolean | null>(null);
   const [headersOpen, setHeadersOpen] = useState<boolean | null>(null);
+  // 为每一行 API Key 输入维护稳定 React key 与显隐状态，增删时不因数组 index 错位。
+  const nextKeyRowIdRef = useRef(0);
+  const makeKeyRowId = () => `pf-key-${++nextKeyRowIdRef.current}`;
+  const [keyRowIds, setKeyRowIds] = useState<string[]>(() => draftKeys(draft).map(() => makeKeyRowId()));
+  const [shownKeyRows, setShownKeyRows] = useState<Record<string, boolean>>({});
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
+  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
+  const pendingPicked = pendingPickerModels(picker);
+  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
+  const submitChosenModel = defaultModel(submitDraft);
   const validation = subscriptionEditing
-    ? (!draft.name.trim() ? "名称不能为空" : proxyAddressError(draft.proxy))
-    : validateProviderDraft(draft, editing);
+    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
+    : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
+  const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
   const chosenModel = defaultModel(draft);
   const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
@@ -140,6 +154,12 @@ export function ProviderFormDialog({
   const [initialFirstKey] = useState(() => firstKey);
   const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraft || picker !== null || modelInput.trim() !== "";
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
+  const onEditWindows = onEditWindowsProp
+    ? (list: string[]) => {
+      if (renderTabs) void confirmAction(() => onEditWindowsProp(list));
+      else onEditWindowsProp(list);
+    }
+    : undefined;
   // 自动拉取与竞态保护：记录挂载状态、最新草稿、请求序号、是否已手动点过及上次自动触发签名。
   const mountedRef = useRef(true);
   const fetchSeqRef = useRef(0);
@@ -254,11 +274,22 @@ export function ProviderFormDialog({
   }, [autoFetchSignature, picker]);
 
   const title = form.mode === "edit" ? tf("编辑 {0}", [maskAccountName(form.entry.name)]) : preset ? tf("添加 {0}", [preset.name]) : t("添加自定义供应商");
-  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
+  const keyUrl = !subscriptionEditing && preset?.apiKeyUrl && /^https?:\/\/\S+$/i.test(preset.apiKeyUrl.trim()) ? preset.apiKeyUrl.trim() : "";
+  const openKeyUrl = () => {
+    if (!keyUrl) return;
+    void invoke("open_external_url", { url: keyUrl }).catch(() => undefined);
+  };
+  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
   const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
   const keyHint = editing ? (savedKeys.length ? (keyList ? t("可单独添加、替换、测试或删除 Key") : t("在供应商详情的「Key」一行里单独替换、删除或添加")) : t("留空表示不改")) : preset?.defaultKey ? t("本机服务不校验 Key，保留默认值即可") : t("多个自动轮换");
+  const showFieldErrors = editing || dirty || attempted;
+  const nameInvalid = showFieldErrors && !draft.name.trim();
+  const baseUrlInvalid = showFieldErrors && !subscriptionEditing && !/^https?:\/\/\S+$/i.test(draft.baseUrl.trim());
+  const keysInvalid = showFieldErrors && !subscriptionEditing && !editing && !draft.keys.trim();
+  const proxyInvalid = showFieldErrors && subscriptionEditing && Boolean(proxyAddressError(draft.proxy));
+  const modelsInvalid = showFieldErrors && !subscriptionEditing && !draft.model.trim() && models.length === 0;
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -270,26 +301,40 @@ export function ProviderFormDialog({
         onSubmit={(event) => {
           event.preventDefault();
           setAttempted(true);
-          if (!validation) onSubmit({ ...draft, model: chosenModel });
+          if (!validation) {
+            if (pendingPicked) {
+              setDraft(submitDraft);
+              setPicker(null);
+            }
+            onSubmit({ ...submitDraft, model: submitChosenModel });
+          }
         }}
       >
         <header className="pf-head">
           {preset || editing ? <Avatar baseUrl={draft.baseUrl} name={preset?.name ?? draft.name} /> : <span className="gw-avatar gw-avatar-plus"><Plus className="h-4 w-4" /></span>}
           <div>
             <strong id={titleId}>{title}</strong>
-            <small>{subtitle}</small>
+            {keyUrl ? (
+              <button className="pf-head-link" onClick={openKeyUrl} title={keyUrl} type="button">
+                <span>{subtitle}</span>
+                <ExternalLink aria-hidden="true" />
+              </button>
+            ) : (
+              <small>{subtitle}</small>
+            )}
           </div>
           <button aria-label={t("关闭")} className="pf-icon" onClick={() => void requestClose()} type="button"><X /></button>
         </header>
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
             <div className="pf-grid">
               <label className="pf-field">
                 <span>{t("名称")}</span>
-                <Input onChange={(event) => update({ name: event.currentTarget.value })} placeholder={t("例如 DeepSeek / 自建中转")} value={draft.name} />
+                <Input aria-invalid={nameInvalid || undefined} onChange={(event) => update({ name: event.currentTarget.value })} placeholder={t("例如 DeepSeek / 自建中转")} value={draft.name} />
               </label>
               {!subscriptionEditing ? <div className="pf-field">
                 <span>{t("协议")}</span>
@@ -306,6 +351,7 @@ export function ProviderFormDialog({
             <label className="pf-field">
               <span>{t("地址")}</span>
               <Input
+                aria-invalid={baseUrlInvalid || undefined}
                 className="pf-mono"
                 onChange={(event) => update({ baseUrl: event.currentTarget.value })}
                 placeholder={draft.protocol === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.example.com/v1"}
@@ -316,9 +362,28 @@ export function ProviderFormDialog({
               <div className="pf-field-head">
                 <span>{t("API Key")} <small>{keyHint}</small></span>
                 {savedKeys.length ? null : (
-                  <button className="pf-link" onClick={() => setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]))} type="button">
-                    <Plus />{t("再加一个 Key")}
-                  </button>
+                  <div className="pf-field-actions">
+                    {keyUrl ? (
+                      <button
+                        className="pf-link"
+                        onClick={openKeyUrl}
+                        title={keyUrl}
+                        type="button"
+                      >
+                        <ExternalLink aria-hidden="true" />{t("获取 Key")}
+                      </button>
+                    ) : null}
+                    <button
+                      className="pf-link"
+                      onClick={() => {
+                        setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
+                        setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
+                      }}
+                      type="button"
+                    >
+                      <Plus />{t("再加一个 Key")}
+                    </button>
+                  </div>
                 )}
               </div>
               {savedKeys.length ? (
@@ -328,9 +393,13 @@ export function ProviderFormDialog({
                   </div>
                 )
               ) : null}
-              {savedKeys.length ? null : keys.map((key, index) => (
-                <div className="pf-key" key={index}>
+              {savedKeys.length ? null : keys.map((key, index) => {
+                const rowId = resolvedKeyRowIds[index];
+                const shown = Boolean(shownKeyRows[rowId]);
+                return (
+                <div className="pf-key" key={rowId}>
                   <Input
+                    aria-invalid={keysInvalid || undefined}
                     autoComplete="off"
                     autoFocus={index === 0 && Boolean(preset && !preset.defaultKey)}
                     data-autofocus={index === 0 && Boolean(preset && !preset.defaultKey) ? true : undefined}
@@ -342,20 +411,46 @@ export function ProviderFormDialog({
                     }}
                     placeholder={editing ? t("不改就留空") : "sk-..."}
                     spellCheck={false}
-                    type="password"
+                    type={shown ? "text" : "password"}
                     value={key}
                   />
+                  <button
+                    aria-label={shown ? t("隐藏 API Key") : t("显示 API Key")}
+                    aria-pressed={shown}
+                    className="pf-icon"
+                    onClick={() => setShownKeyRows((previous) => ({ ...previous, [rowId]: !previous[rowId] }))}
+                    title={shown ? t("隐藏 API Key") : t("显示 API Key")}
+                    type="button"
+                  >
+                    {shown ? <EyeOff /> : <Eye />}
+                  </button>
                   {keys.length > 1 ? (
-                    <button aria-label={t("删除这个 Key")} className="pf-icon" onClick={() => setDraft((previous) => withKeys(previous, draftKeys(previous).filter((_, position) => position !== index)))} type="button"><X /></button>
+                    <button
+                      aria-label={t("删除这个 Key")}
+                      className="pf-icon"
+                      onClick={() => {
+                        setKeyRowIds((previous) => previous.filter((_, position) => position !== index));
+                        setShownKeyRows((previous) => {
+                          const next = { ...previous };
+                          delete next[rowId];
+                          return next;
+                        });
+                        setDraft((previous) => withKeys(previous, draftKeys(previous).filter((_, position) => position !== index)));
+                      }}
+                      type="button"
+                    >
+                      <X />
+                    </button>
                   ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
             {editing ? accessField : null}
             </> : (
               <label className="pf-field">
                 <span>{t("HTTP 代理")}</span>
-                <Input onChange={(event) => update({ proxy: event.currentTarget.value })} placeholder="http://127.0.0.1:7890" value={draft.proxy} />
+                <Input aria-invalid={proxyInvalid || undefined} onChange={(event) => update({ proxy: event.currentTarget.value })} placeholder="http://127.0.0.1:7890" value={draft.proxy} />
               </label>
             )}
           </section>
@@ -391,6 +486,7 @@ export function ProviderFormDialog({
                 </span>
               ))}
               <input
+                aria-invalid={modelsInvalid || undefined}
                 aria-label={t("添加模型")}
                 className="pf-chip-input"
                 onBlur={() => { if (modelInput.trim()) { setDraft((previous) => addModel(previous, modelInput)); setModelInput(""); } }}
@@ -419,9 +515,9 @@ export function ProviderFormDialog({
             ) : null}
           </section>
 
-          {(draft.protocol === "responses" || !subscriptionEditing) ? (
+          {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
             <section className="pf-section pf-advanced-section">
-              {(draft.protocol === "responses" || !subscriptionEditing) ? (
+              {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
                 <details
                   className="pf-fold"
                   onToggle={(event) => setCompatOpen(event.currentTarget.open)}
@@ -434,13 +530,14 @@ export function ProviderFormDialog({
                     <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
                   </summary>
                   <div className="pf-fold-body pf-compat-list">
-                    {draft.protocol === "responses" ? (
-                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" />
+                    {draft.protocol === "responses" || draft.protocol === "chatCompletions" ? (
+                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
                     ) : null}
                     {!subscriptionEditing ? (
                       <div className="pf-field">
                         <span>{t("Multi Agent 协议")}</span>
                         <AppSelect
+                          ariaLabel={t("Multi Agent 协议")}
                           onChange={(value) => update({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
                           options={[
                             { value: "auto", label: t("自动（推荐）") },
@@ -483,7 +580,7 @@ export function ProviderFormDialog({
             </section>
           ) : null}
           {subscriptionEditing ? (
-            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
+            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
         </div>
 

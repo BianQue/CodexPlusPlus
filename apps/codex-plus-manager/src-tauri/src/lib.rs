@@ -1,11 +1,14 @@
 mod agent_collaboration_commands;
 mod extension_creator_commands;
+mod deepseek_tools_commands;
+mod image_mcp_commands;
 mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
 pub mod commands;
 mod computer_use_commands;
+mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
@@ -49,6 +52,8 @@ const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
 /// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
 const PENDING_IMPORT_CHANGED_EVENT: &str = "manager-pending-import-changed";
+/// 主窗口 / 托盘面板隐藏或显示时通知前端暂停或恢复轮询（#3623）。
+pub(crate) const WINDOW_VISIBILITY_EVENT: &str = "codex-plus-window-visibility";
 
 pub(crate) fn app_is_exiting() -> bool {
     APP_EXITING.load(Ordering::SeqCst)
@@ -403,6 +408,8 @@ pub fn run() {
             extension_publish_commands::extension_publish_request,
             extension_curation_commands::extension_curation_request,
             extension_creator_commands::extension_creator_request,
+            deepseek_tools_commands::deepseek_tools_request,
+            image_mcp_commands::image_mcp_request,
             commands::backend_version,
             commands::startup_options,
             commands::consume_pending_manager_navigation,
@@ -415,15 +422,20 @@ pub fn run() {
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
             commands::set_codex_multi_instance_windows_sandbox,
+            commands::get_full_access_lock_status,
+            commands::set_full_access_lock,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
+            codex_wsl_sync_commands::codex_wsl_sync_request,
             remote_control_commands::remote_control_request,
             remote_control_commands::chat_robot_request,
             commands::load_request_logs,
             commands::load_request_flow,
             commands::clear_request_logs,
+            commands::reveal_log_file,
+            commands::cancel_request_log_live,
             commands::dictation_local_model_status,
             commands::enable_local_sensevoice_for_claude,
             commands::download_dictation_local_model,
@@ -505,6 +517,7 @@ pub fn run() {
             gateway_commands::save_gateway_model_suffix,
             gateway_commands::save_gateway_local_login_discovery,
             gateway_commands::save_gateway_responses_websocket,
+            gateway_commands::save_gateway_redaction,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
             gateway_commands::save_gateway_auto_group_settings,
@@ -531,6 +544,8 @@ pub fn run() {
             gateway_commands::delete_gateway_provider_key,
             gateway_commands::test_gateway_provider,
             gateway_commands::cancel_gateway_provider_test,
+            gateway_commands::probe_gateway_model_reasoning_levels,
+            gateway_commands::cancel_gateway_model_reasoning_probe,
             gateway_commands::refresh_gateway_reset_credits,
             gateway_commands::consume_gateway_reset_card,
             gateway_commands::abandon_gateway_reset_operation,
@@ -563,6 +578,8 @@ pub fn run() {
             gateway_commands::resume_agent_session,
             gateway_commands::delete_agent_session,
             gateway_commands::login_gateway_chatgpt,
+            gateway_commands::import_gateway_chatgpt_auth_json,
+            gateway_commands::copy_gateway_provider_to_direct,
             gateway_commands::start_gateway_copilot_login,
             gateway_commands::finish_gateway_copilot_login,
             gateway_commands::login_gateway_grok,
@@ -811,7 +828,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -834,6 +851,37 @@ pub fn run() {
                     "error": error.to_string()
                 }),
             );
+        }
+    }
+}
+
+/// 网页拓展安装链接（codexplusplus://v1/extension/install?repo=owner/repo）：存为待确认安装，
+/// 界面读到后切到拓展页并弹出权限确认框，绝不静默安装。
+pub fn handle_extension_install_url(url: &str) -> bool {
+    if !codex_plus_core::extension_install_link::is_extension_install_url(url) {
+        return false;
+    }
+    match codex_plus_core::extension_install_link::save_pending_extension_install_from_url(url) {
+        Ok(link) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.pending",
+                serde_json::json!({
+                    "repo": link.repo,
+                    "id": link.id,
+                    "channel": link.channel,
+                    "source": link.source,
+                }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.failed",
+                serde_json::json!({
+                    "error": error.to_string()
+                }),
+            );
+            false
         }
     }
 }
@@ -1150,6 +1198,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             // 同步框架状态，否则后续 hide() 会被当作重复操作而跳过。
             #[cfg(windows)]
             let _ = focus_event_window.show();
+            sync_webview_visibility(&focus_event_window, true);
             let _ = focus_event_window.emit(MANAGER_NAVIGATION_EVENT, ());
         }
         WindowEvent::Destroyed => {
@@ -1168,6 +1217,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             #[cfg(windows)]
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
+            sync_webview_visibility(&close_event_window, false);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
             lightweight::schedule_release(&close_event_app);
@@ -1188,8 +1238,26 @@ fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     let app_handle = window.app_handle();
     lightweight::remember_geometry(&window);
     let _ = window.hide();
+    sync_webview_visibility(&window, false);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
+}
+
+/// 同步底层 WebView 的可见状态并通知前端（#3623）：
+/// Tauri v2 的 `WebviewWindow::hide()` 在 Windows 上只调 Win32 `ShowWindow(SW_HIDE)`，
+/// 不会调 `ICoreWebView2Controller::SetIsVisible(FALSE)`，导致 WebView2 隐藏到托盘后
+/// `document.visibilityState` 长期保持 `"visible"`、前端轮询继续唤醒主进程。
+pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    visible: bool,
+) {
+    let webview: &tauri::Webview<R> = window.as_ref();
+    if visible {
+        let _ = webview.show();
+    } else {
+        let _ = webview.hide();
+    }
+    let _ = window.emit(WINDOW_VISIBILITY_EVENT, visible);
 }
 
 #[tauri::command]
@@ -1235,6 +1303,7 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     };
     set_manager_activation_policy(app_handle, true);
     let _ = window.unminimize();
+    sync_webview_visibility(&window, true);
     let _ = window.show();
     if created && lightweight::was_maximized() {
         let _ = window.maximize();

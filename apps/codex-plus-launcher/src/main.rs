@@ -1128,6 +1128,13 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
     // 于是「切换登录方式后 model_provider 没跟着切换」「历史会话没被自动修复」，
     // 只有管理工具的「重启」才生效（issue #2080）。失败不阻断激活，只记日志。
     run_activation_provider_sync(&hooks, &settings).await;
+    if settings.chatgpt_compat_enabled {
+        codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
+            &codex_plus_core::relay_config::default_codex_home_dir(),
+            &settings,
+        )
+        .await;
+    }
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
@@ -1802,6 +1809,20 @@ impl BridgeDataService for LauncherDataService {
         })
         .await
         .map_err(|error| anyhow::anyhow!("usage executions task failed: {error}"))
+    }
+
+    async fn usage_execution_detail(&self, query: Value) -> anyhow::Result<Value> {
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = READS.try_acquire() else {
+            return Ok(json!({"status":"unavailable","reason":"busy","message":"工具详情正在读取，请稍后重试"}));
+        };
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            codex_plus_data::usage_history::query_execution_detail(&home, &query)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("usage execution detail task failed: {error}"))
     }
 
     async fn usage_archive(&self, request: Value) -> anyhow::Result<Value> {

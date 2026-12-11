@@ -32,6 +32,22 @@ fn main() {
         }
         return;
     }
+    // DeepSeek 工具（联网搜索 / 网页读取）的 MCP：由 Codex、Claude Code 等客户端拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::deepseek_tools::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::deepseek_tools::run_mcp(&args[2..]) {
+            eprintln!("DeepSeek 工具 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // 生图 MCP：把本地服务里的生图模型交给 Claude Code 等客户端，由它们按 MCP 配置拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::image_mcp::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::image_mcp::run_mcp(&args[2..]) {
+            eprintln!("生图 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Claude Code 的 Stop / SubagentStop 钩子调用：只往 spool 里记一行，不启动 GUI。
     // 第二个参数是安装时固化的 state 目录（钩子不继承 CODEX_PLUS_STATE_DIR）。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-browser-turn-end") {
@@ -164,6 +180,8 @@ fn main() {
             if codex_plus_manager_lib::handle_dream_skin_url(&arg) {
                 codex_plus_manager_lib::focus_existing_manager_window();
             }
+        } else if codex_plus_manager_lib::handle_extension_install_url(&arg) {
+            codex_plus_manager_lib::focus_existing_manager_window();
         } else if codex_plus_manager_lib::handle_provider_import_url(&arg) {
             codex_plus_manager_lib::focus_existing_manager_window();
         }

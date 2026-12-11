@@ -312,6 +312,10 @@ pub trait BridgeDataService: Send + Sync {
     async fn usage_executions(&self, _query: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","complete":false}))
     }
+    /// 按调用读取已索引的本机工具原文，不接受路径或 URL。
+    async fn usage_execution_detail(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable"}))
+    }
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
@@ -746,6 +750,18 @@ pub async fn handle_bridge_request(
         "/stepwise/test" => {
             stepwise_test_value(ctx.settings.get_settings().await, payload.clone()).await
         }
+        "/prompt/enhance" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or_default().to_string();
+                let locale = payload.get("locale").and_then(Value::as_str).unwrap_or_default().to_string();
+                match crate::stepwise::enhance_prompt(&prompt, &locale, &settings).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Ok(json!({ "status": "failed", "message": error.to_string() })),
+                }
+            }
+            Err(error) => Err(error),
+        },
+        "/skills/quick-list" => Ok(quick_list_skills_value()),
         "/delete" => {
             let session = session_from_payload(&payload);
             match session.require_local_delete() {
@@ -808,6 +824,25 @@ pub async fn handle_bridge_request(
                     json!({"status":"unavailable","enabled":false,"complete":false,
                     "message":"本机用量历史未开启或设置不可用"}),
                 )
+            }
+        },
+        "/usage/execution-detail" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => {
+                if !ctx.settings.extension_route_declared(path) {
+                    return json!({"status":"unavailable","reason":"extension-route-not-declared"});
+                }
+                ctx.data.usage_execution_detail(payload.clone()).await
+            }
+            Ok(false) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({
+                    "status":"unavailable","enabled":false,"permission":"history",
+                    "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+                }))
+            }
+            Err(error) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({"status":"unavailable","message":error.to_string()}))
             }
         },
         // 大肥鱼（Agent 桌宠拓展）的数据路由：拓展白名单里开放，但只有启用中的拓展在清单里声明了它才干活。
@@ -1579,6 +1614,7 @@ fn public_settings_value(settings: &BackendSettings, codex_app_version: String) 
         "codexPlusVersion": crate::version::VERSION,
         "codexAppVersion": codex_app_version,
         "enhancementsEnabled": settings.enhancements_enabled,
+        "uiLanguage": settings.ui_language,
         "relayProfilesEnabled": settings.relay_profiles_enabled,
         "activeProfile": public_active_relay_profile(settings),
         "modelCatalogFingerprint": model_catalog_fingerprint(settings),
@@ -1658,6 +1694,11 @@ mod dictation_privacy_tests {
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -1915,6 +1956,71 @@ async fn stepwise_test_value(
 ) -> anyhow::Result<Value> {
     let settings = crate::stepwise::settings_with_payload(result?, &payload);
     crate::stepwise::test_connection(&settings).await
+}
+
+/// 轻量只读接口（#3232）：列出当前 `$CODEX_HOME/skills` 与 `~/.agents/skills` 下可用的 Skill 名称与说明，
+/// 供 Codex 输入框 `/` 斜杠触发条使用。
+fn quick_list_skills_value() -> Value {
+    let mut roots = vec![crate::codex_home::default_codex_home_dir().join("skills")];
+    if let Some(base) = crate::user_dirs::BaseDirs::new() {
+        roots.push(base.home_dir().join(".agents").join("skills"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut skills = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let id = entry.file_name().to_string_lossy().to_string();
+            if id.starts_with('.') || !path.is_dir() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let manifest = path.join("SKILL.md");
+            if !manifest.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap_or_default();
+            let (name, description) = parse_skill_frontmatter_brief(&text, &id);
+            skills.push(json!({
+                "id": id,
+                "name": name,
+                "description": description,
+            }));
+        }
+    }
+    skills.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    json!({
+        "status": "ok",
+        "skills": skills,
+    })
+}
+
+fn parse_skill_frontmatter_brief(text: &str, fallback_id: &str) -> (String, String) {
+    let mut name = fallback_id.to_string();
+    let mut description = String::new();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) == Some("---") {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("name:") {
+                let v = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !v.is_empty() {
+                    name = v.to_string();
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("description:") {
+                let v = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !v.is_empty() {
+                    description = v.to_string();
+                }
+            }
+        }
+    }
+    (name, description)
 }
 
 async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {

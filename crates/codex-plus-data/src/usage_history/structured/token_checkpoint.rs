@@ -36,6 +36,8 @@ struct Observation {
     native_response: Option<(Box<str>, bool)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_response_delayed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_response: Option<Box<str>>,
     turn: String,
     model: String,
     timestamp: String,
@@ -49,9 +51,11 @@ struct Observation {
     count_pending: bool,
     rollout_position: Option<(u64, u64, u64)>,
     provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provider_source: Option<String>,
     role: String,
     inherited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     legacy_identity: Option<Box<LegacyIdentity>>,
     context_conflicts: ContextConflicts,
 }
@@ -67,6 +71,7 @@ impl Observation {
                 .native_response_id
                 .as_ref()
                 .and_then(|receipt| receipt.delayed_at),
+            terminal_response: event.terminal_response.clone(),
             turn: event.turn.clone(),
             model: event.model.clone(),
             timestamp: event.timestamp.clone(),
@@ -104,6 +109,7 @@ impl Observation {
                     delayed_at: self.native_response_delayed_at,
                 }
             }),
+            terminal_response: self.terminal_response,
             id,
             original_id,
             session,
@@ -172,7 +178,7 @@ struct Checkpoint {
 impl Checkpoint {
     fn capture(state: &FileState) -> (u64, Self) {
         // 未处理的尾行留在原会话文件，重开后从该行起点重读。
-        let offset = state.offset - state.pending.len() as u64;
+        let offset = state.committed_offset();
         (
             offset,
             Self {
@@ -196,7 +202,7 @@ impl Checkpoint {
                 stamp: state.stamp,
                 resume_pending: state.resume_pending
                     || state.reader.is_some()
-                    || !state.pending.is_empty(),
+                    || state.committed_offset() != state.offset,
                 session: state.session.clone(),
                 model: state.model.clone(),
                 model_unavailable: state.model_unavailable,

@@ -23,6 +23,21 @@
       const urls = codexAppAssetCandidateUrls().filter((url) => /\.js(\?|$)/.test(url));
       urls.sort((left, right) => Number(right.includes("app-shared")) - Number(left.includes("app-shared")));
       const found = {};
+      const classify = (exports) => {
+        if (!exports || (typeof exports !== "object" && typeof exports !== "function")) return;
+        try {
+          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
+          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
+          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
+          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+        } catch {}
+      };
+      // rspack 版（26.1201+）：React 这些 CJS 依赖就在已初始化模块缓存里，exports 即模块本身。
+      const runtime = await codexRspackRuntime();
+      if (runtime) {
+        for (const exports of codexRspackModuleExports(runtime)) classify(exports);
+        if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
+      }
       for (const url of urls) {
         let module;
         try {
@@ -43,11 +58,7 @@
           } catch {
             continue;
           }
-          if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
-          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
-          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
-          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
-          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+          classify(exports);
         }
         if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
       }
@@ -433,13 +444,14 @@
         held.clear();
         reset();
       };
-      document.addEventListener("keydown", keydown);
-      document.addEventListener("keyup", keyup, true);
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
+      keyTarget.addEventListener("keydown", keydown, true);
+      keyTarget.addEventListener("keyup", keyup, true);
       for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.addEventListener(type, reset, true);
       globalThis.addEventListener?.("blur", blur);
       keyboard = () => {
-        document.removeEventListener?.("keydown", keydown);
-        document.removeEventListener?.("keyup", keyup, true);
+        keyTarget.removeEventListener?.("keydown", keydown, true);
+        keyTarget.removeEventListener?.("keyup", keyup, true);
         for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.removeEventListener?.(type, reset, true);
         globalThis.removeEventListener?.("blur", blur);
         keyboard = null;

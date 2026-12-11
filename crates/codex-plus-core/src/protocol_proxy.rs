@@ -17,6 +17,7 @@ use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
 mod local_compaction;
+mod responses_tool_retry;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -854,11 +855,23 @@ async fn read_responses_stream_for_buffering(
         }
         let chunk = match tokio::time::timeout(remaining, upstream.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            // 没见到终态就 EOF / 读流出错：上游半途断流。整段缓冲时还没向客户端写出任何字节，
+            // 记成可重试的终态失败，交给「请求避震」重发（#3563）；不能当成正常结束。
+            Ok(Ok(None)) | Ok(Err(_)) => {
                 return BufferedResponsesStream::Complete {
                     body: buffered,
                     first_output_at_ms,
-                    terminal_failure: None,
+                    terminal_failure: Some((
+                        Some(STREAM_INCOMPLETE_CODE.to_string()),
+                        Some("upstream stream ended before response.completed".to_string()),
+                    )),
+                };
+            }
+            // 等满了整段缓冲时限：上游还在输出，已读部分作为前缀接着流式转发，不截断。
+            Err(_) => {
+                return BufferedResponsesStream::Overflow {
+                    prefix: buffered,
+                    first_output_at_ms,
                 };
             }
         };
@@ -1280,11 +1293,17 @@ fn stream_failure_detail(code: Option<&str>, message: Option<&str>) -> String {
 
 /// 流内终态失败是否值得重试。只认容量/过载，避免把上下文超限等永久错误重放；
 /// 额度耗尽、登录失效即使文案里带 overloaded 也不重试。
+/// 整段缓冲读到 EOF 却没有终态事件时记的失败码（#3563）。
+const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
+
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
     }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
+    if code == STREAM_INCOMPLETE_CODE {
+        return true;
+    }
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
     // 其它上游也会用 capacity / overloaded 系列 code。
     if code.contains("overload")
@@ -3846,9 +3865,12 @@ fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
                             })
                     });
             }
+            if item.get("encrypted_content").is_some() {
+                return true;
+            }
             item.get("content")
                 .is_some_and(message_content_has_unreadable_encrypted_content)
-        };
+        }
     let mut degraded = 0;
     match body.get_mut("input") {
         Some(Value::Array(items)) => {
@@ -4451,17 +4473,28 @@ async fn open_responses_proxy_request_once(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    // 聚合指定了审批成员（#2703）时，codex-auto-review 先按它解析，
-    // 不再交给默认成员 / 轮转（默认成员是官方登录时会消耗官方额度）。
+    // 聚合指定了审批成员（#2703）、记忆成员（#3539）或命名成员（#3560）时，对应请求先按指定成员解析，
+    // 不再交给默认成员 / 轮转（不可用时直接 400 报错，绝不静默改派）。
     let aggregate_model = match if forced.is_some() {
         Ok(None)
     } else {
-        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model).and_then(
-            |binding| match binding {
+        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model)
+            .and_then(|binding| match binding {
+                Some(binding) => Ok(Some(binding)),
+                None => crate::aggregate_catalog::resolve_title_member(
+                    &settings,
+                    &source_model,
+                    &request_json,
+                ),
+            })
+            .and_then(|binding| match binding {
+                Some(binding) => Ok(Some(binding)),
+                None => crate::aggregate_catalog::resolve_memory_member(&settings, &source_model),
+            })
+            .and_then(|binding| match binding {
                 Some(binding) => Ok(Some(binding)),
                 None => crate::aggregate_catalog::resolve_active_model(&settings, &source_model),
-            },
-        )
+            })
     } {
         Ok(binding) => binding,
         Err(error) => {
@@ -4598,6 +4631,10 @@ async fn open_responses_proxy_request_once(
     let mut foreign_compaction_dropped = false;
     // 上游不收推理项的明文 content、已清空后重发过（#2917）：每个请求只重发这一次，不占上面两项的预算。
     let mut reasoning_content_retried = false;
+    // 上游明确拒收别家签发的压缩检查点、已生成文字交接后重发过（#3533）：每个请求最多一次。
+    let mut foreign_compaction_handoff_retried = false;
+    // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
+    let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -4624,6 +4661,9 @@ async fn open_responses_proxy_request_once(
                 ..Default::default()
             };
         }
+        // 工具拒收重发：直接用上一次实际发出的请求体，不再过中间件和兼容改写，免得改写两遍。
+        let tool_replay = tool_retry.begin_attempt(attempt);
+        let replaying_tool_request = tool_replay.is_some();
         request_attempt += 1;
         if let Some(id) = live_request_id {
             crate::request_log::update_running_retry(
@@ -4845,6 +4885,48 @@ async fn open_responses_proxy_request_once(
         // 被拒记忆按「供应商 + 这次实际使用的 Key / 账号」分开记（网关展开的 Key 候选、本地代理选中的 Key 都在
         // relay.api_key 里；官方登录成员按账号）。
         let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
+        // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
+        // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
+        if crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
+            && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                session_headers.thread_id,
+                session_headers.session_id,
+                &upstream_body,
+            )
+            && let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(&upstream_body)
+        {
+            let state_dir = crate::paths::default_app_state_dir();
+            let scope_clone = foreign_scope.clone();
+            let thread_clone = thread_id.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                crate::foreign_compaction_handoff::cached_handoff_for_scope(
+                    &state_dir,
+                    &scope_clone,
+                    &thread_clone,
+                    &digest,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(summary) = cached {
+                let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
+                    &mut upstream_body,
+                    &summary,
+                );
+                if replaced > 0 {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.foreign_compaction_handoff_applied",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "replaced": replaced,
+                            "source": "remembered"
+                        }),
+                    );
+                }
+            }
+        }
         let mut compaction_dropped_now = false;
         if foreign_reasoning_handled {
             // reasoning 与 compaction / compaction_summary 项一并按记忆提前去掉。
@@ -4943,7 +5025,9 @@ async fn open_responses_proxy_request_once(
         {
             upstream_context["__credential"] = json!({ "apiKey": relay.api_key.trim(), "protocol": relay.protocol });
         }
-        if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
+        if let Some(body) = tool_replay {
+            upstream_body = body;
+        } else if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
         .await
         {
             return Ok(extension_rejected_response(&reason)?);
@@ -5048,7 +5132,8 @@ async fn open_responses_proxy_request_once(
                     &relay.id, &builder.build()?, &upstream_body, &user_agent,
                 ));
             }
-            if key.as_ref().is_some_and(crate::responses_exec_transport::cached)
+            if !replaying_tool_request
+                && key.as_ref().is_some_and(crate::responses_exec_transport::cached)
                 && let Ok(adapted) = crate::responses_exec::adapt_request(upstream_body.clone())
             {
                 upstream_body = adapted;
@@ -5190,13 +5275,18 @@ async fn open_responses_proxy_request_once(
         // 去掉一批加密项（先推理、后压缩结果）后对同一候选重发；没报这个错的请求不预读、不改动。
         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
+        // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
+        let foreign_compaction_possible = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let content_rejection_possible = !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
-        if foreign_reasoning_handled
-            && (400..500).contains(&status_code)
-            && (foreign_rejection_possible || content_rejection_possible)
+        let inspect_foreign_reasoning =
+            foreign_reasoning_handled && (foreign_rejection_possible || content_rejection_possible);
+        if (400..500).contains(&status_code)
+            && (foreign_compaction_possible || inspect_foreign_reasoning)
         {
             let mut error_text = String::new();
             let mut rejection = None;
@@ -5204,13 +5294,19 @@ async fn open_responses_proxy_request_once(
             let inspected = crate::responses_exec_transport::inspect_error_body(
                 upstream,
                 |status, _, body| {
-                    if content_rejection_possible
+                    if foreign_reasoning_handled
+                        && content_rejection_possible
                         && crate::foreign_reasoning::is_reasoning_content_rejection(
                             status, body, sent_body,
                         )
                     {
                         rejection = Some(HistoryRejection::ReasoningContent);
-                    } else if foreign_rejection_possible
+                    } else if foreign_compaction_possible
+                        && crate::foreign_reasoning::is_foreign_compaction_rejection(status, body)
+                    {
+                        rejection = Some(HistoryRejection::ForeignCompaction);
+                    } else if foreign_reasoning_handled
+                        && foreign_rejection_possible
                         && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status, body)
                     {
                         rejection = Some(HistoryRejection::EncryptedContent);
@@ -5223,8 +5319,8 @@ async fn open_responses_proxy_request_once(
             )
             .await;
             match inspected {
-                Ok((_, true))
-                    if match rejection {
+                Ok((response, true)) => {
+                    let retried = match rejection {
                         Some(HistoryRejection::ReasoningContent) => {
                             prepare_reasoning_content_retry(
                                 &relay,
@@ -5235,6 +5331,24 @@ async fn open_responses_proxy_request_once(
                                 &mut retry_reasons,
                                 &foreign_scope,
                             )
+                        }
+                        Some(HistoryRejection::ForeignCompaction) => {
+                            prepare_foreign_compaction_handoff(
+                                &relay,
+                                &endpoint,
+                                &upstream_body,
+                                wire_api,
+                                original_user_agent,
+                                beta_features,
+                                session_headers,
+                                official_credential.as_ref(),
+                                "http_status",
+                                is_stream,
+                                &mut foreign_compaction_handoff_retried,
+                                &mut retry_reasons,
+                                &foreign_scope,
+                            )
+                            .await
                         }
                         Some(HistoryRejection::EncryptedContent) => {
                             prepare_foreign_reasoning_retry(
@@ -5250,10 +5364,12 @@ async fn open_responses_proxy_request_once(
                             )
                         }
                         None => false,
-                    } =>
-                {
-                    candidate_index = attempt;
-                    continue 'request_attempts;
+                    };
+                    if retried {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    upstream = response;
                 }
                 Ok((response, _)) => upstream = response,
                 Err(error) => {
@@ -5680,14 +5796,16 @@ async fn open_responses_proxy_request_once(
             }
             // 已经没有可切换的成员：命中用户在「请求避震」里选的状态码就退避后对这同一个候选重发。
             // 此时还没向 Agent 写出任何字节，可以整次重发。网关模式下 429 交给网关冷却这个模型；
-            // 网关后面还有候选时也不在这里等，交回去立即换。
-            if let Some(retry) = auto_retry.as_ref().filter(|retry| {
-                retry.retries_status(status_code)
-                    && !(gateway_forced && status_code == 429)
-                    // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
-                    && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
-                    && retry.remaining > 0
-            }) {
+            // 网关后面还有候选时也不在这里等，交回去立即换；409 owner conflict 严禁重发（#3509）。
+            if !owner_conflict
+                && let Some(retry) = auto_retry.as_ref().filter(|retry| {
+                    retry.retries_status(status_code)
+                        && !(gateway_forced && status_code == 429)
+                        // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
+                        && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
+                        && retry.remaining > 0
+                })
+            {
                 // 先把错误体读进来：额度耗尽 / 登录失效重试也不会好，按网关同一套分类认出来就不重试。
                 // 不重试时把重建的响应（原状态码、响应头、响应体）原样交回。
                 let headers = upstream.headers().clone();
@@ -5749,12 +5867,17 @@ async fn open_responses_proxy_request_once(
         // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
         // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
         // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
+        let foreign_compaction_stream_watch = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_stream_watch = foreign_reasoning_handled
             && foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let reasoning_content_watch = foreign_reasoning_handled
             && !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
+        // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
+        let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
         let mut stream_prefix = Vec::new();
         if is_stream
             && (200..300).contains(&status_code)
@@ -5771,6 +5894,16 @@ async fn open_responses_proxy_request_once(
                     first_output_at_ms,
                     terminal_failure,
                 } => {
+                    // 整段缓冲：还没向 Codex 写出任何字节，流内拒收工具声明（#3565）就对同一成员重发。
+                    if tool_rejection_watch
+                        && let Some((code, message)) = terminal_failure.as_ref()
+                        && let Some(action) =
+                            tool_retry.prepare(&mut upstream_body, code.as_deref(), message.as_deref())
+                    {
+                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
                     if let Some(first_output_at_ms) = first_output_at_ms {
                         request_trace.first_output_at_ms = Some(first_output_at_ms);
                     }
@@ -5792,6 +5925,33 @@ async fn open_responses_proxy_request_once(
                             &mut retry_reasons,
                             &foreign_scope,
                         )
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    // 整段缓冲：流内明确拒收外来压缩检查点时，生成文字交接后重发一次（#3533）。
+                    if foreign_compaction_stream_watch
+                        && let Some((code, message)) = terminal_failure.as_ref()
+                        && crate::foreign_reasoning::is_foreign_compaction_stream_failure(
+                            code.as_deref(),
+                            message.as_deref(),
+                        )
+                        && prepare_foreign_compaction_handoff(
+                            &relay,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
+                            original_user_agent,
+                            beta_features,
+                            session_headers,
+                            official_credential.as_ref(),
+                            "buffered_stream",
+                            is_stream,
+                            &mut foreign_compaction_handoff_retried,
+                            &mut retry_reasons,
+                            &foreign_scope,
+                        )
+                        .await
                     {
                         candidate_index = attempt;
                         continue 'request_attempts;
@@ -5892,7 +6052,11 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && (auto_retry.is_some() || foreign_stream_watch || reasoning_content_watch)
+            && (auto_retry.is_some()
+                || foreign_compaction_stream_watch
+                || foreign_stream_watch
+                || reasoning_content_watch
+                || tool_rejection_watch)
         {
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
@@ -5924,6 +6088,15 @@ async fn open_responses_proxy_request_once(
                     message,
                     first_output_at_ms,
                 } => {
+                    // 预读还没提交给 Codex：流内拒收工具声明（#3565）就对同一成员重发。
+                    if tool_rejection_watch
+                        && let Some(action) =
+                            tool_retry.prepare(&mut upstream_body, code.as_deref(), message.as_deref())
+                    {
+                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
                     // 预读还没提交给 Codex：流内拒收推理明文（#2917）就清空后对同一候选重发。
                     if reasoning_content_watch
                         && crate::foreign_reasoning::is_reasoning_content_stream_failure(
@@ -5940,6 +6113,32 @@ async fn open_responses_proxy_request_once(
                             &mut retry_reasons,
                             &foreign_scope,
                         )
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    // 预读还没提交给 Codex：流内明确拒收外来压缩检查点时生成文字交接重发一次（#3533）。
+                    if foreign_compaction_stream_watch
+                        && crate::foreign_reasoning::is_foreign_compaction_stream_failure(
+                            code.as_deref(),
+                            message.as_deref(),
+                        )
+                        && prepare_foreign_compaction_handoff(
+                            &relay,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
+                            original_user_agent,
+                            beta_features,
+                            session_headers,
+                            official_credential.as_ref(),
+                            "stream",
+                            is_stream,
+                            &mut foreign_compaction_handoff_retried,
+                            &mut retry_reasons,
+                            &foreign_scope,
+                        )
+                        .await
                     {
                         candidate_index = attempt;
                         continue 'request_attempts;
@@ -6095,6 +6294,26 @@ fn log_foreign_compaction_dropped(
 
 /// 把重试原因写进请求日志轨迹。去掉过别家压缩上下文时追加
 /// [`crate::foreign_reasoning::COMPACTION_DROPPED_REASON`]，它只是说明，不计入自动重试次数。
+/// 工具拒收重发记进请求日志的重试原因和诊断日志（#3565）。
+fn record_responses_tool_retry(
+    relay: &crate::settings::RelayProfile,
+    action: responses_tool_retry::ToolRetryAction,
+    request_attempt: usize,
+    retry_reasons: &mut Vec<String>,
+) {
+    let reason = action.reason();
+    retry_reasons.push(reason.to_string());
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.responses_tool_retry",
+        json!({
+            "relayId": relay.id,
+            "relayName": relay.name,
+            "requestAttempt": request_attempt,
+            "reason": reason,
+        }),
+    );
+}
+
 fn fill_retry_trace(
     trace: &mut crate::request_log::RequestTrace,
     retry_reasons: &[String],
@@ -6158,6 +6377,164 @@ enum HistoryRejection {
     EncryptedContent,
     /// 推理项不许带明文 content（#2917）。
     ReasoningContent,
+    /// 外来原生压缩检查点无法被目标供应商读取或转换（#3533）。
+    ForeignCompaction,
+}
+
+/// 上游明确拒收外来压缩检查点（#3533）：按 `(thread_id, digest)` 粒度加锁，
+/// 从本机可见 rollout 读取历史并生成文字交接（摘要请求失败时回退为可见历史交接），
+/// 按 `scope` 写入缓存后由调用方重发当前候选一次。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_foreign_compaction_handoff(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    stage: &str,
+    is_stream: bool,
+    retried: &mut bool,
+    retry_reasons: &mut Vec<String>,
+    scope: &str,
+) -> bool {
+    let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+        session_headers.thread_id,
+        session_headers.session_id,
+        upstream_body,
+    ) else {
+        return false;
+    };
+    let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(upstream_body) else {
+        return false;
+    };
+    let _guard = crate::foreign_compaction_handoff::lock_handoff_key(&thread_id, &digest).await;
+
+    let state_dir = crate::paths::default_app_state_dir();
+    let codex_home = crate::codex_sqlite::default_codex_home_dir();
+
+    // 并发或其它 scope 可能已经为同一 (thread_id, digest) 生成过交接文本，直接复用并登记当前 scope。
+    let state_for_lookup = state_dir.clone();
+    let thread_for_lookup = thread_id.clone();
+    let digest_for_lookup = digest.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::cached_summary_any_scope(
+            &state_for_lookup,
+            &thread_for_lookup,
+            &digest_for_lookup,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let (summary, used_fallback) = if let Some(cached) = existing {
+        (cached, false)
+    } else {
+        let home_for_read = codex_home.clone();
+        let thread_for_read = thread_id.clone();
+        let transcript = match tokio::task::spawn_blocking(move || {
+            crate::foreign_compaction_handoff::visible_transcript(&home_for_read, &thread_for_read)
+        })
+        .await
+        {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.foreign_compaction_handoff_transcript_failed",
+                    json!({
+                        "relayId": relay.id,
+                        "relayName": relay.name,
+                        "stage": stage,
+                        "error": error.to_string(),
+                    }),
+                );
+                return false;
+            }
+            Err(_) => return false,
+        };
+
+        let model = upstream_body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&relay.model);
+        let summary_request = json!({
+            "model": model,
+            "instructions": crate::foreign_compaction_handoff::SUMMARY_INSTRUCTION,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": transcript }]
+            }],
+            "stream": false,
+            "store": false
+        });
+        let summary_attempt = match send_responses_upstream_request(
+            relay,
+            endpoint,
+            &summary_request,
+            wire_api,
+            false,
+            original_user_agent,
+            beta_features,
+            session_headers,
+            official_credential,
+            Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(response) if response.status().is_success() => response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|bytes| crate::foreign_compaction_handoff::extract_summary_text(&bytes)),
+            _ => None,
+        };
+        match summary_attempt {
+            Some(text) => (text, false),
+            None => (
+                crate::foreign_compaction_handoff::fallback_handoff_from_transcript(&transcript),
+                true,
+            ),
+        }
+    };
+
+    let state_for_save = state_dir.clone();
+    let scope_for_save = scope.to_string();
+    let thread_for_save = thread_id.clone();
+    let digest_for_save = digest.clone();
+    let summary_for_save = summary.clone();
+    let save_ok = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::remember_handoff(
+            &state_for_save,
+            &scope_for_save,
+            &thread_for_save,
+            &digest_for_save,
+            &summary_for_save,
+        )
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !save_ok {
+        return false;
+    }
+
+    *retried = true;
+    retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.foreign_compaction_handoff_retry",
+        json!({
+            "relayId": relay.id,
+            "relayName": relay.name,
+            "stage": stage,
+            "stream": is_stream,
+            "fallback": used_fallback,
+        }),
+    );
+    true
 }
 
 /// 上游不收推理项的明文 `content`（#2917，DeepSeek / GLM 转换回来的思考过程）：清空所有推理项的
@@ -7285,6 +7662,17 @@ async fn upstream_request_parts_observed(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let model = request_model.as_str();
+    let effective_relay_owned = {
+        let resolved = relay.protocol_for_model(model);
+        if resolved != relay.protocol {
+            let mut cloned = relay.clone();
+            cloned.protocol = resolved;
+            Some(cloned)
+        } else {
+            None
+        }
+    };
+    let relay = effective_relay_owned.as_ref().unwrap_or(relay);
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled { relay.model_reasoning_parameters(model) } else { "auto" }.to_string();
     let requested_effort = request_json.pointer("/reasoning/effort").cloned();
@@ -9758,14 +10146,28 @@ fn append_responses_item(
         _ => {
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
             let is_agent = is_agent_message(item);
+            // 顶层带 encrypted_content 的 agent_message 与 Gemini 路径一致 fail-closed，绝不透传其中片段（#3519）。
+            if is_agent && item.get("encrypted_content").is_some() {
+                return Err(UnsupportedEncryptedAgentContent.into());
+            }
             if let Some(content) = item.get("content") {
                 let role = responses_role_to_chat_role(item.get("role").and_then(Value::as_str));
                 if content.is_null() && role != "assistant" {
                     actions.dropped += usize::from(is_agent);
                     return Ok(());
                 }
-                let allow_plaintext_encrypted_content =
-                    is_agent && agent_message_has_confirmed_plaintext_shape(content);
+                // Multi-Agent v2 回程（#3519）：纯文本 FINAL_ANSWER 的头和正文在同一个
+                // input_text/output_text 片段里，没有 encrypted_content 载荷片段。
+                // 兼容转换时把整条消息降成 user 消息，保留结果正文。
+                let plaintext_return = (is_agent && agent_message_content_is_text_only(content))
+                    .then(|| crate::xai_responses::agent_message_as_user(item))
+                    .flatten();
+                let (role, content) = match &plaintext_return {
+                    Some(message) => ("user", &message["content"]),
+                    None => (role, content),
+                };
+                let allow_plaintext_encrypted_content = is_agent
+                    && agent_message_has_confirmed_plaintext_shape(content);
                 let mut message = json!({
                     "role": role,
                     "content": responses_content_to_chat_content(
@@ -10367,24 +10769,65 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
     Some(json!({ "type": "image_url", "image_url": image_url }))
 }
 
+/// Multi-Agent v2 回程的纯文本形态（#3519）：全部为无 `encrypted_content` 的文本片段。
+pub(crate) fn agent_message_content_is_text_only(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("input_text" | "output_text")
+                ) && part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none()
+            })
+    })
+}
+
+/// 在已确认明文形态内取可透传的载荷文本：空值或 opaque 密文都不可读。
+pub(crate) fn readable_agent_payload(part: &Value) -> Option<&str> {
+    part.get("encrypted_content")
+        .or_else(|| part.get("text"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !encrypted_content_value_is_opaque(value))
+}
+
 /// 已确认的 multi_agent v2 agent_message 明文形态：
-/// content[] 同时包含以 `Payload:` 结尾的 input_text 头部和 encrypted_content 载荷片段。
-/// 只有这一种结构允许把 encrypted_content 片段按明文文本透传；其余一律 fail closed。
+/// 去程同时包含以 `Payload:` 结尾的 input_text 头部和可读的 encrypted_content 明文载荷片段，
+/// 回程则只包含纯文本片段（#3519）。顶层 `encrypted_content` 由调用方单独 fail-closed 拦截。
 pub(crate) fn agent_message_has_confirmed_plaintext_shape(content: &Value) -> bool {
+    if agent_message_content_is_text_only(content) {
+        return true;
+    }
     let Some(parts) = content.as_array() else {
         return false;
     };
     let has_payload_header = parts.iter().any(|part| {
         part.get("type").and_then(Value::as_str) == Some("input_text")
+            && part.get("encrypted_content").is_none()
             && part
                 .get("text")
                 .and_then(Value::as_str)
                 .is_some_and(|text| text.trim_end().ends_with("Payload:"))
     });
-    let has_payload_fragment = parts
-        .iter()
-        .any(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"));
-    has_payload_header && has_payload_fragment
+    if !has_payload_header {
+        return false;
+    }
+    let mut has_payload_fragment = false;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("encrypted_content") if readable_agent_payload(part).is_some() => {
+                has_payload_fragment = true;
+            }
+            Some("input_text" | "output_text")
+                if part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            Some("input_image")
+                if part.get("image_url").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            _ => return false,
+        }
+    }
+    has_payload_fragment
 }
 
 fn responses_content_to_chat_content(
@@ -10440,14 +10883,7 @@ fn responses_content_to_chat_content(
                 if !allow_plaintext_encrypted_content {
                     return Err(UnsupportedEncryptedAgentContent.into());
                 }
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty() || encrypted_content_value_is_opaque(value) {
-                    return Err(UnsupportedEncryptedAgentContent.into());
-                }
+                let value = readable_agent_payload(part).ok_or(UnsupportedEncryptedAgentContent)?;
                 chat_parts.push(json!({ "type": "text", "text": value }));
             }
             _ => {}
@@ -13519,6 +13955,36 @@ mod response_compatibility_tests {
     }
 
     #[test]
+    fn glm_dialect_maps_effort_to_low_high_max() {
+        // GLM 走 Thinking 方言：官方只接受 low/high/max，medium 折到 high、xhigh 折到 max。
+        assert_eq!(
+            infer_chat_reasoning_style("glm-5.4"),
+            ChatReasoningStyle::Thinking
+        );
+        assert_eq!(
+            infer_chat_reasoning_style("z-ai/glm-5.3"),
+            ChatReasoningStyle::Thinking
+        );
+        for (requested, expected) in [
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("xhigh", Some("max")),
+            ("max", Some("max")),
+            ("none", None),
+        ] {
+            assert_eq!(
+                map_chat_reasoning_effort(requested, ChatReasoningStyle::Thinking),
+                expected,
+                "Thinking 方言对 {requested} 的映射"
+            );
+        }
+        // GLM-5.4 属于「不能关思考」：不发 disabled，避免上游 400。
+        assert!(thinking_cannot_be_disabled("glm-5.4"));
+    }
+
+    #[test]
     fn empty_web_search_call_is_failed_in_non_stream_response() {
         let request = json!({
             "model": "gemini-3.8-flash",
@@ -14070,6 +14536,11 @@ mod unlisted_model_mapping_tests {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }];
         // 聚合有自己的按成员归因与「不做静默改派」策略，不在此映射。
         assert_eq!(unlisted_model_replacement(&settings, "gpt-5.4"), None);
@@ -14545,6 +15016,8 @@ mod proxy_auto_retry_tests {
             Some("capacity field is invalid")
         ));
         assert!(stream_failure_is_retryable(Some("server_overloaded"), None));
+        // 整段缓冲读到 EOF 没有终态：还没写给客户端，可以重发（#3563）。
+        assert!(stream_failure_is_retryable(Some(STREAM_INCOMPLETE_CODE), None));
     }
 
     #[test]
@@ -14648,10 +15121,12 @@ pub(crate) struct ResponsesSseTransformer {
 /// 上游已带 `phase` 的消息（官方模型）不暂存、不改写；失败/中断时原样放行。
 #[derive(Default)]
 struct MessagePhaseFill {
-    /// 暂存的消息事件：原始 SSE 文本与解析后的 data JSON。
-    pending: Option<(String, Value)>,
+    /// 暂存的消息事件：原始 SSE 文本、解析后的 data JSON，以及回退文本（流式增量/完成文本）。
+    pending: Option<(String, Value, String)>,
     /// 本响应里已经出现过需要客户端执行的工具调用（这一轮还会继续）。
     saw_client_tool_call: bool,
+    /// 当前正在流式生成的助手消息文本，作为 `output_item.done` 缺 `content` 时的回退（issue #3609）。
+    streamed_text: String,
 }
 
 /// 需要 Codex 执行后再发起下一次请求的输出项类型。
@@ -14662,13 +15137,63 @@ fn is_client_tool_call_item_type(item_type: &str) -> bool {
     )
 }
 
-/// Codex 桌面端的独立界面指令（目前只有浏览器任务结束标记）。
+/// Codex 桌面端的独立界面指令（例如 `::browser-complete{title="..."}`）。
 ///
-/// 桌面端只在 `phase == "commentary"` 的助手消息里识别它，并且整条消息只能是这一条指令；
-/// 标成 `final_answer` 的话指令原文会当作最终回复显示在聊天里（issue #3244）。
+/// 桌面端只在 `phase == "commentary"` 的助手消息里消费它，并且整条消息只能是这一条指令；
+/// 标成 `final_answer` 的话指令原文会当作最终回复显示在聊天里（issue #3244 / #3609）。
+///
+/// 统一识别独立的单行 `::name{...}` 形态（忽略首尾空白，校验花括号在末尾恰好闭合、
+/// 跳过双引号内的字符与转义），避免前导换行/空格或其他同类 UI 指令漏成最终回复。
 fn is_standalone_ui_directive(text: &str) -> bool {
-    let text = text.trim_end();
-    text.starts_with("::browser-complete{") && text.ends_with('}') && !text.contains('\n')
+    let text = text.trim();
+    if text.contains('\n') || text.contains('\r') {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix("::") else {
+        return false;
+    };
+    let Some(brace_pos) = rest.find('{') else {
+        return false;
+    };
+    let name = &rest[..brace_pos];
+    let mut name_chars = name.chars();
+    let Some(first) = name_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !name_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return false;
+    }
+    let body = &rest[brace_pos..];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    // 花括号闭合处必须是整条消息的末尾，防止把 `::foo{a="1"} 正文` 或多条拼接误判成单条指令。
+                    return idx + ch.len_utf8() == body.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 给缺 `phase` 的助手消息选阶段：后面还有工具调用，或整条消息只是一条界面指令时是
@@ -14681,18 +15206,29 @@ fn filled_message_phase(text: &str, followed_by_tool_call: bool) -> &'static str
     }
 }
 
-/// Responses 消息项里的全部文字（各 `output_text` 段按顺序拼接）。
+/// Responses 消息项里的全部文字（按顺序拼接 `output_text` / `text` / 无 type 的文本段）。
 fn response_message_item_text(item: &Value) -> String {
     item.get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("output_text" | "text") | None
+            )
+        })
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect()
 }
 
-/// 缺 `phase` 的助手消息完成事件。
+/// 判断 item 是否为助手消息。
+fn is_assistant_message_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("message")
+        && item.get("role").and_then(Value::as_str) == Some("assistant")
+}
+
+/// 缺 `phase`（或空字符串）的助手消息完成事件。
 fn is_phaseless_assistant_message_done(event_type: &str, data: &Value) -> bool {
     if event_type != "response.output_item.done" {
         return false;
@@ -14700,14 +15236,72 @@ fn is_phaseless_assistant_message_done(event_type: &str, data: &Value) -> bool {
     let Some(item) = data.get("item") else {
         return false;
     };
-    item.get("type").and_then(Value::as_str) == Some("message")
-        && item.get("role").and_then(Value::as_str) == Some("assistant")
-        && item.get("phase").is_none_or(Value::is_null)
+    is_assistant_message_item(item)
+        && item
+            .get("phase")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+}
+
+/// 独立 UI 指令消息如果上游误标了 `phase: "final_answer"`，也必须降成 `commentary`（issue #3609）。
+fn is_final_answer_standalone_directive_done(
+    event_type: &str,
+    data: &Value,
+    streamed_fallback: &str,
+) -> bool {
+    if event_type != "response.output_item.done" {
+        return false;
+    }
+    let Some(item) = data.get("item") else {
+        return false;
+    };
+    if !is_assistant_message_item(item)
+        || item.get("phase").and_then(Value::as_str) != Some("final_answer")
+    {
+        return false;
+    }
+    let item_text = response_message_item_text(item);
+    let text = if item_text.is_empty() {
+        streamed_fallback
+    } else {
+        item_text.as_str()
+    };
+    is_standalone_ui_directive(text)
+}
+
+/// 修补 `response.completed` 事件 `response.output` 里误标为 `final_answer` 的独立 UI 指令消息。
+fn patch_completed_standalone_directive_phases(event_str: &str, data: &Value) -> Option<Vec<u8>> {
+    let output = data.pointer("/response/output").and_then(Value::as_array)?;
+    let needs_patch = output.iter().any(|item| {
+        is_assistant_message_item(item)
+            && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+            && is_standalone_ui_directive(&response_message_item_text(item))
+    });
+    if !needs_patch {
+        return None;
+    }
+    let mut patched = data.clone();
+    if let Some(items) = patched
+        .pointer_mut("/response/output")
+        .and_then(Value::as_array_mut)
+    {
+        for item in items {
+            if is_assistant_message_item(item)
+                && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+                && is_standalone_ui_directive(&response_message_item_text(item))
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("phase".to_string(), json!("commentary"));
+            }
+        }
+    }
+    serde_json::to_string(&patched)
+        .ok()
+        .map(|new_data| replace_sse_data_line(event_str, &new_data).into_bytes())
 }
 
 impl MessagePhaseFill {
-    /// 观察一个事件；返回需要先于该事件写出的暂存消息字节，
-    /// 以及当前事件本身是否被暂存（被暂存时调用方不应再写出它）。
+    /// 观察一个事件；返回需要先于该事件写出的暂存/改写消息字节，
+    /// 以及当前事件本身是否已被本方法消费（被消费时调用方不应再原样写出它）。
     fn observe(&mut self, event_str: &str, event_type: &str, data: &Value) -> (Vec<u8>, bool) {
         let item_type = data
             .pointer("/item/type")
@@ -14720,9 +15314,27 @@ impl MessagePhaseFill {
         if is_item_event && is_client_tool_call_item_type(item_type) {
             self.saw_client_tool_call = true;
         }
-        if event_type == "response.created" {
-            // 新响应：阶段判断只看本响应的输出项。
-            self.saw_client_tool_call = false;
+        match event_type {
+            "response.created" => {
+                // 新响应：阶段判断只看本响应的输出项。
+                self.saw_client_tool_call = false;
+                self.streamed_text.clear();
+            }
+            "response.output_item.added" if item_type == "message" => {
+                self.streamed_text.clear();
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                    self.streamed_text.push_str(delta);
+                }
+            }
+            "response.output_text.done" => {
+                if let Some(text) = data.get("text").and_then(Value::as_str) {
+                    self.streamed_text.clear();
+                    self.streamed_text.push_str(text);
+                }
+            }
+            _ => {}
         }
         let mut out = Vec::new();
         if self.pending.is_some() {
@@ -14735,8 +15347,17 @@ impl MessagePhaseFill {
                     let text = self
                         .pending
                         .as_ref()
-                        .and_then(|(_, data)| data.get("item"))
-                        .map(response_message_item_text)
+                        .map(|(_, data, fallback)| {
+                            let item_text = data
+                                .get("item")
+                                .map(response_message_item_text)
+                                .unwrap_or_default();
+                            if item_text.is_empty() {
+                                fallback.clone()
+                            } else {
+                                item_text
+                            }
+                        })
                         .unwrap_or_default();
                     self.release(Some(filled_message_phase(&text, self.saw_client_tool_call)))
                 }
@@ -14746,16 +15367,32 @@ impl MessagePhaseFill {
             };
         }
         if is_phaseless_assistant_message_done(event_type, data) {
+            let fallback = std::mem::take(&mut self.streamed_text);
             out.extend(self.release(None));
-            self.pending = Some((event_str.to_string(), data.clone()));
+            self.pending = Some((event_str.to_string(), data.clone(), fallback));
             return (out, true);
+        }
+        if is_final_answer_standalone_directive_done(event_type, data, &self.streamed_text) {
+            self.streamed_text.clear();
+            let mut patched = data.clone();
+            if let Some(item) = patched.get_mut("item").and_then(Value::as_object_mut) {
+                item.insert("phase".to_string(), json!("commentary"));
+            }
+            match serde_json::to_string(&patched) {
+                Ok(new_data) => out.extend(replace_sse_data_line(event_str, &new_data).into_bytes()),
+                Err(_) => out.extend(event_str.as_bytes()),
+            }
+            return (out, true);
+        }
+        if event_type == "response.output_item.done" && item_type == "message" {
+            self.streamed_text.clear();
         }
         (out, false)
     }
 
     /// 放行暂存的消息；`phase` 为 `None` 时原样写出。
     fn release(&mut self, phase: Option<&str>) -> Vec<u8> {
-        let Some((event_str, mut data)) = self.pending.take() else {
+        let Some((event_str, mut data, _)) = self.pending.take() else {
             return Vec::new();
         };
         let Some(phase) = phase else {
@@ -15036,18 +15673,28 @@ impl ResponsesSseTransformer {
 
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
         let mut released = Vec::new();
+        let mut rewritten_event: Option<Vec<u8>> = None;
         if let Some(fill) = self.phase_fill.as_mut() {
             let (bytes, held) = fill.observe(event_str, event_type, &data_json);
             if held {
                 return bytes;
             }
             released = bytes;
+            if event_type == "response.completed" {
+                rewritten_event = patch_completed_standalone_directive_phases(event_str, &data_json);
+            }
         }
+        let current_bytes = rewritten_event.as_deref().unwrap_or(event_bytes);
+        let current_str = rewritten_event
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or(event_str);
         if self.phase_only {
-            released.extend_from_slice(event_bytes);
+            released.extend_from_slice(current_bytes);
             return released;
         }
-        let processed = self.process_parsed_event(event_bytes, event_str, event_type, &data_json);
+        let processed =
+            self.process_parsed_event(current_bytes, current_str, event_type, &data_json);
         if released.is_empty() {
             return processed;
         }
@@ -15386,14 +16033,113 @@ mod responses_sse_transformer_tests {
         assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
 
         assert_eq!(filled_message_phase("::browser-complete{title=\"x\"}", false), "commentary");
-        // 指令后面还有正文、或只是正文里提到它：仍是最终回答。
+        // issue #3609：前导换行/空格、嵌套引号和通用独立 ::name{...} UI 指令也必须归为 commentary，
+        // 永远不能漏成 final_answer。
+        assert_eq!(
+            filled_message_phase("\n  ::browser-complete{title=\"Rendered UI review boards\"}\n", false),
+            "commentary"
+        );
+        assert_eq!(
+            filled_message_phase("::browser-complete{title=\"Staged {review} \\\"comment\\\"\"}", false),
+            "commentary"
+        );
+        assert_eq!(
+            filled_message_phase("::file-preview{path=\"src/main.rs\"}", false),
+            "commentary"
+        );
+        // 指令后面还有正文、两条拼接、或只是正文里提到它：仍是最终回答。
         assert_eq!(
             filled_message_phase("::browser-complete{title=\"x\"}\n已完成上传。", false),
+            "final_answer"
+        );
+        assert_eq!(
+            filled_message_phase("::browser-complete{title=\"x\"} 已完成", false),
+            "final_answer"
+        );
+        assert_eq!(
+            filled_message_phase("::a{x=\"1\"} ::b{y=\"2\"}", false),
             "final_answer"
         );
         assert_eq!(filled_message_phase("见 ::browser-complete{title=\"x\"}", false), "final_answer");
         assert_eq!(filled_message_phase("好的", false), "final_answer");
         assert_eq!(filled_message_phase("好的", true), "commentary");
+    }
+
+    #[test]
+    fn standalone_ui_directive_never_leaks_as_final_answer_in_edge_cases() {
+        // 1) 前导换行 + `content` 使用 `type: "text"`
+        let directive_leading_ws = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_ws",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "text",
+                    "text": "\n::browser-complete{title=\"Rendered UI review boards\"}"
+                }]
+            }
+        }));
+        let completed = sse(json!({ "type": "response.completed", "response": {} }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        assert!(t.push_bytes(directive_leading_ws.as_bytes()).is_empty());
+        let out = t.push_bytes(completed.as_bytes());
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+
+        // 2) `output_item.done` 的 `content` 为空，文本只通过 `output_text.delta` 下发
+        let delta = sse(json!({
+            "type": "response.output_text.delta",
+            "delta": "::browser-complete{title=\"Staged regression comment\"}"
+        }));
+        let empty_content_done = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_empty",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": []
+            }
+        }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        let _ = t.push_bytes(delta.as_bytes());
+        assert!(t.push_bytes(empty_content_done.as_bytes()).is_empty());
+        let out = t.push_bytes(completed.as_bytes());
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+
+        // 3) 上游把独立 UI 指令误标成 `phase: "final_answer"`（含 `response.completed.response.output`）
+        let mislabeled_item = json!({
+            "id": "msg_bad",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "final_answer",
+            "content": [{
+                "type": "output_text",
+                "text": "::browser-complete{title=\"Rendered UI review boards\"}"
+            }]
+        });
+        let mislabeled_done = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": mislabeled_item
+        }));
+        let mislabeled_completed = sse(json!({
+            "type": "response.completed",
+            "response": { "output": [mislabeled_item] }
+        }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        let mut out = t.push_bytes(mislabeled_done.as_bytes());
+        out.extend(t.push_bytes(mislabeled_completed.as_bytes()));
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("\"final_answer\""),
+            "独立 UI 指令在 output_item.done 和 response.completed 中都不能保持 final_answer: {out_str}"
+        );
     }
 
     #[test]
@@ -16462,5 +17208,54 @@ mod callless_function_output_tests {
             .unwrap();
         assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn degrade_unreadable_encrypted_agent_history_handles_top_level_encrypted_without_content() {
+        let mut body = json!({
+            "input": [
+                { "type": "agent_message", "encrypted_content": "opaque-1" },
+                { "type": "agent_message", "encrypted_content": "opaque-2", "content": null },
+                {
+                    "type": "agent_message",
+                    "author": "/root/worker",
+                    "recipient": "/root",
+                    "content": [{ "type": "input_text", "text": "Message Type: FINAL_ANSWER\nPayload:\nOK" }]
+                }
+            ]
+        });
+        let count = degrade_unreadable_encrypted_agent_history(&mut body);
+        assert_eq!(count, 2, "无 content 与 content: null 的顶层加密 agent_message 均应降级");
+        assert_eq!(body["input"][0]["type"], "message");
+        assert_eq!(body["input"][1]["type"], "message");
+        assert_eq!(
+            body["input"][2]["type"], "agent_message",
+            "纯文本 FINAL_ANSWER 回程不应被误降级"
+        );
+
+        // 直接调用 append_responses_item（绕过前置降级）时，顶层加密 agent_message 仍 fail-closed。
+        let mut messages = Vec::new();
+        let mut pending_tool_calls = Vec::new();
+        let mut pending_reasoning = Vec::new();
+        let mut seen_tool_call_ids = std::collections::BTreeSet::new();
+        let mut seen_tool_output_ids = std::collections::BTreeSet::new();
+        let sealed_item = json!({
+            "type": "agent_message",
+            "encrypted_content": "opaque-sealed",
+            "content": [{ "type": "input_text", "text": "must-not-leak" }]
+        });
+        let err = append_responses_item(
+            &sealed_item,
+            &mut messages,
+            &mut pending_tool_calls,
+            &mut pending_reasoning,
+            &mut seen_tool_call_ids,
+            &mut seen_tool_output_ids,
+        )
+        .expect_err("顶层加密 agent_message 在 append_responses_item 应 fail-closed");
+        assert!(
+            err.downcast_ref::<UnsupportedEncryptedAgentContent>().is_some(),
+            "应返回 UnsupportedEncryptedAgentContent，实际：{err}"
+        );
     }
 }

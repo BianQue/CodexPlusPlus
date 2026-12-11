@@ -1243,40 +1243,23 @@
       read: codexSessionContextSelection,
       refresh,
       async set(threadId, model, value) {
-        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
-          throw new Error("会话已切换，请重新打开上下文设置");
+        const selected = codexSessionContextSelection();
+        if (!threadId || selected?.threadId !== threadId || selected.model !== model) {
+          throw new Error("会话或模型已切换，请重新打开上下文设置");
         }
         if (value !== null && !codexThreadContextOverrideInRange(value)) {
           throw new Error("上下文窗口必须为 8K 至 2M 之间的整数 token 数");
         }
-        return codexPlusRpcSerializeTurn(threadId, async () => {
-          if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
-          const client = await codexPlusAppServerClient("local");
-          const selected = await refresh();
-          if (selected?.threadId !== threadId || selected.model !== model) {
-            throw new Error("会话或模型已切换，请重新打开上下文设置");
-          }
-          const storage = window.localStorage;
-          const key = codexThreadContextOverrideKey(threadId, model);
-          const previous = storage.getItem(key);
-          const now = Date.now();
-          if (value === null) storage.removeItem(key);
-          else storage.setItem(key, `${value}:${now}`);
-          let result;
-          try {
-            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
-              "turn/start", { threadId, model }, {
-                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
-              });
-          } catch (error) {
-            if (previous === null) storage.removeItem(key);
-            else storage.setItem(key, previous);
-            throw error;
-          }
-          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
-          codexPlusEmitExtensionEvent("sessionContext/changed");
-          return { status: result === true ? "applied" : result ?? "unchanged" };
-        });
+        if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
+        // Save outside the turn queue. Only a new turn may validate and reload the native thread.
+        const storage = window.localStorage;
+        const key = codexThreadContextOverrideKey(threadId, model);
+        const now = Date.now();
+        if (value === null) storage.removeItem(key);
+        else storage.setItem(key, `${value}:${now}`);
+        pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+        codexPlusEmitExtensionEvent("sessionContext/changed");
+        return { status: "deferred" };
       },
     });
   }
@@ -1328,16 +1311,58 @@
     return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
-  async function prepareCodexThreadContextStart(method, params, hostId) {
+  const codexColdResumeContexts = new WeakMap();
+
+  async function prepareCodexThreadContextStart(method, params, hostId, originalSendRequest = null) {
     if (hostId !== "local" || !codexPerModelContextEnabled()) return params;
     if (method === "send-cli-request-for-host" && params?.method) {
+      const nestedSend = typeof originalSendRequest === "function"
+        ? (nestedMethod, nestedParams, nestedOptions) => originalSendRequest(
+          method,
+          { ...params, method: nestedMethod, params: nestedParams },
+          nestedOptions,
+        )
+        : null;
       const nested = await prepareCodexThreadContextStart(String(params.method), params.params,
-        modelResponseHostId(params, hostId));
+        modelResponseHostId(params, hostId), nestedSend);
       return nested === params.params ? params : { ...params, params: nested };
     }
-    if (!["thread/start", "thread/fork"].includes(method)) return params;
-    const context = await codexThreadRuntimeContext(params);
-    return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    if (["thread/start", "thread/fork"].includes(method)) {
+      const context = await codexThreadRuntimeContext(params);
+      return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    }
+    // #3555：重启后用户点开旧会话，原生先发不带 config 的冷 thread/resume 把线程加载成 idle；
+    // 若未在冷打开时一并写入上下文配置，随后的首轮发送（尤其在未观测到 tokenUsage 或有会话覆盖时）
+    // 会被迫 thread/unsubscribe 并等待 60 秒空闲卸载。这里在确认线程为 notLoaded 时直接随冷 resume 注入。
+    if (method === "thread/resume" && typeof originalSendRequest === "function"
+        && !params?.excludeTurns && !params?.config?.model_context_window) {
+      const { threadId } = codexThreadModelRequestState(method, params);
+      if (!threadId || window.__codexPlusThreadContexts?.has(threadId)) return params;
+      try {
+        const read = await originalSendRequest(
+          "thread/read",
+          { threadId, includeTurns: false },
+          codexManagedSessionRecoveryOptions(),
+        );
+        if (read?.thread?.status?.type !== "notLoaded") return params;
+        const modelHint = String(params?.model || read?.thread?.model || "").trim();
+        const context = await codexThreadRuntimeContext(
+          modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId },
+          true,
+        );
+        if (!context) return params;
+        const nextParams = { ...params, config: { ...params.config, ...context.config } };
+        codexColdResumeContexts.set(nextParams, {
+          threadId,
+          model: context.model,
+          signature: context.signature,
+        });
+        return nextParams;
+      } catch {
+        return params;
+      }
+    }
+    return params;
   }
 
   function noteCodexThreadRuntimeContext(method, params, result, hostId) {
@@ -1345,6 +1370,17 @@
     if (method === "send-cli-request-for-host" && params?.method) {
       return noteCodexThreadRuntimeContext(String(params.method), params.params, result,
         modelResponseHostId(params, hostId));
+    }
+    if (method === "thread/resume") {
+      const cold = params ? codexColdResumeContexts.get(params) : null;
+      if (!cold) return;
+      codexColdResumeContexts.delete(params);
+      const actualModel = String(result?.model || result?.thread?.model || "").trim();
+      if (actualModel && actualModel !== cold.model) return;
+      const contexts = window.__codexPlusThreadContexts ||= new Map();
+      contexts.set(cold.threadId, cold.signature);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
     }
     const state = codexThreadModelRequestState(method, params, result);
     if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
@@ -1370,7 +1406,7 @@
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
+    const context = await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     const observed = window.__codexPlusObservedContextWindows;
@@ -1380,10 +1416,18 @@
       && observedWindow !== context.effectiveWindow;
     const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
+    // 重启或重注入后内存缓存为空，但已观测到该会话当前有效窗口与目录默认值一致且无会话覆盖时，
+    // 无需再触发 thread/unsubscribe 卸载重载（Codex 26.1201+ 空闲卸载会等待 60 秒）。
+    if (context.override === null && !contexts.has(threadId)
+        && observedWindow !== undefined && observedWindow === context.effectiveWindow) {
+      contexts.set(threadId, context.signature);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return null;
+    }
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
     const needsRefresh = contexts.get(threadId) !== context.signature
       || (mismatch && attempts.get(threadId) !== target);
-    if (!needsRefresh && !options?.sessionContext) return null;
+    if (!needsRefresh) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -1395,12 +1439,12 @@
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
-        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
+        if (context.override !== null) throw new Error("临时会话不能应用自定义上下文窗口，请先恢复默认");
         contexts.set(threadId, context.signature);
         if (mismatch) attempts.set(threadId, target);
         return null;
       }
-      if (options?.sessionContext || context.override !== null) {
+      if (context.override !== null) {
         // The on-disk catalog may be newer than the native process. Its unknown-model fallback
         // has a fixed window ceiling, so even a cold resume cannot apply this override.
         let cursor = null;
@@ -1409,13 +1453,22 @@
           const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
           if (nativeModels.some((item) => item.model === context.model)) break;
           cursor = page.nextCursor;
-          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+          const _ctxL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+          if (!cursor) {
+            throw new Error(_ctxL(
+              "Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送",
+              "This Codex process has not loaded the context configuration for this model yet. Please restart Codex before applying or sending.",
+            ));
+          }
         } while (cursor);
       }
+      const _ctxL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
       if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
-        if (options?.sessionContext) return "deferred";
-        throw new Error("请先等待当前回复结束，再应用上下文配置");
+        throw new Error(_ctxL(
+          "请先等待当前回复结束，再应用上下文配置",
+          "Please wait for the current response to finish before applying the context configuration",
+        ));
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
       const turns = await originalSendRequest("thread/turns/list",
@@ -1423,31 +1476,47 @@
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
-        if (options?.sessionContext || context.override !== null) {
-          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+        if (context.override !== null) {
+          throw new Error(_ctxL(
+            "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文",
+            "The first turn has not been saved yet. Please wait for the first reply to finish before changing the context.",
+          ));
         }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
-      const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) {
-        if (options?.sessionContext) return "deferred";
-        throw new Error("请先等待当前回复结束，再应用上下文配置");
-      }
-      let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
-      resumeParams.modelProvider = current.modelProvider;
-      resumeParams.config = { ...resumeParams.config, ...context.config };
-      resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
-      resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
-      contexts.delete(threadId);
-      await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
-      // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
-      const unloadDeadline = Date.now() + 70000;
-      for (;;) {
-        const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
-        if (!loaded.data.includes(threadId)) break;
-        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
-        await new Promise((resolve) => setTimeout(resolve, 500));
+      let resumeParams;
+      if (read.thread.status.type === "notLoaded") {
+        // 线程尚未加载：直接带 context.config 冷 resume，避免先无参加载再 thread/unsubscribe 等待 60 秒空闲卸载。
+        resumeParams = codexThreadReloadParams(threadId, read.thread, { ...params, model: context.model });
+        if (read.thread?.modelProvider) resumeParams.modelProvider = read.thread.modelProvider;
+        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+        contexts.delete(threadId);
+      } else {
+        const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
+        if (!["idle", "systemError"].includes(current.thread.status.type)) {
+          throw new Error(_ctxL(
+            "请先等待当前回复结束，再应用上下文配置",
+            "Please wait for the current response to finish before applying the context configuration",
+          ));
+        }
+        resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
+        resumeParams.modelProvider = current.modelProvider;
+        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+        contexts.delete(threadId);
+        await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+        // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
+        const unloadDeadline = Date.now() + 70000;
+        for (;;) {
+          const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
+          if (!loaded.data.includes(threadId)) break;
+          if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
       }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
@@ -1523,7 +1592,7 @@
         providerRefreshFailed, originalSendRequest, options?.__codexPlusProviderResume, client);
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest);
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest);
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest);
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,
@@ -1783,7 +1852,7 @@
       // 直接 enqueueRequest → createRequest，所以统一挂在下面的 createRequest 上，每个请求只经过一次。
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest.bind(client));
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest.bind(client));
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest.bind(client));
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,
@@ -1901,6 +1970,12 @@
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例，由原型补丁接管；只停掉这一层，不算失败、不重试。
+          appServerModelRequestPatchDisabled = true;
+          sendCodexPlusDiagnostic("model_app_server_request_patch_skipped", { reason: "rspack_prototype_patch_only" });
+          return;
+        }
         if (modules.length === 0) {
           noteAppServerModelRequestPatchMiss("model_app_server_request_patch_skipped", {
             reason: "app_server_request_assets_missing",

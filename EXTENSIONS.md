@@ -278,6 +278,8 @@ codexPlus.extension((ctx) => {
   ```
 
   它挂在 app-server 客户端的 sendRequest 补丁上，覆盖范围与该补丁一致；`send` 抛错会原样抛给 Codex，包装时自己兜住。
+  **只在旧版 Codex 上有效**：Codex 26.1201 起请求在宿主进程里发出、不经过页面，这条链不会被调用，
+  第三方拓展在新版上注册它会在脚本状态里记一条错误；新版只能用 `codex/request` 改参数，拿不到返回值。
 - 这几项都直接面向 Codex 的内部协议，字段随 Codex 版本可能变化，拓展要容错。
 
 ### 步骤准入与模型请求
@@ -815,7 +817,7 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
   子选项（删除不再确认、建议直接发送、重试间隔、对话宽度……）作为所属内置拓展的参数，开关打开后在它下面显示。
 - 「启用内置拓展」总开关关闭时暂停全部内置拓展；「独立模式」里的补丁不受它控制。
 - 页面里跑的内置拓展每个都只是一个 `apply(ctx)`，只用公开的 ctx 接口：多开身份提示挂在 `overlay` 插槽给的容器里，
-  侧聊保存挂在 `codex/exchange` 中间件上，
+  侧聊保存在旧版挂在 `codex/exchange` 中间件上（新版请求不经过页面，改在旁支标签出现时补采），
   粘贴修复的监听经 `ctx.listen` 挂上；Codex 重建界面后要补回去的（语音听写、轮次回退、梦皮、会话 ID 角标、
   滚动位置恢复、对话宽度、已删会话的行过滤……）经 `ctx.onScan` 登记扫描步骤；跟着设置走的订阅 `settings/loaded`、`settings/changed`。
   它们的共同写法是「装上时对齐一次、卸下时再对齐一次（这时功能读到的已是停用，自己撤下）」，第三方顶替时照抄即可。
@@ -975,9 +977,9 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
   `effectiveWindow` 是按模型可用比例计算的 token 数，可用于用量展示；目录未给比例时显示配置窗口。
 - `set(threadId, model, tokens)` 只允许写当前本机会话所选模型。无固定上限的受管目录接受 8,000 至 2,000,000 的整数
   token 数，传 `null` 恢复默认。仍声明 `max_context_window` 固定上限的旧目录不支持写入，不尝试绕过原生上限。
-  不更改供应商配置或其它会话。返回 `{ status: "applied" }` 表示已恢复会话，`"unchanged"` 表示无需恢复，
-  `"deferred"` 表示正在回复或尚无历史，将在后续发送前应用。不可用或恢复失败时拒绝 Promise，并撤回本次覆盖变更。
-  临时会话不支持写入。
+  不更改供应商配置或其它会话。返回 `{ status: "deferred" }` 表示已保存，`read()` 立即返回新值，
+  当前轮次不变。下一次真正开始新轮次前才校验原生模型并应用；不支持自定义窗口的临时会话或原生恢复失败时，
+  会拒绝发送以免沿用旧配置，并保留已保存的设置以便重试或恢复默认。
 - `ctx.on("sessionContext/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
 - 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
   恢复默认时删除对应项；从最后一次保存起保留 90 天，使用会话不会自动续期。到期后回到供应商默认窗口，再次保存可续期。
@@ -1483,6 +1485,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/thread-usage-history` | 读会话用量历史 |
 | `/usage/history` | 读本机用量历史（要先在设置里开启用量历史，没开时返回 `{ status: "unavailable" }`） |
 | `/usage/executions` | 分页、搜索已采集的工具、Skill/MCP 元数据及时间轴，不返回输入输出正文；需要开启本机用量历史。 |
+| `/usage/execution-detail` | 按工具列表中的一次调用回读本机日志里的输入、输出和内嵌图片；由「本机用量历史」授权。 |
 | `/usage/archive` | 用量历史的封存接口，给按日固定 schema 的消费者用；写入只影响它自己的独立数据库（同样要求开启用量历史） |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
@@ -1506,6 +1509,10 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
 
 `/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+
+`/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`，须有启用中的拓展在清单里声明该路由。「设置 → 拓展权限 → 本机用量历史」包含原文授权，无单独开关。这是全局授权，不隔离同页脚本，终端输出、文件原文和图片不做脱敏。撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或受单次读取预算限制；`stale` 时重查工具列表；原文超过 24 小时返回 `not_found`，不影响列表或用量统计，也不删除原会话。日志没有原文时不会重建。
+
+日志中已有的图片仍在原输出结构中，例如 Responses 内容块的 `image_url` 或 MCP 图片内容块的 `mimeType` / `data`。消费方可从这些字段读取内嵌栅格数据用于预览，避免把正文作为 HTML，也不要把外部 URL、任意文件路径或 SVG 当作可直接预览的数据。接口不访问图片路径、不下载 URL，也不在索引中保存正文或图片。
 
 `items[].status` 区分 `pending`、`running`、`completed`、`success`、`failed` 与 `unknown`；`completed` 只表示收到完成回执，不能当作成功。`items[].durationMs` 只在匹配到完成回执时返回，从调用时间起算，缺失为 `null`。
 

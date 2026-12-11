@@ -1721,7 +1721,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     };
 
     let opus = model("claude-opus-5-5");
-    assert_eq!(opus["display_name"], "Claude-Opus-5-5");
+    // 破折号写法（Anthropic 原生 ID）在查表兜底里归一到点号条目，显示名来自内置资产。
+    assert_eq!(opus["display_name"], "Claude Opus 5.5");
     assert!(
         opus["supported_reasoning_levels"]
             .as_array()
@@ -1761,8 +1762,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             .get("codex_plus_favorite")
             .is_none()
     );
-    // 只有一家的模型照旧用裸名、不带后缀。
-    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude-Opus-5-5");
+    // 只有一家的模型照旧用裸名、不带后缀（显示名来自 Anthropic 资产）。
+    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude Opus 5.5");
     let group = model("group/daily");
     assert_eq!(group["display_name"], "Daily");
     assert_eq!(group["description"], "Daily · 模型组");
@@ -1807,7 +1808,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
         metadata.get("claude-opus-5-5"),
     )
     .unwrap();
-    assert_eq!(ui["displayName"], "Claude-Opus-5-5");
+    assert_eq!(ui["displayName"], "Claude Opus 5.5");
     assert!(
         ui["supportedReasoningEfforts"]
             .as_array()
@@ -2745,12 +2746,14 @@ fn gateway_provider_proxy_is_its_own_setting() {
         input: 2.0,
         cached_input: 0.1,
         output: 10.0,
+        ..Default::default()
     };
     let pro = codex_plus_core::gateway::store::ProviderPrice {
         currency: "USD".into(),
         input: 4.0,
         cached_input: 0.2,
         output: 16.0,
+        ..Default::default()
     };
     let saved = codex_plus_core::gateway::apply::set_provider_extras(
         &ctx.gateway,
@@ -3118,6 +3121,67 @@ fn disabled_group_refreshes_live_agent_configs_and_goal_catalog() {
     assert_eq!(opencode_config["small_model"], "codexplus/group/daily");
 }
 
+/// #3467：按 Claude 实际绑定的目标模型路由决定是否注入 `CLAUDE_CODE_AUTO_MODE_SERVER=0`：
+/// - 命中非 Anthropic 协议或第三方 Anthropic 兼容中转时注入；
+/// - 仅当全部目标模型的候选都为指向 `https://api.anthropic.com` 的官方原生直通端点时不注入，
+///   即便共享池里还有其他无关的非 Anthropic 供应商；且 `refresh_enabled` 会将旧键从 settings.json 移除。
+#[test]
+fn claude_gateway_provider_disables_auto_mode_server_by_actual_routed_upstreams() {
+    let fixture = fixture(57411);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+
+    // 1. 预置的 DeepSeek 为 ChatCompletions：默认路由命中非 Anthropic 上游，必须注入。
+    let selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+
+    // 2. 新增一家第三方 Anthropic 兼容中转，并把 Claude 默认模型切到它：仍应注入。
+    let mut third_party_anthropic = deepseek_input();
+    third_party_anthropic.name = "第三方 Anthropic 中转".into();
+    third_party_anthropic.base_url = "https://relay.example.com".into();
+    third_party_anthropic.protocol = RelayProtocol::AnthropicMessages;
+    third_party_anthropic.model = "claude-relay".into();
+    third_party_anthropic.model_list = "claude-relay".into();
+    let (_, third_party_id) =
+        create_provider(&ctx.gateway, &third_party_anthropic, "custom", None).unwrap();
+    let mut relay_binding = selected.clone();
+    relay_binding.model = "claude-relay".into();
+    relay_binding.claude_roles = ClaudeRoleModels::default();
+    enable_binding(ctx, &ToolId::Claude, relay_binding).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+
+    // 3. 把这家供应商改为官方原生直通端点 https://api.anthropic.com：
+    // 即使池里还有无关的 DeepSeek（ChatCompletions），Claude 实际命中的全是官方直通，
+    // refresh_enabled 后 settings.json 里的 CLAUDE_CODE_AUTO_MODE_SERVER 必须被移除。
+    let mut official_anthropic = third_party_anthropic;
+    official_anthropic.name = "Anthropic 官方".into();
+    official_anthropic.base_url = "https://api.anthropic.com".into();
+    update_provider(&ctx.gateway, &third_party_id, &official_anthropic).unwrap();
+    assert_eq!(refresh_enabled(ctx).unwrap(), 1);
+    assert!(
+        read_settings_json(ctx)["env"]
+            .get("CLAUDE_CODE_AUTO_MODE_SERVER")
+            .is_none(),
+        "切到官方原生直通 Anthropic 后，settings.json 不应残留 CLAUDE_CODE_AUTO_MODE_SERVER"
+    );
+
+    // 4. 若其中一个角色（如 haiku）路由到非官方模型，应重新注入。
+    let mut mixed_roles = ctx.gateway.load().unwrap().binding(&ToolId::Claude).unwrap().clone();
+    mixed_roles.claude_roles.haiku = "deepseek-v4-pro".into();
+    enable_binding(ctx, &ToolId::Claude, mixed_roles).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+}
+
 #[test]
 fn empty_binding_keeps_qualified_provider_model_when_its_namesake_group_is_disabled() {
     let fixture = fixture(57392);
@@ -3314,6 +3378,11 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles: vec![
@@ -3342,7 +3411,10 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
         gateway.provider(&imported_a).unwrap().linked_codex_relay.as_deref(),
         Some("relay-a")
     );
-    let group = gateway.group(result.group.as_deref().unwrap()).unwrap();
+    // Codex 的聚合导入进 Codex 自己的模型组列表，不动各 Agent 共用的那份。
+    assert!(gateway.shared_groups().is_empty());
+    let codex_view = gateway.for_agent(&ToolId::Codex);
+    let group = codex_view.group(result.group.as_deref().unwrap()).unwrap();
     assert_eq!(group.name, "聚合 agg");
     assert_eq!(group.mode, GroupMode::Weighted);
     let imported_b = gateway
@@ -3384,7 +3456,7 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
     let again = import_codex_aggregate(store, &settings, "agg", None).unwrap();
     assert_eq!(again.added, 0);
     assert_eq!(again.group, result.group);
-    assert_eq!(store.load().unwrap().groups.len(), 1);
+    assert_eq!(store.load().unwrap().groups_for("codex").len(), 1);
 
     // 按模型聚合：成员进池就够了，不建组。
     let by_model = import_codex_aggregate(store, &settings, "by-model", None).unwrap();

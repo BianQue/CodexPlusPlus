@@ -251,8 +251,14 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let user_config = sources
         .iter()
         .find_map(|text| patch_entry_config(text, "llm-pi-ai"));
+    // 上一次接入写下的块：用户手写在我们这条路由上的 retryPolicy 等字段要带过去（#3566）。
+    let previous_config = before
+        .as_deref()
+        .and_then(|text| split_marked_repairable(text, &path).ok())
+        .and_then(|(_, inside)| inside)
+        .and_then(|inside| patch_entry_config(&inside, "llm-pi-ai"));
 
-    let block = dsh_block(wiring, user_config.as_deref());
+    let block = dsh_block_with(wiring, user_config.as_deref(), previous_config.as_deref());
     let mut text = if before.is_none() {
         DSH_HEAD.to_string()
     } else {
@@ -304,6 +310,33 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
     thinking.then_some(Value::Object(efforts))
 }
 
+/// 目录里那个默认档位在 pi-ai 这边可接受的写法，按偏好顺序排（第一个是首选）。
+fn dsh_default_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "high", "low"],
+        "high" => &["high", "medium", "low"],
+        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
+        _ => &["medium"],
+    }
+}
+
+/// 退档用的顺序：先低后高（省 token），首选档位仍排在最前。
+///
+/// 只在首选档位不是全员公共档时用：压缩这类不带档位的请求不需要思考，退档时取最低的公共
+/// 档；能命中首选档位时走 `dsh_default_effort_candidates`，不受这里的顺序影响。
+fn dsh_fallback_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "low", "high"],
+        "high" => &["high", "low", "medium"],
+        "xhigh" | "max" | "ultra" => &["max", "low", "medium", "high", "xhigh"],
+        _ => &["medium", "low", "high"],
+    }
+}
+
 /// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
 ///
 /// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
@@ -311,18 +344,23 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
 /// 的档位不一定包含默认档：只在表里真有对应档位时才给，否则交给上游默认。
 fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
     let table = efforts.as_object()?;
-    let candidates: &[&str] = match level {
-        "none" | "off" | "disabled" => &["off"],
-        "minimal" | "low" => &["low", "minimal", "medium", "high"],
-        "medium" => &["medium", "high", "low"],
-        "high" => &["high", "medium", "low"],
-        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
-        _ => &["medium"],
-    };
-    candidates
+    dsh_default_effort_candidates(level)
         .iter()
         .find(|candidate| table.contains_key(**candidate))
         .map(|candidate| (*candidate).to_string())
+}
+
+/// 路由级 `reasoning` 这个模型是不是也受理。
+///
+/// pi-ai 把路由默认档按模型逐个校验（`getSupportedThinkingLevels`）：声明过档位的模型受理
+/// `off` 和它声明过的那几档，没有档位资料（非推理）的模型只受理 `off`。所以路由默认档取的是
+/// 整条路由的交集，只按主模型一个校验，会把同一条路由上缺这一档的模型写坏。
+fn dsh_route_effort_supported(model: &super::ModelEntry, level: &str) -> bool {
+    if level == "off" {
+        return true;
+    }
+    dsh_reasoning_efforts(&model.reasoning_levels)
+        .is_some_and(|efforts| efforts.get(level).is_some())
 }
 
 /// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
@@ -396,7 +434,37 @@ fn dsh_model_names(models: &[super::ModelEntry]) -> Vec<String> {
     resolved
 }
 
+#[cfg(test)]
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
+    dsh_block_with(wiring, user_config, None)
+}
+
+/// pi-ai 路由上由 Codex++ 管的字段，每次接入按目录重写。路由上的其它字段（`retryPolicy`、
+/// `streamIdleTimeoutMs`、`defaultInput` 等路由级配置）是用户的，接入时原样保留（#3566）。
+const DSH_MANAGED_ROUTE_KEYS: &[&str] =
+    &["displayName", "apiKeyEnv", "api", "baseURL", "models", "reasoning"];
+
+/// 用户写在我们这条路由上的非托管字段：(键名, 去掉缩进的整段 YAML)。
+/// 块外 / profile 里的配置优先于上一次接入块里的同名字段。
+fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
+    let mut extras: Vec<(String, String)> = Vec::new();
+    for source in sources.iter().flatten() {
+        for (key, text) in yaml_grandchild_entries(source, "providers", PROVIDER_ID) {
+            if DSH_MANAGED_ROUTE_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            extras.retain(|(existing, _)| *existing != key);
+            extras.push((key, text));
+        }
+    }
+    extras
+}
+
+fn dsh_block_with(
+    wiring: &Wiring,
+    user_config: Option<&str>,
+    previous_config: Option<&str>,
+) -> String {
     let display_names = dsh_model_names(&wiring.models);
     let models: Vec<Value> = wiring
         .models
@@ -429,15 +497,38 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
         })
         .collect();
     // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
-    // 落在它自己的档位表里——写进去一个它没有的档位会让整条路由不可用，所以校验不过就不写。
-    let default_effort = wiring
+    // 落在路由上每个模型的档位表里——pi-ai 拿路由默认档逐模型校验，路由里只要有一个模型不
+    // 支持它，那个模型的请求就会在发出去之前被拒（压缩这类不带会话档位的请求必踩）。
+    //
+    // 主模型那个档位不是公共档时，退到第一个全员受理的档：档位对不齐的纯推理路由在真实池子
+    // 里是常态，整个不写会让普通会话也一起回落（用户没选档位时请求不带档位，走的就是这个默
+    // 认档）。退档按「先低后高」走，压缩这类请求不需要思考，取最低的公共档就够。退档只退到
+    // 非 off 的档，退不到才不写——写 off 等于给会推理的模型把思考关掉。
+    let route_supports = |level: &str| {
+        wiring
+            .models
+            .iter()
+            .all(|model| dsh_route_effort_supported(model, level))
+    };
+    let main_model = wiring
         .models
         .iter()
-        .find(|model| model.id == wiring.default_model)
+        .find(|model| model.id == wiring.default_model);
+    let default_effort = main_model
         .and_then(|model| {
             let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
             let level = model.default_reasoning_level.as_deref()?;
             dsh_default_effort(&efforts, level)
+        })
+        .filter(|level| route_supports(level))
+        .or_else(|| {
+            let level = main_model?.default_reasoning_level.as_deref()?;
+            dsh_fallback_effort_candidates(level)
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != "off")
+                .find(|candidate| route_supports(candidate))
+                .map(|candidate| candidate.to_string())
         });
     let mut route = json!({
         "displayName": PROVIDER_NAME,
@@ -449,8 +540,13 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     if let Some(level) = default_effort {
         route["reasoning"] = json!(level);
     }
+    let extras = dsh_route_extras(&[previous_config, user_config]);
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
     yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
+    if !extras.is_empty() {
+        let text: String = extras.into_iter().map(|(_, text)| text).collect();
+        yaml_extend_child(&mut config, "providers", PROVIDER_ID, &text);
+    }
 
     let mut out = format!(
         "{DSH_BEGIN_LINE}\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n"
@@ -2120,6 +2216,96 @@ fn yaml_set_child(doc: &mut YamlDoc, top: &str, child: &str, value: Option<&Valu
     doc.set_block(top, strip_trailing_comments(&out.concat()));
 }
 
+/// YAML 顶层映射 `top` 下二级键 `child`（块状映射）的各个子键：(键名, 去掉缩进后的整段文本)。
+/// 子键后面的列表项、更深的行、空行与注释都算在它那一段里。找不到或不是块状映射时为空。
+fn yaml_grandchild_entries(text: &str, top: &str, child: &str) -> Vec<(String, String)> {
+    let doc = YamlDoc::parse(text);
+    let Some(block) = doc.block(top) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return Vec::new();
+    };
+    if !line_value(lines[start].trim_start()).is_empty() {
+        return Vec::new();
+    }
+    let width = leading_spaces(lines[start]);
+    let body: Vec<&str> = lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| !is_content(line) || leading_spaces(line) > width)
+        .collect();
+    let Some(sub) = body
+        .iter()
+        .find(|line| is_content(line))
+        .map(|line| leading_spaces(line))
+    else {
+        return Vec::new();
+    };
+    let pad = " ".repeat(sub);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in body {
+        if is_content(line)
+            && leading_spaces(line) == sub
+            && !line.trim_start().starts_with('-')
+            && let Some(key) = line_key(line.trim_start())
+        {
+            entries.push((key, String::new()));
+        }
+        if let Some((_, text)) = entries.last_mut() {
+            text.push_str(line.strip_prefix(pad.as_str()).unwrap_or(line.trim_start()));
+        }
+    }
+    for (_, text) in &mut entries {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    entries
+}
+
+/// 在 YAML 顶层映射 `top` 下二级键 `child` 的末尾追加子键文本（`extra` 不带缩进）。
+/// `child` 由 [`yaml_set_child`] 刚写过，是块状映射。
+fn yaml_extend_child(doc: &mut YamlDoc, top: &str, child: &str, extra: &str) {
+    let Some(block) = doc.block(top).map(str::to_string) else {
+        return;
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return;
+    };
+    let width = leading_spaces(lines[start]);
+    let mut last = start;
+    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+        if !is_content(line) {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent > width || (indent == width && line.trim_start().starts_with('-')) {
+            last = index;
+        } else {
+            break;
+        }
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    if !out[last].ends_with('\n') {
+        out[last].push('\n');
+    }
+    out.insert(last + 1, indent_lines(extra, width + 2));
+    doc.set_block(top, strip_trailing_comments(&out.concat()));
+}
+
 /// 补丁列表（顶层数组）里 id 为 `id` 的最后一条的 `config` 子块，去掉 4 格缩进后的文本。
 /// 没有这条、没有 `config` 或 `config` 写成行内形式时为 `None`。
 fn patch_entry_config(text: &str, id: &str) -> Option<String> {
@@ -2380,6 +2566,46 @@ mod tests {
         assert!(!files.contains_key(".dsh/profiles/desktop/cordis.patch.yml"));
     }
 
+    /// 路由按字段合并（#3566）：用户写在 codexplus 路由上的 retryPolicy 等字段每次接入都保留，
+    /// Codex++ 管的字段（baseURL、models 等）照目录重写，再接入一次内容不变。
+    #[test]
+    fn dsh_keeps_user_fields_on_its_route() {
+        let home = Home::new();
+        let path = home.put(".dsh/cordis.patch.yml", "- id: ui-chat\n  config:\n    usage: compact\n");
+        let first = home.connect(&DSH);
+        let layer = first[".dsh/cordis.patch.yml"].clone();
+        assert!(layer.contains("        displayName:"), "{layer}");
+        let edited = layer.replacen(
+            "        displayName:",
+            "        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n        displayName:",
+            1,
+        );
+        std::fs::write(&path, &edited).unwrap();
+        let second = home.connect(&DSH);
+        let rewritten = &second[".dsh/cordis.patch.yml"];
+        assert!(
+            rewritten.contains("        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("        baseURL: \"http://127.0.0.1:57321/gw/dsh/v1\"\n"), "{rewritten}");
+        assert_eq!(rewritten.matches("retryPolicy:").count(), 1, "{rewritten}");
+        // 再接入一次：字段还在，内容不再变化。
+        std::fs::write(&path, rewritten).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+
+        // profile 层里同一条路由上的字段也带上；托管字段以 Codex++ 为准。
+        let profile = Home::new();
+        profile.put(
+            ".dsh/profiles/desktop/cordis.patch.yml",
+            "- id: llm-pi-ai\n  config:\n    providers:\n      codexplus:\n        baseURL: http://old/v1\n        streamIdleTimeoutMs: 90000\n        models:\n          - id: stale\n",
+        );
+        let files = profile.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.contains("        streamIdleTimeoutMs: 90000\n"), "{layer}");
+        assert!(!layer.contains("http://old/v1"), "{layer}");
+        assert!(!layer.contains("id: stale"), "{layer}");
+    }
+
     #[test]
     fn dsh_rewrites_its_block_in_place() {
         let home = Home::new();
@@ -2541,6 +2767,9 @@ mod tests {
         model.models[0].default_reasoning_level = Some("max".to_string());
         // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
         model.models[1].input_modalities = vec!["text".to_string()];
+        // 路由默认档要整条路由都受理，第二项也得有这一档（见 dsh_block_route_effort_needs_every_model）。
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
         let block = dsh_block(&model, None);
 
         // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
@@ -2551,15 +2780,63 @@ mod tests {
         // 默认档位写在路由上，且落在模型自己的档位表里。
         assert!(block.contains("reasoning: \"max\""), "{block}");
 
-        // 目录默认档不在自己的档位表里时不写，pi-ai 会拒绝整条路由。
+        // 目录默认档不在自己的档位表里时，退到整条路由都受理的档（这里 low），不硬写 max。
         let mut mismatch = wiring("dsh");
         mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
         mismatch.models[0].default_reasoning_level = Some("max".to_string());
-        assert!(!dsh_block(&mismatch, None).contains("reasoning: \"max\""));
+        mismatch.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
+        let mismatch_block = dsh_block(&mismatch, None);
+        assert!(!mismatch_block.contains("reasoning: \"max\""), "{mismatch_block}");
+        assert!(mismatch_block.contains("reasoning: \"low\""), "{mismatch_block}");
 
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
+    /// 写进去 dsh 的 pi-ai 适配器会在那个模型上抛 does not support reasoning effort——
+    /// 压缩这类不带会话档位的请求必踩，而且这个错误码不重试、也换不出「继续生成」。
+    /// 默认档不是公共档时按「先低后高」退档（省 token），但不落到 off。
+    #[test]
+    fn dsh_block_route_effort_needs_every_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        model.models[0].default_reasoning_level = Some("medium".to_string());
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+
+        // 主模型有 medium，另一个模型没有：先低后高，退到最低的公共档 low。
+        let block = dsh_block(&model, None);
+        assert!(!block.contains("reasoning: \"medium\""), "{block}");
+        assert!(block.contains("reasoning: \"low\""), "{block}");
+
+        // 两个都受理时用主模型自己的默认档，不退。
+        model.models[1].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        assert!(dsh_block(&model, None).contains("reasoning: \"medium\""));
+
+        // 没有 low 可退时退到 high（仍然是全员受理的里最便宜的）。
+        model.models[1].reasoning_levels = vec!["none".to_string(), "high".to_string()];
+        let high = dsh_block(&model, None);
+        assert!(!high.contains("reasoning: \"medium\""), "{high}");
+        assert!(high.contains("reasoning: \"high\""), "{high}");
+
+        // 路由上有没档位资料的模型（非推理，只受理 off）时没有公共档，不写。
+        model.models[1].reasoning_levels = Vec::new();
+        let plain = dsh_block(&model, None);
+        assert!(!plain.contains("reasoning: \"medium\""), "{plain}");
+        assert!(!plain.contains("reasoning: \""), "{plain}");
     }
 
     /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。

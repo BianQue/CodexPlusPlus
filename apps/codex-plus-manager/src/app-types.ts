@@ -110,6 +110,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   relayProfilesEnabled: boolean;
   localConfigProviderImported: boolean;
   enhancementsEnabled: boolean;
+  uiLanguage?: "" | "zh" | "en";
   codexAppStandaloneQuotaUnlock: boolean;
   codexAppPluginMarketplaceUnlock: boolean;
   codexAppModelWhitelistUnlock: boolean;
@@ -332,6 +333,16 @@ export type RelayAggregateConfig = {
   syncDefaultMemberLogin?: boolean;
   /** 审批成员（#2703）：codex-auto-review 只发给它，模型取它的「自动审批模型」；空串表示未设置。 */
   autoReviewRelayId?: string;
+  /** 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 记忆提取与整合；空串表示未设置。 */
+  memoryRelayId?: string;
+  /** 记忆提取阶段（[memories].extract_model）使用的模型；空串跟随成员默认模型。 */
+  memoryExtractModel?: string;
+  /** 记忆整合阶段（[memories].consolidation_model）使用的模型；空串跟随成员默认模型。 */
+  memoryConsolidationModel?: string;
+  /** 命名成员（#3560）：Codex 自动命名 / 重新命名请求只发给它；空串表示未设置。 */
+  titleRelayId?: string;
+  /** 命名请求使用的模型；空串跟随成员默认模型。 */
+  titleModel?: string;
 };
 type AggregateRelayMember = {
   relayId: string;
@@ -350,6 +361,16 @@ export type AggregateRelayProfile = {
   syncDefaultMemberLogin?: boolean;
   /** 审批成员（#2703），空串表示未设置。 */
   autoReviewRelayId?: string;
+  /** 记忆成员（#3539），空串表示未设置。 */
+  memoryRelayId?: string;
+  /** 记忆提取阶段模型，空串跟随成员默认模型。 */
+  memoryExtractModel?: string;
+  /** 记忆整合阶段模型，空串跟随成员默认模型。 */
+  memoryConsolidationModel?: string;
+  /** 命名成员（#3560），空串表示未设置。 */
+  titleRelayId?: string;
+  /** 命名模型，空串跟随成员默认模型。 */
+  titleModel?: string;
 };
 
 export type RelayContextSelection = {
@@ -392,7 +413,7 @@ export type UserScriptInventory = {
     source: string;
     kind?: "script" | "package";
     package?: {
-      id: string; version: string; description: string; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
+      id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;
@@ -416,6 +437,8 @@ export type UserScriptInventory = {
     error: string;
     /** 只含清单本身的问题，空串表示清单没问题；管理器页面能不能用只看这一项。旧版后端没有。 */
     manifestError?: string;
+    /** 非阻塞兼容性提示（如单文件脚本直接改写页面原生文本节点可能触发错误页）；空串表示没有。 */
+    compatWarning?: string;
     market_id?: string;
     version?: string;
     installed?: boolean;
@@ -429,6 +452,7 @@ type RequestLogUsage = {
   outputTokens: number;
   cachedTokens?: number;
   reasoningTokens?: number;
+  serviceTier?: string;
 };
 
 type RequestLogAttemptDetail = {
@@ -826,6 +850,7 @@ export type AdItem = {
   image?: string;
   highlights?: string[];
   expires_at?: string;
+  preset?: unknown;
 };
 
 export type AdsResult = CommandResult<{

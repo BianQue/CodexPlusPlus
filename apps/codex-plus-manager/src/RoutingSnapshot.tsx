@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, CircleCheck, CircleMinus, CircleX, GitBranch, Server, Terminal } from "lucide-react";
-import { agentName, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { flowAgent, type FlowEntry } from "./request-flow-model";
 import { requestContext, routingPathTargets } from "./routing-session-model";
@@ -10,12 +10,12 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
   const [expanded, setExpanded] = useState(false);
   const route = entry.route;
   const { targets, compact, used } = routingPathTargets(entry);
-  const group = payload?.groups.find(item => item.id === route?.groupId)?.name;
+  const group = allGroups(payload).find(item => item.id === route?.groupId)?.name;
   const show = expanded ? targets : compact;
   return <div className="route-path-map" role="group" aria-label={t("路由路径")}>
     <div className="route-path-node"><Terminal aria-hidden="true" /><div><b>{agentName(flowAgent(entry))}</b><code>{entry.model || t("未知模型")}</code></div></div>
     <ArrowRight aria-hidden="true" />
-    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("聚合网关")}</small></div></div>
+    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("本地服务")}</small></div></div>
     <ArrowRight aria-hidden="true" />
     <div className="route-path-targets">
       {targets.length === 0 && <div className="route-path-node"><Server aria-hidden="true" /><small>{t("未记录供应商")}</small></div>}
@@ -49,7 +49,7 @@ export function RoutingExchange({ entry, onUsage }: { entry: FlowEntry; onUsage:
         <dl><dt>{t("响应状态")}</dt><dd>{entry.statusCode ? `HTTP ${entry.statusCode}` : t("未报告")}</dd>
           <dt>{t("输入 / 输出 token")}</dt><dd>{input !== null ? formatTokens(input) : "—"} / {entry.usage ? formatTokens(entry.usage.outputTokens) : "—"}</dd>
           <dt>{t("缓存读取")}</dt><dd>{cached !== null ? formatTokens(cached) : "—"}</dd>
-          <dt>{t("首段 / 总耗时")}</dt><dd>{first ?? "—"} / {total ?? "—"} ms</dd></dl>
+          <dt>{t("首段 / 总耗时")}</dt><dd>{first === null && total === null ? "— / —" : `${first ?? "—"} / ${total ?? "—"} ms`}</dd></dl>
       </div>
       <small>{t("不记录请求和响应正文")}</small>
     </details>

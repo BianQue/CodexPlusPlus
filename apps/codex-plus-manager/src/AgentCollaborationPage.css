@@ -91,11 +91,16 @@
 .agent-collaboration-mcp-code h3 { font-size:12px; }
 .agent-collaboration-mcp-code pre { flex:1; }
 .agent-collaboration-mcp-command pre { margin-top:8px; }
-.agent-collaboration-spin { animation:agent-collaboration-spin 1s linear infinite; }
-@keyframes agent-collaboration-spin { to { transform:rotate(360deg); } }
+.agent-collaboration-spin { animation:spin 1s linear infinite; }
 @media (prefers-reduced-motion:reduce) { .agent-collaboration-spin { animation:none; } }
 @media(max-width:1000px) { .agent-collaboration-default { grid-template-columns:minmax(160px,240px) minmax(120px,200px); } .agent-collaboration-default>.agent-collaboration-hint { grid-column:1/-1; } }
 @media(max-width:760px) { .agent-collaboration-section-head { flex-wrap:wrap; } .agent-collaboration-default,.agent-collaboration-form-row,.agent-collaboration-task-workspace,.agent-collaboration-mcp-configs { grid-template-columns:1fr; } .agent-collaboration-task-list { max-height:240px; border-right:0; border-bottom:1px solid hsl(var(--border)); } .agent-collaboration-continuation,.agent-collaboration-form-footer { align-items:flex-start; flex-direction:column; } }
 
 /* 下拉（AppSelect）与同一行的输入框同高 */
 .agent-collaboration-content .mg-field .app-select-trigger { min-height: 34px; font-size: 12.5px; font-weight: 500; }
+.agent-collaboration-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.agent-collaboration-task-row-batch { display: flex; align-items: center; gap: 8px; }
+.agent-collaboration-task-row-batch .agent-collaboration-task-select { flex: 1; min-width: 0; }
+.agent-collaboration-task-check { flex: 0 0 auto; width: 15px; height: 15px; accent-color: var(--accent, #2563eb); cursor: pointer; }
+.agent-collaboration-task-check:disabled { cursor: not-allowed; opacity: 0.45; }
+.agent-collaboration-danger-btn { color: var(--danger, #dc2626); }

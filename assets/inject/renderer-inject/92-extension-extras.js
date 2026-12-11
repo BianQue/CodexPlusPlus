@@ -129,13 +129,13 @@
   function installCodexPlusInputTriggerHandlers() {
     // 共用命令提示的样式（命令提示的处理器同时装上也无妨：没有命令时它什么都不做）。
     installCodexPlusCommandHandlers();
-    if (!document.getElementById("codex-plus-input-trigger-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-input-trigger-style";
-      markCodexPlusExtensionNode(style, "builtin-input-triggers");
-      style.textContent = `#codex-plus-input-trigger-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;max-height:min(360px,50vh);overflow:auto;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px}
-        #codex-plus-input-trigger-hints .codex-plus-command-hint[aria-selected="true"]{background:color-mix(in srgb,currentColor 12%,transparent)}`;
-      document.head.append(style);
+    if (typeof ensureCodexPlusScopedStyle === "function") {
+      ensureCodexPlusScopedStyle(
+        "codex-plus-input-trigger-style",
+        `#codex-plus-input-trigger-hints{position:fixed;z-index:var(--codex-plus-z-hints,2147483645);display:flex;flex-direction:column;gap:2px;max-height:min(360px,50vh);overflow:auto;padding:6px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.25));font-size:13px}
+        #codex-plus-input-trigger-hints .codex-plus-command-hint[aria-selected="true"]{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent))}`,
+        "builtin-input-triggers",
+      );
     }
     if (codexPlusInputTriggerHandlersInstalled) return;
     codexPlusInputTriggerHandlersInstalled = true;
@@ -168,15 +168,17 @@
         if (codexPlusTriggerState && !codexPlusTriggerState.editor.contains(document.activeElement)) hideCodexPlusTriggerHints();
       }, 150);
     };
+    const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
     const previous = window.__codexPlusInputTriggerHandlers;
     if (previous) {
       document.removeEventListener("input", previous.onInput, true);
+      window.removeEventListener?.("keydown", previous.onKeyDown, true);
       document.removeEventListener("keydown", previous.onKeyDown, true);
       document.removeEventListener("focusout", previous.onFocusOut, true);
     }
     window.__codexPlusInputTriggerHandlers = { onInput, onKeyDown, onFocusOut };
     document.addEventListener("input", onInput, true);
-    document.addEventListener("keydown", onKeyDown, true);
+    keyTarget.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("focusout", onFocusOut, true);
   }
 
@@ -215,6 +217,8 @@
     const dispose = codexPlusRegisterExtensionItem("shortcut", codexPlusRegistry.shortcuts, { ...definition, spec }, options);
     if (!codexPlusShortcutHandlerInstalled) {
       codexPlusShortcutHandlerInstalled = true;
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
+      window.removeEventListener?.("keydown", window.__codexPlusShortcutHandler, true);
       document.removeEventListener("keydown", window.__codexPlusShortcutHandler, true);
       window.__codexPlusShortcutHandler = (event) => {
         if (event.isComposing || !codexPlusRegistry.shortcuts.size) return;
@@ -229,7 +233,7 @@
           result.value.catch((error) => codexPlusMarkExtensionFailure(item.scriptKey, `shortcut:${item.key}: ${String(error?.stack || error?.message || error)}`));
         }
       };
-      document.addEventListener("keydown", window.__codexPlusShortcutHandler, true);
+      keyTarget.addEventListener("keydown", window.__codexPlusShortcutHandler, true);
     }
     return dispose;
   }
@@ -323,7 +327,7 @@
   function codexPlusAsk(question = {}) {
     const run = () => new Promise((resolve) => {
       const options = (Array.isArray(question.options) && question.options.length ? question.options : [{ value: "ok", label: "确定" }])
-        .slice(0, 6)
+        .slice(0, 12)
         .map((option) => (typeof option === "object" && option ? { value: option.value ?? option.label, label: String(option.label ?? option.value) } : { value: option, label: String(option) }));
       const overlay = document.createElement("div");
       overlay.className = "codex-plus-ask-overlay";
@@ -344,11 +348,15 @@
         field.value = String(question.input.default ?? "");
         field.placeholder = String(question.input.placeholder ?? "");
       }
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        codexPlusTranslateInjectedSubtree(overlay);
+      }
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
       let timer = null;
       const finish = (answer) => {
         clearTimeout(timer);
         overlay.remove();
-        document.removeEventListener("keydown", onKey, true);
+        keyTarget.removeEventListener("keydown", onKey, true);
         resolve(answer);
       };
       const onKey = (event) => {
@@ -367,7 +375,7 @@
         const button = event.target.closest(".codex-plus-ask-option");
         if (button) finish({ value: options[Number(button.dataset.index)].value, text: field ? field.value : null });
       });
-      document.addEventListener("keydown", onKey, true);
+      keyTarget.addEventListener("keydown", onKey, true);
       installCodexPlusAskStyle();
       document.body.appendChild(overlay);
       (field || overlay.querySelector(".codex-plus-ask-option:last-child"))?.focus();
@@ -380,19 +388,20 @@
   }
 
   function installCodexPlusAskStyle() {
-    if (document.getElementById("codex-plus-ask-style")) return;
-    const style = document.createElement("style");
-    style.id = "codex-plus-ask-style";
-    markCodexPlusExtensionNode(style, "builtin-ask");
-    style.textContent = `.codex-plus-ask-overlay{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
-      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 16px 48px rgba(0,0,0,.35);font-size:13px}
+    if (typeof ensureCodexPlusScopedStyle !== "function") return;
+    ensureCodexPlusScopedStyle(
+      "codex-plus-ask-style",
+      `.codex-plus-ask-overlay{position:fixed;inset:0;z-index:var(--codex-plus-z-modal,2147483646);display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
+      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 16px 48px rgba(0,0,0,.28));font-size:13px}
       .codex-plus-ask-title{font-size:15px;font-weight:600}
       .codex-plus-ask-message{white-space:pre-wrap;opacity:.8;line-height:1.5}
-      .codex-plus-ask-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:transparent;color:inherit;font:inherit;resize:vertical}
+      .codex-plus-ask-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 18%,transparent));background:var(--codex-plus-control-bg,transparent);color:inherit;font:inherit;resize:vertical}
       .codex-plus-ask-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
-      .codex-plus-ask-actions button{padding:6px 14px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 16%,transparent);background:transparent;color:inherit;cursor:pointer;font:inherit}
-      .codex-plus-ask-actions .codex-plus-ask-option:last-child{background:var(--color-token-text-primary,#eee);color:var(--color-token-main-surface-primary,#111);border-color:transparent}`;
-    document.head.append(style);
+      .codex-plus-ask-actions button{padding:6px 14px;border-radius:8px;border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 16%,transparent));background:transparent;color:inherit;cursor:pointer;font:inherit}
+      .codex-plus-ask-actions button:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 8%,transparent))}
+      .codex-plus-ask-actions .codex-plus-ask-option:last-child{background:var(--color-token-text-primary,#eee);color:var(--color-token-main-surface-primary,#111);border-color:transparent}`,
+      "builtin-ask",
+    );
   }
 
   // ---------------------------------------------------------------- 拓展变更事件

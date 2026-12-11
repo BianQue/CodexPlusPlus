@@ -563,30 +563,6 @@ pub(crate) fn responses_to_gemini_request_observed(
     for item in &input_items {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("message");
         match item_type {
-            "agent_message" | "encrypted_content" => {
-                let parts = crate::xai_responses::agent_message_as_user(item).and_then(|message| {
-                    message["content"].as_array().map(|parts| {
-                        parts.iter().filter_map(responses_content_part_to_gemini).collect::<Vec<_>>()
-                    })
-                });
-                let parts = match parts {
-                    Some(parts) if parts.is_empty() => {
-                        actions.dropped += 1;
-                        parts
-                    }
-                    Some(parts) => {
-                        actions.rewritten_to_user += 1;
-                        parts
-                    }
-                    None => {
-                        if item_type == "agent_message" {
-                            actions.placeholders += 1;
-                        }
-                        vec![json!({ "text": crate::protocol_proxy::ENCRYPTED_AGENT_PLACEHOLDER })]
-                    }
-                };
-                push_gemini_turn(&mut contents, "user", parts);
-            }
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 if matches!(role, "system" | "developer") {
@@ -613,14 +589,115 @@ pub(crate) fn responses_to_gemini_request_observed(
                     }
                     Some(Value::Array(arr)) => {
                         for part in arr {
+                            if part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                            {
+                                return Err(
+                                    crate::protocol_proxy::UnsupportedEncryptedAgentContent.into(),
+                                );
+                            }
                             if let Some(converted) = responses_content_part_to_gemini(part) {
                                 parts.push(converted);
                             }
                         }
                     }
+                    Some(Value::Object(obj))
+                        if obj.get("type").and_then(Value::as_str) == Some("encrypted_content") =>
+                    {
+                        return Err(
+                            crate::protocol_proxy::UnsupportedEncryptedAgentContent.into(),
+                        );
+                    }
                     _ => {}
                 }
                 push_gemini_turn(&mut contents, gemini_role, parts);
+            }
+            "agent_message" => {
+                // Multi-Agent v2 子代理消息（#3510）：与 Chat / xAI 路径保持同一安全边界——
+                // 已确认明文形态转成 user 消息保留任务内容，顶层密文或 opaque 载荷 fail-closed。
+                if item.get("encrypted_content").is_some() {
+                    return Err(crate::protocol_proxy::UnsupportedEncryptedAgentContent.into());
+                }
+                let mut parts = Vec::new();
+                if let Some(content) = item.get("content") {
+                    match content {
+                        Value::String(text) if !text.is_empty() => {
+                            parts.push(json!({ "text": text }));
+                        }
+                        Value::Object(obj)
+                            if obj.get("type").and_then(Value::as_str)
+                                == Some("encrypted_content") =>
+                        {
+                            return Err(
+                                crate::protocol_proxy::UnsupportedEncryptedAgentContent.into(),
+                            );
+                        }
+                        Value::Array(arr) => {
+                            let allow_plaintext_encrypted =
+                                crate::protocol_proxy::agent_message_has_confirmed_plaintext_shape(
+                                    content,
+                                );
+                            for part in arr {
+                                if part.get("type").and_then(Value::as_str)
+                                    == Some("encrypted_content")
+                                {
+                                    if !allow_plaintext_encrypted {
+                                        return Err(
+                                            crate::protocol_proxy::UnsupportedEncryptedAgentContent
+                                                .into(),
+                                        );
+                                    }
+                                    let value = part
+                                        .get("encrypted_content")
+                                        .or_else(|| part.get("text"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if value.is_empty()
+                                        || crate::protocol_proxy::encrypted_content_value_is_opaque(
+                                            value,
+                                        )
+                                    {
+                                        return Err(
+                                            crate::protocol_proxy::UnsupportedEncryptedAgentContent
+                                                .into(),
+                                        );
+                                    }
+                                    parts.push(json!({ "text": value }));
+                                } else if let Some(converted) =
+                                    responses_content_part_to_gemini(part)
+                                {
+                                    parts.push(converted);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    let from = item
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let to = item
+                        .get("recipient")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let header = match (from.is_empty(), to.is_empty()) {
+                        (false, false) => format!("From {from} to {to}"),
+                        (false, true) => format!("From {from}"),
+                        (true, false) => format!("To {to}"),
+                        (true, true) => String::new(),
+                    };
+                    if !header.is_empty() {
+                        parts.insert(0, json!({ "text": format!("{header}\n\n") }));
+                    }
+                    actions.rewritten_to_user += 1;
+                    push_gemini_turn(&mut contents, "user", parts);
+                } else {
+                    actions.dropped += 1;
+                }
+            }
+            "encrypted_content" => {
+                return Err(crate::protocol_proxy::UnsupportedEncryptedAgentContent.into());
             }
             "function_call" => {
                 let raw_id = item
@@ -1379,56 +1456,22 @@ mod tests {
     }
 
     #[test]
-    fn gemini_preserves_confirmed_plaintext_agent_task() {
-        let request = json!({
-            "model": "gemini-3-pro",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "parent prompt"}]},
-                {"type": "agent_message", "author": "/root", "recipient": "/root/a", "content": [
-                    {"type": "input_text", "text": "Message Type: task
-Payload:"},
-                    {"type": "encrypted_content", "encrypted_content": "Return the token F7Q2"}
-                ]}
-            ]
-        });
-        let out = responses_to_gemini_request(request).unwrap();
-        assert_eq!(out["contents"], json!([{"role": "user", "parts": [
-            {"text": "parent prompt"},
-            {"text": "From /root to /root/a
-
-"},
-            {"text": "Message Type: task
-Payload:"},
-            {"text": "Return the token F7Q2"}
-        ]}]));
-    }
-
-    #[test]
     fn gemini_agent_evidence_reports_actual_actions() {
-        let opaque = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
         let request = json!({"input": [
-            {"type": "agent_message", "content": [
-                {"type": "input_text", "text": "Task Payload:"},
-                {"type": "encrypted_content", "encrypted_content": opaque}
-            ]},
-            {"type": "agent_message", "encrypted_content": "sealed", "content": []},
-            {"type": "encrypted_content", "encrypted_content": "sealed"},
             {"type": "reasoning", "encrypted_content": "sealed"},
-            {"type": "agent_message", "content": [{"type": "input_text", "text": ""}]},
             {"type": "agent_message", "content": [{"type": "input_text", "text": "task"}]},
+            {"type": "agent_message", "content": []},
             {"type": "message", "role": "user", "content": "next"}
         ]});
         let (out, actions) = responses_to_gemini_request_observed(request.clone()).unwrap();
         assert_eq!(out, responses_to_gemini_request(request).unwrap());
         assert_eq!(actions, AgentItemActions {
             rewritten_to_user: 1,
-            placeholders: 2,
             dropped: 1,
             ..Default::default()
         });
-        let note = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
         assert_eq!(out["contents"], json!([{"role": "user", "parts": [
-            {"text": note}, {"text": note}, {"text": note}, {"text": "task"}, {"text": "next"}
+            {"text": "task"}, {"text": "next"}
         ]}]));
     }
 
@@ -1560,5 +1603,66 @@ Payload:"},
         assert_eq!(chat["usage"]["prompt_tokens"], 12);
         assert_eq!(chat["usage"]["completion_tokens"], 6);
         assert_eq!(chat["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+
+    #[test]
+    fn responses_to_gemini_preserves_plaintext_agent_message_and_rejects_opaque() {
+        // #3510：Multi-Agent v2 确认明文形态的 agent_message 转为 user 消息保留任务内容。
+        let plaintext = json!({
+            "model": "gemini-2.5-pro",
+            "input": [{
+                "type": "agent_message",
+                "author": "parent",
+                "recipient": "worker",
+                "content": [
+                    { "type": "input_text", "text": "Agent task\nPayload:" },
+                    { "type": "encrypted_content", "encrypted_content": "请检查 src/main.rs 的错误处理" }
+                ]
+            }]
+        });
+        let converted = responses_to_gemini_request(plaintext).expect("明文 agent_message 应转换成功");
+        let turns = converted["contents"].as_array().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["role"], "user");
+        let joined: String = turns[0]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("From parent to worker"), "{joined}");
+        assert!(joined.contains("请检查 src/main.rs 的错误处理"), "{joined}");
+
+        // 顶层含 encrypted_content 或内部为 opaque 密文时 fail-closed，不得静默丢弃。
+        let opaque = json!({
+            "model": "gemini-2.5-pro",
+            "input": [{
+                "type": "agent_message",
+                "content": [
+                    { "type": "input_text", "text": "Agent task\nPayload:" },
+                    {
+                        "type": "encrypted_content",
+                        "encrypted_content": "gAAAAABn8x7y9z0a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6A7B8C9D0E1F2G3H4I5J6K7L8M9N0=="
+                    }
+                ]
+            }]
+        });
+        let err = responses_to_gemini_request(opaque).expect_err("opaque 密文必须报错");
+        assert!(
+            err.downcast_ref::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
+                .is_some(),
+            "应返回 UnsupportedEncryptedAgentContent：{err:#}"
+        );
+
+        let top_level_encrypted = json!({
+            "model": "gemini-2.5-pro",
+            "input": [{
+                "type": "agent_message",
+                "encrypted_content": "secret",
+                "content": [{ "type": "input_text", "text": "hello" }]
+            }]
+        });
+        assert!(responses_to_gemini_request(top_level_encrypted).is_err());
     }
 }

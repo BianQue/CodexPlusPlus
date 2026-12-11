@@ -353,6 +353,11 @@ fn codex_own_models_skip_a_previous_aggregate() {
             default_relay_id: "relay-a".into(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         active_relay_id: "codex-plus-gateway".into(),
         ..BackendSettings::default()

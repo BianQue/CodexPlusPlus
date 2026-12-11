@@ -3,7 +3,7 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Pencil, Plus, RefreshCw, X } from "lucide-react";
+import { Check, Eye, EyeOff, Pencil, Plus, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t, tf } from "./i18n";
@@ -138,11 +138,12 @@ export function ProviderPriceFields({
   const row = (model: string, label: ReactNode) => {
     const value = rows[model] ?? EMPTY_PRICE_ROW;
     return (
-      <div className="pf-price-row" key={model || "*"}>
+      <div className="pf-price-row pf-price-row-fast" key={model || "*"}>
         {label}
         <Input aria-label={t("输入")} inputMode="decimal" onChange={(event) => onChangeRow(model, { input: event.currentTarget.value })} placeholder="—" value={value.input} />
         <Input aria-label={t("缓存命中")} inputMode="decimal" onChange={(event) => onChangeRow(model, { cached: event.currentTarget.value })} placeholder="—" value={value.cached} />
         <Input aria-label={t("输出")} inputMode="decimal" onChange={(event) => onChangeRow(model, { output: event.currentTarget.value })} placeholder="—" value={value.output} />
+        <Input aria-label={t("Fast 倍率")} inputMode="decimal" onChange={(event) => onChangeRow(model, { fast: event.currentTarget.value })} placeholder="×" title={t("Fast（priority）档位相对标准价的倍率，如 2；留空时不按标准价误算")} value={value.fast ?? ""} />
       </div>
     );
   };
@@ -181,11 +182,12 @@ export function ProviderPriceFields({
         <Input aria-label={t("搜索模型")} className="pf-table-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索模型")} value={query} />
       ) : null}
       <div className="pf-price-table">
-        <div className="pf-price-row pf-price-head">
+        <div className="pf-price-row pf-price-row-fast pf-price-head">
           <span>{t("模型")}</span>
           <span>{t("输入")}</span>
           <span>{t("缓存命中")}</span>
           <span>{t("输出")}</span>
+          <span title={t("Fast（priority）档位相对标准价的倍率，如 2；留空时不按标准价误算")}>{t("Fast 倍率")}</span>
         </div>
         <div className="pf-price-rows">
           {shownModels.map((model) => row(model, <code title={model}>{model}</code>))}
@@ -491,6 +493,7 @@ export function ProviderNewApiAccessDialog({
 }) {
   const saved = entry.newapiAccess ?? null;
   const [token, setToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [userId, setUserId] = useState(saved?.userId ?? "");
   const tokenValue = token.trim();
   const userIdValue = userId.trim();
@@ -529,17 +532,30 @@ export function ProviderNewApiAccessDialog({
         <div className="pf-body">
           <section className="pf-section">
             <h4>{t("访问令牌")}<small>{t("在 new-api 的「个人设置 → 安全设置」里生成，不是 API Key")}</small></h4>
-            <label className="pf-field">
+            <div className="pf-field">
               <span>{t("访问令牌")}</span>
-              <Input
-                autoComplete="off"
-                onChange={(event) => setToken(event.currentTarget.value)}
-                placeholder={saved ? tf("已保存 {0}，留空不改", [saved.masked]) : t("粘贴访问令牌")}
-                spellCheck={false}
-                type="password"
-                value={token}
-              />
-            </label>
+              <div className="pf-key">
+                <Input
+                  aria-label={t("访问令牌")}
+                  autoComplete="off"
+                  onChange={(event) => setToken(event.currentTarget.value)}
+                  placeholder={saved ? tf("已保存 {0}，留空不改", [saved.masked]) : t("粘贴访问令牌")}
+                  spellCheck={false}
+                  type={showToken ? "text" : "password"}
+                  value={token}
+                />
+                <button
+                  aria-label={showToken ? t("隐藏访问令牌") : t("显示访问令牌")}
+                  aria-pressed={showToken}
+                  className="pf-icon"
+                  onClick={() => setShowToken((shown) => !shown)}
+                  title={showToken ? t("隐藏访问令牌") : t("显示访问令牌")}
+                  type="button"
+                >
+                  {showToken ? <EyeOff /> : <Eye />}
+                </button>
+              </div>
+            </div>
             <label className="pf-field">
               <span>{t("用户 ID")} <small>New-Api-User</small></span>
               <Input inputMode="numeric" onChange={(event) => setUserId(event.currentTarget.value)} placeholder={t("个人设置里显示的 ID")} value={userId} />

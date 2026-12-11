@@ -78,11 +78,21 @@
     const languages = [locale, "zh", "en-US", "en"];
     const managedLocaleStorageKey = "codexPlus.forceChineseLocale.managed.v1";
     const localeReloadStorageKey = "codexPlus.forceChineseLocale.reload.v1";
+    const latePatchReloadStorageKey = "codexPlus.forceChineseLocale.latePatchReload.v1";
 
     const readManagedLocale = () => {
       try {
         const value = JSON.parse(window.localStorage.getItem(managedLocaleStorageKey) || "null");
-        return value && typeof value === "object" ? value : null;
+        if (!value || typeof value !== "object") return null;
+        // 兼容旧版受管记录键名 `applied`（#3523）。
+        const appliedLocale = typeof value.appliedLocale === "string"
+          ? value.appliedLocale
+          : (typeof value.applied === "string" ? value.applied : null);
+        if (!appliedLocale) return null;
+        return {
+          appliedLocale,
+          previousValue: value.previousValue ?? null,
+        };
       } catch {
         return null;
       }
@@ -98,6 +108,27 @@
       } catch {
       }
     };
+
+    const statsigClients = () => {
+      const root = window.__STATSIG__ || globalThis.__STATSIG__;
+      if (!root || typeof root !== "object") return [];
+      const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+      if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
+      return clients.filter((client, index, array) => client && typeof client === "object" && array.indexOf(client) === index);
+    };
+
+    // 采样注入时刻 Statsig 是否已初始化且尚未开启 enable_i18n（#3514 / #3523）：
+    // Codex 26.1201 首帧会把 useLayer("72216192").get("enable_i18n", false) 按引用 memo 住；
+    // 若补丁晚于首帧落地，即使之后改成 true 也不会加载语言包，需要受控重载一次。
+    const prePatchClients = enabled ? statsigClients() : [];
+    const i18nGateWasOnAtInstall = prePatchClients.some((client) => {
+      try {
+        return client?.getLayer?.("72216192", { disableExposureLog: true })?.get?.("enable_i18n", false) === true;
+      } catch {
+        return false;
+      }
+    });
+    const needsLatePatchReload = enabled && prePatchClients.length > 0 && !i18nGateWasOnAtInstall;
 
     // 读写走 readCodexAppSetting / writeCodexAppSetting（20-menu.js）：先找宿主服务的
     // settings.readAll / settings.write，找不到再退回 codexStateCall 的 get-setting /
@@ -126,18 +157,20 @@
     // 未写过时宿主服务里没有这个键，按 Codex 的默认值 null 处理。
     const readLocaleOverride = () => withLocaleSyncRetry(async () => (await readCodexAppSetting("localeOverride")) ?? null);
     const writeLocaleOverride = (value) => withLocaleSyncRetry(() => writeCodexAppSetting("localeOverride", value));
-    const reloadAfterLocaleChange = (value) => {
+    const reloadWithSessionMarker = (storageKey, value) => {
       const marker = JSON.stringify(value);
       try {
-        if (window.sessionStorage.getItem(localeReloadStorageKey) === marker) return;
-        window.sessionStorage.setItem(localeReloadStorageKey, marker);
+        if (window.sessionStorage.getItem(storageKey) === marker) return;
+        window.sessionStorage.setItem(storageKey, marker);
         // 标记写不进去就不要刷新，否则下次加载读不到标记，会再次刷新。
-        if (window.sessionStorage.getItem(localeReloadStorageKey) !== marker) return;
+        if (window.sessionStorage.getItem(storageKey) !== marker) return;
       } catch {
         return;
       }
       window.location.reload();
     };
+    const reloadAfterLocaleChange = (value) => reloadWithSessionMarker(localeReloadStorageKey, value);
+    const reloadAfterLateLocalePatch = (value) => reloadWithSessionMarker(latePatchReloadStorageKey, value);
 
     const clearLocaleReloadMarker = () => {
       try {
@@ -145,6 +178,37 @@
       } catch {
       }
     };
+    const clearLateLocalePatchReload = () => {
+      try {
+        window.sessionStorage.removeItem(latePatchReloadStorageKey);
+      } catch {
+      }
+    };
+
+    // 检测 Codex 原生界面是否仍卡在英文首帧（#3514 / #3523 真机实测）：
+    // 26.1201 首帧若在 Statsig 初始化完成或补丁落地前按 enable_i18n=false 渲染，
+    // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
+    const isCodexUiStuckInEnglish = () => {
+      try {
+        if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
+        const text = String(document?.body?.innerText || "");
+        if (!text) return false;
+        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
+          return false;
+        }
+        return (
+          text.includes("Skip to content")
+          || text.includes("What should we build?")
+          || (text.includes("New chat") && (text.includes("Projects") || text.includes("Recents")))
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    if (!enabled) {
+      clearLateLocalePatchReload();
+    }
 
     const syncOfficialLocaleSetting = async () => {
       const managed = readManagedLocale();
@@ -154,6 +218,11 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
+          if (needsLatePatchReload || isCodexUiStuckInEnglish()) {
+            reloadAfterLateLocalePatch(locale);
+          } else {
+            clearLateLocalePatchReload();
+          }
           return;
         }
         if (!managed) {
@@ -167,11 +236,13 @@
       if (currentValue !== managed.appliedLocale) {
         writeManagedLocale(null);
         clearLocaleReloadMarker();
+        clearLateLocalePatchReload();
         return;
       }
       const previousValue = managed.previousValue ?? null;
       await writeLocaleOverride(previousValue);
       writeManagedLocale(null);
+      clearLateLocalePatchReload();
       reloadAfterLocaleChange(previousValue);
     };
 
@@ -220,14 +291,6 @@
         dynamicConfig.__codexPlusForceChineseLocaleGetPatched = true;
       }
       return dynamicConfig;
-    };
-
-    const statsigClients = () => {
-      const root = window.__STATSIG__ || globalThis.__STATSIG__;
-      if (!root || typeof root !== "object") return [];
-      const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
-      if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
-      return clients.filter((client, index, array) => client && typeof client === "object" && array.indexOf(client) === index);
     };
 
     // 语言包的加载 gate 读的是 Layer 而不是 DynamicConfig（issue #2329 根因 a）：
@@ -563,3 +626,262 @@
     window.addEventListener("error", window.__codexPlusStackOverflowListeners.error, true);
     window.addEventListener("unhandledrejection", window.__codexPlusStackOverflowListeners.rejection, true);
   } catch (_) {}
+
+  /**
+   * 注入端界面语言判断：
+   * 1. 管理器显式切到英文（settings.uiLanguage === "en"）时返回 true；
+   * 2. Codex 宿主显式声明英文（<html lang="en...">）时返回 true；
+   * 3. 中文界面及未声明 lang 的单测环境默认走中文，避免影响既有断言。
+   */
+  function codexPlusUiIsEnglish() {
+    try {
+      const pref = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
+        ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
+        : "";
+      if (pref === "en") return true;
+      const lang = String(document?.documentElement?.lang || "").trim();
+      return /^en(?:\b|[-_])/i.test(lang);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 注入端轻量双语文本选择：英文 Codex 下显示英文，中文下显示中文。 */
+  function codexPlusL(zh, en) {
+    return codexPlusUiIsEnglish() && en ? en : zh;
+  }
+
+  const codexPlusHasChineseRe = /[\u4e00-\u9fff]/;
+
+  function codexPlusLookupPlainDict(text) {
+    if (typeof codexPlusInjectEnDict === "object" && codexPlusInjectEnDict && typeof codexPlusInjectEnDict[text] === "string") {
+      return codexPlusInjectEnDict[text];
+    }
+    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended && typeof codexPlusInjectEnAppended[text] === "string") {
+      return codexPlusInjectEnAppended[text];
+    }
+    return null;
+  }
+
+  /** 按英文词典、后缀拼接表和正则模式表把一段中文翻译成英文（含递归翻译捕获组与复合短语）。 */
+  function codexPlusTranslatePlainText(raw, depth = 0) {
+    if (typeof raw !== "string" || !raw || depth > 4) return raw;
+    if (!codexPlusHasChineseRe.test(raw)) return raw;
+    const trimmed = raw.trim();
+    if (!trimmed) return raw;
+    const preserveWrap = (translated) => (translated === trimmed ? raw : raw.replace(trimmed, translated));
+
+    const direct = codexPlusLookupPlainDict(trimmed);
+    if (direct !== null) return preserveWrap(direct);
+
+    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended) {
+      for (const [suffix, english] of Object.entries(codexPlusInjectEnAppended)) {
+        if (trimmed.length > suffix.length && trimmed.endsWith(suffix)) {
+          const head = codexPlusTranslatePlainText(trimmed.slice(0, -suffix.length), depth + 1);
+          return preserveWrap(`${head} ${english}`);
+        }
+      }
+    }
+
+    if (typeof codexPlusInjectEnPatterns !== "undefined" && Array.isArray(codexPlusInjectEnPatterns)) {
+      for (const [pattern, replacement] of codexPlusInjectEnPatterns) {
+        if (!pattern.test(trimmed)) continue;
+        const replaced = trimmed.replace(pattern, (...args) => {
+          const captures = args.slice(1, -2);
+          return replacement.replace(/\$\$|\$(\d+)/g, (token, idxText) => {
+            if (token === "$$") return "$";
+            const idx = Number(idxText) - 1;
+            if (idx < 0 || idx >= captures.length) return token;
+            const part = captures[idx] ?? "";
+            return codexPlusHasChineseRe.test(part) ? codexPlusTranslatePlainText(part, depth + 1) : part;
+          });
+        });
+        if (replaced !== trimmed) return preserveWrap(replaced);
+      }
+    }
+
+    // 复合标签兜底（如 "状态：已启用"、"模型 · 已保存"、"启用 / 停用"）
+    for (const [sep, outSep] of [[" · ", " · "], ["：", ": "], [" / ", " / "], ["，", ", "]]) {
+      if (!trimmed.includes(sep)) continue;
+      const parts = trimmed.split(sep);
+      if (parts.length < 2 || parts.length > 6) continue;
+      let changed = false;
+      const mapped = parts.map((part) => {
+        if (!codexPlusHasChineseRe.test(part)) return part;
+        const next = codexPlusTranslatePlainText(part, depth + 1);
+        if (next !== part) changed = true;
+        return next;
+      });
+      if (changed) return preserveWrap(mapped.join(outSep));
+    }
+
+    return raw;
+  }
+
+  /** 注入页文本翻译入口：中文界面零开销原样返回，英文界面按词典与模式表翻译。 */
+  function codexPlusT(zh) {
+    if (!codexPlusUiIsEnglish() || typeof zh !== "string") return zh;
+    return codexPlusTranslatePlainText(zh, 0);
+  }
+
+  /** 注入页模板翻译入口（对齐管理器 tf(key, args) 签名）。 */
+  function codexPlusTf(key, args = []) {
+    const list = Array.isArray(args) ? args : [];
+    const english = codexPlusUiIsEnglish();
+    const template = english
+      && typeof codexPlusInjectEnTemplates === "object"
+      && codexPlusInjectEnTemplates
+      && typeof codexPlusInjectEnTemplates[key] === "string"
+      ? codexPlusInjectEnTemplates[key]
+      : String(key);
+    const rendered = template.replace(/\{(\d+)\}/g, (match, index) => {
+      const value = list[Number(index)];
+      return value === undefined || value === null ? match : String(value);
+    });
+    if (!english) return rendered;
+    return template === String(key) && codexPlusHasChineseRe.test(rendered)
+      ? codexPlusTranslatePlainText(rendered, 0)
+      : rendered;
+  }
+
+  // 供打包分片（如 42-provider-editing.generated.js 的 i18n shim）复用同一翻译内核。
+  globalThis.__codexPlusTranslateText = codexPlusT;
+  globalThis.__codexPlusTranslateTemplate = codexPlusTf;
+
+  /** 按词表与模式表把单条中文文案翻成英文；非英文界面或未命中时原样返回。 */
+  function codexPlusTr(text) {
+    return codexPlusT(text);
+  }
+
+  /**
+   * 各功能分片共用的样式安装器：按样式全文 FNV-1a 哈希自动热更新，不再需要手写版本号；
+   * 同时自动加 data-codex-plus-ext 归属标记，避免触发自喂扫描。
+   */
+  function ensureCodexPlusScopedStyle(id, css, owner = "scoped-style") {
+    const text = String(css || "");
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    const version = `h-${text.length}-${(hash >>> 0).toString(36)}`;
+    const existing = document.getElementById(id);
+    if (existing?.dataset?.codexPlusStyleHash === version) return existing;
+    existing?.remove();
+    const style = document.createElement("style");
+    style.id = id;
+    style.setAttribute?.("data-codex-plus-ext", owner);
+    if (style.dataset) style.dataset.codexPlusStyleHash = version;
+    style.textContent = text;
+    (document.head || document.documentElement).appendChild(style);
+    return style;
+  }
+
+  // 原始中文快照（WeakMap 不泄露脱离节点）：英文下翻成英文，切回中文时原样还原。
+  const codexPlusOriginTextMap = new WeakMap();
+  const codexPlusOriginAttrMap = new WeakMap();
+  const codexPlusObservedTranslateContainers = new WeakMap();
+
+  /**
+   * 同步注入页容器的界面语言：
+   * - 英文模式下，把文本节点与 placeholder/aria-label/title 按词典+模式表翻译，并记住原始中文；
+   * - 切回中文模式时，把之前翻译过的节点无损恢复为原始中文；
+   * - 跳过 script/style/code/pre/textarea，绝不改写用户输入或代码片段。
+   */
+  function codexPlusTranslateInjectedSubtree(root) {
+    if (!root || typeof document === "undefined") return;
+    const english = codexPlusUiIsEnglish();
+    const attrs = ["placeholder", "aria-label", "title"];
+    const visitElement = (el) => {
+      if (!el || el.nodeType !== 1) return;
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") return;
+      let attrRecord = codexPlusOriginAttrMap.get(el);
+      for (const attr of attrs) {
+        const cur = el.getAttribute(attr);
+        if (english) {
+          if (!cur) continue;
+          const orig = codexPlusHasChineseRe.test(cur) ? cur : (attrRecord?.[attr]?.zh ?? null);
+          if (!orig) continue;
+          const next = codexPlusTranslatePlainText(orig, 0);
+          if (next && next !== orig) {
+            if (!attrRecord) {
+              attrRecord = {};
+              codexPlusOriginAttrMap.set(el, attrRecord);
+            }
+            attrRecord[attr] = { zh: orig, en: next };
+            if (cur !== next) el.setAttribute(attr, next);
+          }
+        } else if (attrRecord?.[attr] && cur === attrRecord[attr].en) {
+          el.setAttribute(attr, attrRecord[attr].zh);
+        }
+      }
+      for (const child of el.childNodes) {
+        if (child.nodeType === 3) {
+          const cur = child.nodeValue || "";
+          const saved = codexPlusOriginTextMap.get(child);
+          if (english) {
+            const orig = codexPlusHasChineseRe.test(cur) ? cur : (saved?.zh ?? null);
+            if (!orig) continue;
+            const next = codexPlusTranslatePlainText(orig, 0);
+            if (next && next !== orig) {
+              codexPlusOriginTextMap.set(child, { zh: orig, en: next });
+              if (cur !== next) child.nodeValue = next;
+            }
+          } else if (saved && cur === saved.en) {
+            child.nodeValue = saved.zh;
+          }
+        } else if (child.nodeType === 1) {
+          visitElement(child);
+        }
+      }
+    };
+    visitElement(root);
+  }
+
+  /** 对动态重绘的注入容器挂轻量微任务合并观察器，仅英文模式激活，中文零开销。 */
+  function codexPlusObserveInjectedContainer(root) {
+    if (!root || typeof MutationObserver !== "function") return;
+    if (codexPlusObservedTranslateContainers.has(root)) return;
+    let scheduled = false;
+    const observer = new MutationObserver(() => {
+      if (!codexPlusUiIsEnglish() || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (root.isConnected && codexPlusUiIsEnglish()) {
+          codexPlusTranslateInjectedSubtree(root);
+        }
+      });
+    });
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    codexPlusObservedTranslateContainers.set(root, observer);
+  }
+
+  /** 刷新页面上所有 Codex++ 注入容器的语言（中↔英即时切换，无需重启）。 */
+  function codexPlusRefreshInjectedLocale() {
+    if (typeof document === "undefined") return;
+    const selector = [
+      typeof codexPlusPageClass === "string" ? `.${codexPlusPageClass}` : ".codex-plus-page",
+      ".codex-plus-modal-overlay",
+      ".codex-plus-ask-overlay",
+      ".codex-plus-menu-popover",
+      ".codex-delete-toast",
+      ".codex-delete-confirm-overlay",
+      "[data-codex-plus-dialog=\"true\"]",
+      "[data-codex-plus-ext]",
+      "#codex-plus-menu",
+      typeof codexPlusSidebarNavId === "string" ? `#${codexPlusSidebarNavId}` : null,
+      typeof codexPlusRailNavId === "string" ? `#${codexPlusRailNavId}` : null,
+      typeof codexPlusRailExtensionsId === "string" ? `#${codexPlusRailExtensionsId}` : null,
+      typeof codexPlusRailSponsorId === "string" ? `#${codexPlusRailSponsorId}` : null,
+      typeof codexPlusRailProviderId === "string" ? `#${codexPlusRailProviderId}` : null,
+      typeof codexPlusRailRemoteId === "string" ? `#${codexPlusRailRemoteId}` : null,
+      typeof codexPlusRailWeixinId === "string" ? `#${codexPlusRailWeixinId}` : null,
+      typeof codexPlusRailTasksId === "string" ? `#${codexPlusRailTasksId}` : null,
+      typeof capacityAutoRetryChipId === "string" ? `#${capacityAutoRetryChipId}` : null,
+    ].filter(Boolean).join(", ");
+    document.querySelectorAll(selector).forEach((node) => {
+      codexPlusTranslateInjectedSubtree(node);
+    });
+  }

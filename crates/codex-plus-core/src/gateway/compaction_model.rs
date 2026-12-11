@@ -109,6 +109,9 @@ pub fn decide(
     if main_plan.probe.is_some() {
         return Decision::NotApplicable;
     }
+    // 路由组按 Agent 各自一份（#2972）。
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let Some(binding) = gateway.active_binding(agent) else {
         return Decision::NotApplicable;
     };

@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 # Claude Desktop 完整功能模式核心（ClaudeMom 仓库，两边共用一份）。
-claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "5175302e6303af2ca92feb3769cf1dac41ed1f2d" }
+claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "5419dcfd70d9c28d3830a168d7f0436a54ab6f1a" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
@@ -64,6 +64,9 @@ objc2-screen-capture-kit = "0.3"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Networking_WinHttp",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",

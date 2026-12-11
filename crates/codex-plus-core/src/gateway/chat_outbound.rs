@@ -114,8 +114,8 @@ impl ResponsesSseToChatSse {
             self.fail_into(
                 &mut output,
                 "server_error",
-                None,
-                "上游在完成事件前结束了响应流",
+                Some("stream_incomplete"),
+                crate::launcher::STREAM_CUT_MESSAGE,
             );
         }
         output.into_bytes()
@@ -930,6 +930,7 @@ impl ResponsesUsage {
             cached_tokens: self.cached_tokens,
             cached_tokens_known: self.cached_tokens_known,
             reasoning_tokens: self.reasoning_tokens,
+            service_tier: None,
         }
     }
 

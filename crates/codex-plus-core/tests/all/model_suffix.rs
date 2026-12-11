@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use codex_plus_core::model_suffix::{
     build_model_catalog_json, build_model_catalog_json_with_template, builtin_model_metadata,
     builtin_model_metadata_index, collect_catalog_entries, find_catalog_entry_for_test,
-    model_ui_metadata, model_ui_metadata_with_override, parse_model_suffix,
+    model_ui_metadata, model_ui_metadata_with_override, native_cache_context_window,
+    parse_model_suffix,
 };
 
 /// CODEX_HOME 环境变量是进程级全局，运行时缓存测试必须串行执行。
@@ -201,6 +202,137 @@ fn catalog_lookup_strips_known_vendor_prefix_as_fallback() {
         find_catalog_entry_for_test(&both, "moonshotai/k3").unwrap()["display_name"],
         "bare"
     );
+}
+
+#[test]
+fn catalog_lookup_strips_snapshot_suffix_after_exact_misses() {
+    let models = vec![
+        serde_json::json!({ "slug": "gemini-3.1-pro", "display_name": "release" }),
+        serde_json::json!({ "slug": "deepseek-v4-flash", "display_name": "flash" }),
+        serde_json::json!({ "slug": "kimi-k2.8-preview", "display_name": "exact preview" }),
+    ];
+    // `-preview` 兜底到正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-preview").unwrap()["display_name"],
+        "release"
+    );
+    // 日期快照：YYYYMMDD 与 MMDD。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek-v4-flash-20260423").unwrap()["display_name"],
+        "flash"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek-v4-flash-0423").unwrap()["display_name"],
+        "flash"
+    );
+    // 带 vendor 前缀时先剥前缀再剥后缀。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "google/gemini-3.1-pro-preview").unwrap()["display_name"],
+        "release"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek/deepseek-v4-flash-0423").unwrap()["display_name"],
+        "flash"
+    );
+    // 后缀叠两层（快照 + 日期）也能落到正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "google/gemini-3.1-pro-preview-20260401").unwrap()
+            ["display_name"],
+        "release"
+    );
+    // 资产里精确登记过快照时精确匹配优先，不被剥成正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "kimi-k2.8-preview").unwrap()["display_name"],
+        "exact preview"
+    );
+    // 只认确定的三种形态：6 位日期、任意单词都不截。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-260401"),
+        None
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-ghost"),
+        None
+    );
+    // 4 位 / 8 位数字必须落在真实日期范围里：按年份区分版本、窗口或变体编号都不截。
+    for invalid in [
+        "gemini-3.1-pro-2025",
+        "gemini-3.1-pro-2026",
+        "gemini-3.1-pro-4096",
+        "gemini-3.1-pro-8192",
+        "gemini-3.1-pro-1301",
+        "gemini-3.1-pro-0000",
+        "gemini-3.1-pro-20261301",
+        // 含多字节 UTF-8 且字节长度恰好为 4 或 8 的尾段不能触发 split_at panic。
+        "gemini-3.1-pro-a测",
+        "gemini-3.1-pro-测试12",
+    ] {
+        assert_eq!(
+            find_catalog_entry_for_test(&models, invalid),
+            None,
+            "{invalid} 不该被当成快照剥掉"
+        );
+    }
+    // Anthropic 原生 ID 的破折号写法兜底到点号条目。
+    let anthropic = vec![serde_json::json!({ "slug": "claude-opus-5.5", "display_name": "opus" })];
+    assert_eq!(
+        find_catalog_entry_for_test(&anthropic, "claude-opus-5-5").unwrap()["display_name"],
+        "opus"
+    );
+    // 非 claude 的 slug 不做破折号→点号改写，避免误命中。
+    let others = vec![serde_json::json!({ "slug": "vendor-5.5", "display_name": "other" })];
+    assert_eq!(find_catalog_entry_for_test(&others, "vendor-5-5"), None);
+}
+
+#[test]
+fn snapshot_fallback_never_preempts_an_exact_entry_in_a_later_layer() {
+    // 靠前的 compat 资产里只有 `gemini-3.1-pro`，靠后的运行时官方缓存里有精确的
+    // `gemini-3.1-pro-preview`。兜底必须在所有层的精确查找都落空之后才允许，
+    // 否则资产的模糊命中会截胡官方缓存里的精确条目。
+    let _lock = runtime_cache_env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("models_cache.json"),
+        serde_json::json!({
+            "models": [{
+                "slug": "gemini-3.1-pro-preview",
+                "display_name": "Concrete preview",
+                "context_window": 1_000_000u64
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+
+    let exact = builtin_model_metadata("gemini-3.1-pro-preview").expect("应命中");
+    assert_eq!(exact.source, "官方内置", "精确的官方条目优先于资产的快照兜底");
+    assert_eq!(exact.entry["slug"], "gemini-3.1-pro-preview");
+    assert_eq!(exact.entry["display_name"], "Concrete preview");
+
+    // 没有任何层的精确条目时，快照兜底照旧生效。
+    let fallback = builtin_model_metadata("gemini-3.1-pro-preview-20260401").expect("应兜底");
+    assert_eq!(fallback.source, "Gemini");
+    assert_eq!(fallback.entry["slug"], "gemini-3.1-pro");
+}
+
+#[test]
+fn native_cache_window_stays_exact_only() {
+    // 官方账号的窗口只认缓存里的同名条目：快照兜底会把「另一个模型」的窗口套上来。
+    let _lock = runtime_cache_env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("models_cache.json"),
+        serde_json::json!({
+            "models": [{ "slug": "gemini-3.1-pro", "context_window": 777u64 }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+
+    assert_eq!(native_cache_context_window("gemini-3.1-pro"), Some(777));
+    assert_eq!(native_cache_context_window("gemini-3.1-pro-preview"), None);
 }
 
 #[test]
@@ -683,7 +815,7 @@ fn vendor_metadata_chain_matches_all_providers() {
     // 未配置窗口时，供应商元数据直接提供默认窗口与展示字段。
     assert!(requires_bundled_metadata_catalog("kimi-k3"));
     let entries = collect_catalog_entries(
-        "kimi-k3\nglm-5.3\nqwen3.8-max\ngrok-4.7\nMiniMax-M3",
+        "kimi-k3\nglm-5.3\nqwen3.8-max\ngrok-4.7\nMiniMax-M3\nMiniMax-M3.1-Flash",
         &HashMap::new(),
         &HashMap::new(),
         "",
@@ -726,6 +858,15 @@ fn vendor_metadata_chain_matches_all_providers() {
     assert_eq!(minimax["display_name"], "MiniMax-M3");
     assert_eq!(minimax["context_window"], 1_048_576);
     assert_eq!(effort_list(&minimax), vec!["none", "high"]);
+
+    let flash = find("MiniMax-M3.1-Flash");
+    assert_eq!(flash["display_name"], "MiniMax-M3.1-Flash");
+    assert_eq!(flash["context_window"], 1_048_576);
+    assert_eq!(flash["default_reasoning_level"], "max");
+    assert_eq!(
+        effort_list(&flash),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
 }
 
 fn effort_list(model: &serde_json::Value) -> Vec<&str> {
@@ -798,9 +939,72 @@ fn builtin_model_metadata_matches_with_source() {
     // 官方 bundled 层
     let official = builtin_model_metadata("gpt-5.5").expect("gpt-5.5 官方内置");
     assert_eq!(official.source, "官方内置");
+    // 快照名兜底：`-preview` 与日期后缀落到资产里的正式条目。
+    let snapshot = builtin_model_metadata("google/gemini-3.1-pro-preview").expect("快照名兜底");
+    assert_eq!(snapshot.entry["slug"], "gemini-3.1-pro");
+    assert_eq!(snapshot.source, "Gemini");
     // 未命中 → None（生成时回退 gpt-5.5 模板）
     assert!(builtin_model_metadata("unknown-model-xyz").is_none());
     assert!(builtin_model_metadata("").is_none());
+}
+
+#[test]
+fn anthropic_asset_covers_claude_effort_levels() {
+    let _lock = runtime_cache_env_lock();
+
+    fn efforts(entry: &serde_json::Value) -> Vec<String> {
+        entry["supported_reasoning_levels"]
+            .as_array()
+            .expect("带思考等级")
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    // 中转常见的 `anthropic/` 前缀写法：剥掉前缀后命中资产。
+    let opus = builtin_model_metadata("anthropic/claude-opus-5.5").expect("claude-opus-5.5 内置");
+    assert_eq!(opus.source, "Anthropic");
+    assert_eq!(opus.entry["slug"], "claude-opus-5.5");
+    // 官方 Effort 页：opus-5.5 默认 medium（其余多数默认 high）。
+    assert_eq!(opus.entry["default_reasoning_level"], "medium");
+    assert_eq!(
+        efforts(&opus.entry),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    // 官方 Models overview：当前在售模型 1M 上下文 / 128K 输出、文本 + 图片输入。
+    assert_eq!(opus.entry["context_window"], 1_000_000);
+    assert_eq!(opus.entry["max_output_tokens"], 128_000);
+    assert_eq!(
+        opus.entry["input_modalities"],
+        serde_json::json!(["text", "image"])
+    );
+
+    // 官方：sonnet-4.6 支持 max 但不支持 xhigh（"Not every model that supports max supports xhigh"）。
+    let sonnet = builtin_model_metadata("claude-sonnet-4.6").expect("claude-sonnet-4.6 内置");
+    assert_eq!(sonnet.entry["default_reasoning_level"], "high");
+    assert_eq!(
+        efforts(&sonnet.entry),
+        vec!["low", "medium", "high", "max"]
+    );
+
+    // 11 个 Claude 模型全部命中，不再落到通用四档。
+    for slug in [
+        "claude-fable-5",
+        "claude-fable-5.1",
+        "claude-fable-5.2",
+        "claude-opus-4.7",
+        "claude-opus-4.8",
+        "claude-opus-5",
+        "claude-opus-5.5",
+        "claude-sonnet-4.6",
+        "claude-sonnet-5",
+        "claude-sonnet-5.5",
+        "claude-haiku-5.5",
+    ] {
+        let metadata = builtin_model_metadata(slug).unwrap_or_else(|| panic!("{slug} 内置"));
+        assert_eq!(metadata.source, "Anthropic");
+        assert!(!efforts(&metadata.entry).is_empty(), "{slug} 缺思考等级");
+    }
 }
 
 #[test]

@@ -35,7 +35,9 @@ import {
   gatewayPresets,
   groupModeLabel,
   groupStickyLabel,
+  globMatches,
   importCandidates,
+  isPattern,
   memberStatus,
   pendingImportCount,
   pendingImports,
@@ -66,6 +68,7 @@ import {
   type SubscriptionLoginMethod,
   type SubscriptionLoginStart,
   type SubscriptionView,
+  allGroups,
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
 import { AccountQuotaDetails } from "./ProviderQuotaPanel";
@@ -83,6 +86,70 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
 import { useSponsorPresets } from "./sponsor-store";
+
+/** 计算删除共享池供应商时受影响的 Agent 绑定与自定义模型组（无影响时返回空串）。 */
+export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefined, entry: GatewayPoolEntry | null | undefined): string {
+  if (!payload || !entry) return "";
+  const idLower = entry.id.toLowerCase();
+  const prefix = `${idLower}/`;
+  const entryModelsLower = new Set(entry.models.map((model) => model.toLowerCase()));
+  const otherEnabled = (payload.pool ?? []).filter((item) => item.id !== entry.id && item.enabled !== false);
+  const refsModel = (model: string | null | undefined, exclude: string[] = []): boolean => {
+    const trimmed = (model ?? "").trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith(prefix)) return true;
+    if (!entryModelsLower.has(lower)) return false;
+    return !otherEnabled.some((item) => !exclude.includes(item.id) && item.models.some((m) => m.toLowerCase() === lower));
+  };
+  const affectedAgents: string[] = [];
+  for (const agent of payload.agents ?? []) {
+    const binding = payload.gateway.bindings[agent.agent];
+    const exclude = binding?.poolExclude ?? [];
+    const imageModel = payload.gateway.imageModels?.[agent.agent] ?? "";
+    const directHit = agent.directPoolProvider === entry.id;
+    const bindingHit = Boolean(binding && (
+      binding.defaultModelSelection?.providerId === entry.id
+      || refsModel(binding.model, exclude)
+      || refsModel(binding.titleModel, exclude)
+      || refsModel(binding.compactionModel, exclude)
+      || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.claudeRoles?.opus, exclude)
+      || refsModel(binding.claudeRoles?.sonnet, exclude)
+      || refsModel(binding.claudeRoles?.haiku, exclude)
+      || refsModel(binding.claudeRoles?.subagent, exclude)
+    ));
+    const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
+    if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
+  }
+  const affectedGroups: string[] = [];
+  // 删供应商会从所有 Agent 的路由组里移除它的成员（#2972）。
+  for (const group of allGroups(payload)) {
+    const memberHit = group.members.some((member) => {
+      const text = member.model.trim();
+      if (!text) return false;
+      const lower = text.toLowerCase();
+      if (lower.startsWith(prefix)) return true;
+      if (isPattern(text)) {
+        return entry.models.some((model) => globMatches(text, `${entry.id}/${model}`) || globMatches(text, model));
+      }
+      return entryModelsLower.has(lower) && !otherEnabled.some((item) => item.models.some((m) => m.toLowerCase() === lower));
+    });
+    const imageHit = (group.imageInputModel ?? "").trim().toLowerCase().startsWith(prefix);
+    if (memberHit || imageHit) affectedGroups.push(group.name);
+  }
+  const parts: string[] = [];
+  if (affectedAgents.length) parts.push(tf("受影响的 Agent：{0}", [affectedAgents.join("、")]));
+  if (affectedGroups.length) parts.push(tf("受影响的模型组：{0}", [affectedGroups.join("、")]));
+  return parts.join("；");
+}
+
+/** 构造删除共享池供应商的确认文案（附受影响的 Agent 与自定义模型组）。 */
+export function poolProviderDeleteConfirmMessage(payload: GatewayPayload | null, entry: GatewayPoolEntry): string {
+  const base = tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]);
+  const impact = poolProviderDeleteImpact(payload, entry);
+  return impact ? `${base}\n\n${impact}` : base;
+}
 
 /** 能在网关里直接登录的订阅。 */
 export type AccountKind = "chatgpt" | "chatgpt-api" | "copilot" | "grok" | `sub:${string}`;
@@ -135,7 +202,7 @@ function creditTime(value: number | null | undefined, missing: string): string {
  *
  * 未确认的标识由页面存储及后端账号记录共同保留，切页或重启后仍复用同一次操作。
  */
-function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
+export function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
   const cards = entry.resetCredits ?? null;
   const usable = usableResetCardCount(entry);
   const soonest = soonestResetCardExpiry(entry);
@@ -703,6 +770,8 @@ export function ProviderAdder({
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
+  const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
+  const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify);
   const agentPicks = effectiveScope ? null : <AgentPicks onChange={setPicked} payload={payload} picked={picked} />;
@@ -735,6 +804,7 @@ export function ProviderAdder({
             setLoggingIn(true);
             void login(kind, skipAgents).finally(onClose);
           }}
+          onPasteAuthJson={() => { setCatalogOpen(false); setPasteAuthOpen(true); }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
           owner={owner}
           payload={payload}
@@ -760,6 +830,21 @@ export function ProviderAdder({
         />
       ) : null}
       {loggingIn ? dialog : null}
+      {pasteAuthOpen ? (
+        <PasteAuthJsonDialog
+          busy={busy}
+          value={pasteAuthText}
+          onChange={setPasteAuthText}
+          onClose={() => { setPasteAuthOpen(false); onClose(); }}
+          onSubmit={async () => {
+            if (await run("add:paste-auth", "import_gateway_chatgpt_auth_json", { authJson: pasteAuthText, skipAgents }, t("导入 auth.json"))) {
+              setPasteAuthText("");
+              setPasteAuthOpen(false);
+              onClose();
+            }
+          }}
+        />
+      ) : null}
       {form ? (
         <ProviderFormDialog
           agentPicks={agentPicks}
@@ -880,7 +965,7 @@ function PoolRow({
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
   const remove = async () => {
-    const ok = await appConfirm(tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
+    const ok = await appConfirm(poolProviderDeleteConfirmMessage(payload, entry), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
   return (
@@ -905,8 +990,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
-          <ProviderRowReadings entry={entry} />
+          <small>{sub}<ProviderRowReadings entry={entry} /></small>
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (
@@ -1346,6 +1430,7 @@ function ProviderCatalog({
   onPreset,
   onCustom,
   onLogin,
+  onPasteAuthJson,
   agentPicks,
   skipAgents,
   owner,
@@ -1360,6 +1445,7 @@ function ProviderCatalog({
   onPreset: (preset: GatewayPreset) => void;
   onCustom: () => void;
   onLogin: (kind: AccountKind) => void;
+  onPasteAuthJson?: () => void;
   agentPicks: ReactNode;
   skipAgents: GatewayAgentId[];
   /** 同 ProviderAdder 的 `owner`。 */
@@ -1386,15 +1472,16 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const subscriptions: CatalogItem[] = directOnly ? [] : (
+  // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
+  const subscriptions: CatalogItem[] = (
     [
-      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅") },
-      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号") },
-      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅") },
-      { kind: "grok", name: "SuperGrok", sub: t("官方订阅") },
-    ] as Array<{ kind: AccountKind; name: string; sub: string }>
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
+      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
+      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
+      { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
+    ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => hit(item.name, t("订阅")))
+    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1402,6 +1489,15 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
+  if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
+    subscriptions.push({
+      key: "login:paste-auth-json",
+      name: "ChatGPT auth.json",
+      sub: t("粘贴 auth.json / Token"),
+      added: false,
+      onClick: onPasteAuthJson,
+    });
+  }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
   const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
     .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
@@ -1722,6 +1818,57 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
 }
 
 /** 私有接口订阅登录前的弹窗：选登录方式，粘贴凭据时填内容；附带订阅的说明与风险提示。 */
+function PasteAuthJsonDialog({
+  busy,
+  value,
+  onChange,
+  onClose,
+  onSubmit,
+}: {
+  busy: string | null;
+  value: string;
+  onChange: (value: string) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  return createPortal(
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal" style={{ maxWidth: 520 }}>
+        <header className="pf-head">
+          <div>
+            <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
+            <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
+          </div>
+          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+        </header>
+        <div className="pf-body" style={{ display: "grid", gap: 10 }}>
+          <p className="pf-note">
+            {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
+          </p>
+          <textarea
+            rows={8}
+            className="pf-mono"
+            style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
+            placeholder={'{\n  "auth_mode": "chatgpt",\n  "tokens": {\n    "access_token": "...",\n    "refresh_token": "...",\n    "id_token": "..."\n  }\n}'}
+            spellCheck={false}
+            value={value}
+            onChange={(event) => onChange(event.currentTarget.value)}
+          />
+        </div>
+        <footer className="pf-foot">
+          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+            {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function SubscriptionLoginDialog({
   item,
   onCancel,

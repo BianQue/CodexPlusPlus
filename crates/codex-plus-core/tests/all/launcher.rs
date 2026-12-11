@@ -2211,6 +2211,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             gateway_proxy: None,
             accounts: Vec::new(),
             account_id: String::new(),
+            ..RelayProfile::default()
         }],
         active_relay_id: "relay-chat".to_string(),
         ..BackendSettings::default()

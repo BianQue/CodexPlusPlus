@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
 import { onTabListKeyDown } from "./tablist-keys";
 import { formatTokens } from "./gateway-model";
+import { Switch } from "./gateway-ui";
 import { announceBackendSettingsChanged } from "./settings-events";
 import { appConfirm } from "./app-dialog";
 import { Menu, MenuItem } from "./ManagementPages";
@@ -445,7 +446,7 @@ export function ClaudeLocalizationScreen(
     if (needsPrepare && !(await act("prepare"))) return;
     await act("launch");
   };
-  const { CxBadge, CxBanner, CxCard, CxRow, CxSection, CxStatusIcon } = AgentCx;
+  const { CxBadge, CxBanner, CxCard, CxLoading, CxRow, CxSection, CxStatusIcon } = AgentCx;
   const statusTone = !s ? "pending" : s.prepared ? (s.needsRebuild ? "warn" : "ok") : "idle";
   const statusText = busy === "detect" ? t("检测中…") : !s ? t("未检测") : !s.supported ? t("未检测到 Claude") : s.prepared ? (s.needsRebuild ? t("需要更新") : t("已准备")) : t("未准备");
   const meta = [
@@ -463,7 +464,10 @@ export function ClaudeLocalizationScreen(
         : t("制作补丁版");
   const prepareHint = t("首次制作会创建独立副本并执行完整性校验；官方应用、登录态和 app.asar 不会被改写。macOS 可能需要钥匙串授权，Windows 会使用独立副本启动。");
   const local = localStatus;
+  // 两个异步状态（enhance.delivery 与 claude_local_status）均到位后再定启动模式，避免首帧先落 "3p" 再跳变闪烁。
+  const launchStateReady = Boolean(enhance) && (Boolean(local) || Boolean(localError));
   const claudeLaunch: "3p" | "full" | "copy" = delivery === "copy" ? "copy" : local?.config.enabled ? "full" : "3p";
+  const launchModeLabel = claudeLaunch === "copy" ? t("补丁副本") : claudeLaunch === "full" ? t("完整功能模式") : t("3p 模式");
   const chooseClaudeLaunch = async (next: string) => {
     if (next === "copy") { await chooseDelivery("copy"); return; }
     // 从补丁副本换回原版启动：先把生效方式改回完整功能模式（3p 不注入，生效方式的值不影响它）。
@@ -509,7 +513,7 @@ export function ClaudeLocalizationScreen(
     <div className="claude-localization-page cx-page">
       {!patchOnly && topbarSlot
         ? createPortal(
-            claudeLaunch === "copy" ? (
+            launchStateReady && claudeLaunch === "copy" ? (
               <Button
                 disabled={busy !== null || localBusy !== null || !canLaunch}
                 onClick={() => void launchEnhanced()}
@@ -520,7 +524,7 @@ export function ClaudeLocalizationScreen(
               </Button>
             ) : (
               <Button
-                disabled={localDisabled || !canLaunchOriginal}
+                disabled={!launchStateReady || localDisabled || !canLaunchOriginal}
                 onClick={() => void localAction("launch")}
                 title={t("启动原版 Claude Desktop")}
               >
@@ -533,11 +537,16 @@ export function ClaudeLocalizationScreen(
         : null}
       {!patchOnly && localError ? <div className="claude-l10n-error" role="alert">{localError}</div> : null}
       {/* 本地服务的提示（没有可用模型、待重启）只和原版启动有关，补丁副本时不显示。 */}
-      {!patchOnly && claudeLaunch !== "copy" && local?.warning ? <div className="claude-l10n-warning" role="status">{local.warning}</div> : null}
-      {!patchOnly && claudeLaunch !== "copy" && local?.needsRestart ? <p className="claude-l10n-hint" role="status">{t("设置已保存，完全退出 Claude 后重新启动。")}</p> : null}
+      {!patchOnly && launchStateReady && claudeLaunch !== "copy" && local?.warning ? <div className="claude-l10n-warning" role="status">{t(local.warning)}</div> : null}
+      {!patchOnly && launchStateReady && claudeLaunch !== "copy" && local?.needsRestart ? <p className="claude-l10n-hint" role="status">{t("设置已保存，完全退出 Claude 后重新启动。")}</p> : null}
       {!patchOnly && !copyInline ? <CxCard className="claude-l10n-hero">
         <CxRow
-          badges={<CxBadge tone={localTone}>{localBusy === "detect" ? t("检测中…") : localState}</CxBadge>}
+          badges={(
+            <>
+              {launchStateReady ? <CxBadge>{launchModeLabel}</CxBadge> : null}
+              <CxBadge tone={localTone}>{localBusy === "detect" ? t("检测中…") : localState}</CxBadge>
+            </>
+          )}
           detail={localDetail}
           icon={<CxStatusIcon tone={local?.connected ? "ok" : "off"}><Rocket /></CxStatusIcon>}
           title="Claude Desktop"
@@ -554,7 +563,10 @@ export function ClaudeLocalizationScreen(
           </div>
         </CxRow>
       </CxCard> : null}
-      {!patchOnly ? <CxCard className="claude-local-launch">
+      {!patchOnly && !launchStateReady ? (
+        <CxCard><CxLoading label={t("正在读取 Claude Desktop 状态…")} rows={3} /></CxCard>
+      ) : null}
+      {!patchOnly && launchStateReady ? <CxCard className="claude-local-launch">
           {/* 一个下拉管启动方式，也就定了增强怎么生效：3p 不注入，完整功能模式经本地服务注入官方 Claude，补丁副本在副本里注入。 */}
           <CxRow
             detail={claudeLaunch === "copy"
@@ -578,7 +590,7 @@ export function ClaudeLocalizationScreen(
           </CxRow>
       </CxCard> : null}
       {/* 其余设置按用途分页签。没选中的页签只是藏起来，不卸载：切页签不丢输入框里的草稿，供应商列表也不用重读。补丁副本没有这些设置。 */}
-      {!patchOnly && settingsTabs.length > 0 ? <div className="claude-local-settings">
+      {!patchOnly && launchStateReady && settingsTabs.length > 0 ? <div className="claude-local-settings">
         <nav aria-label={t("Desktop 增强设置")} className="tp-tabs claude-local-tabs" onKeyDown={onTabListKeyDown} role="tablist">
           {settingsTabs.map((tab) => (
             <button
@@ -610,37 +622,27 @@ export function ClaudeLocalizationScreen(
             detail={t("默认只列窗口不小于默认模型的模型（Claude 的窗口是启动时一份全局值，切到更小的模型不会跟着变小）；打开后池里的聊天模型全列出来，代价是切到小窗口模型可能超上限。")}
             title={t("列出全部模型")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("列出全部模型")}
-                checked={Boolean(local?.config.listAllModels)}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, listAllModels: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{local?.config.listAllModels ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("列出全部模型")}
+              on={Boolean(local?.config.listAllModels)}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, listAllModels: !local.config.listAllModels });
+              }}
+            />
           </CxRow>
           <CxRow
             detail={t("Claude 自带的 Opus、Sonnet、Haiku 等条目不对应任何供应商，选了也会被换成默认模型。打开后选择器里只留共享供应商里的模型；改完需要重新启动本地服务。")}
             title={t("隐藏无供应商的模型")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("隐藏无供应商的模型")}
-                checked={local?.config.hideUnroutedModels ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, hideUnroutedModels: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{local?.config.hideUnroutedModels ?? true ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("隐藏无供应商的模型")}
+              on={local?.config.hideUnroutedModels ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, hideUnroutedModels: !(local.config.hideUnroutedModels ?? true) });
+              }}
+            />
           </CxRow>
           </CxCard>
         </div>
@@ -702,53 +704,60 @@ export function ClaudeLocalizationScreen(
               : t("Code 页签用独立目录，请求走 Codex++ 本地服务；平时在命令行 / 3p 模式建的会话要靠会话同步才能打开。")}
             title={t("和命令行共用 ~/.claude")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("和命令行共用 ~/.claude")}
-                checked={local?.config.codeShareHome ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, codeShareHome: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{(local?.config.codeShareHome ?? true) ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("和命令行共用 ~/.claude")}
+              on={local?.config.codeShareHome ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, codeShareHome: !(local.config.codeShareHome ?? true) });
+              }}
+            />
           </CxRow>
           <CxRow
             detail={t("启动 Claude 前，把终端、BaoCode 等命令行里建的会话加进左侧列表（已在列表里的、删过的不会重复加）。")}
             title={t("显示命令行会话")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("显示命令行会话")}
-                checked={local?.config.importCliSessions ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, importCliSessions: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{(local?.config.importCliSessions ?? true) ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("显示命令行会话")}
+              on={local?.config.importCliSessions ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, importCliSessions: !(local.config.importCliSessions ?? true) });
+              }}
+            />
           </CxRow>
           <CxRow detail={t("启动 Claude 前同步 3p 模式与完整功能模式的 Code 会话")} title={t("会话同步")}>
             <div className="claude-l10n-actions">
-              <label className="switch-row compact">
-                <input
-                  aria-label={t("会话同步")}
-                  checked={local?.config.sessionSync === true}
-                  disabled={localDisabled || !local?.supported}
-                  onChange={(event) => {
-                    if (local) void configureLocal({ ...local.config, sessionSync: event.currentTarget.checked });
-                  }}
-                  type="checkbox"
-                />
-                <ToggleVisual />
-              </label>
-              <button className="cx-secondary" disabled={localDisabled || !local?.supported || local?.claudeRunning} onClick={() => void localAction("sync_sessions")} title={t("立即同步")} type="button">{t("立即同步")}</button>
+              <Switch
+                disabled={localDisabled || !local?.supported}
+                label={t("会话同步")}
+                on={local?.config.sessionSync === true}
+                onToggle={() => {
+                  if (local) void configureLocal({ ...local.config, sessionSync: local.config.sessionSync !== true });
+                }}
+              />
+              {(() => {
+                const syncDisabled = localDisabled || !local?.supported || Boolean(local?.claudeRunning);
+                const syncTitle = local?.claudeRunning
+                  ? t("Claude 正在运行，请先完全退出 Claude 后再立即同步")
+                  : !local?.supported
+                    ? t("未检测到支持的 Claude Desktop")
+                    : t("立即同步");
+                return (
+                  <span title={syncDisabled ? syncTitle : undefined}>
+                    <button
+                      className="cx-secondary"
+                      disabled={syncDisabled}
+                      onClick={() => void localAction("sync_sessions")}
+                      style={syncDisabled ? { pointerEvents: "none" } : undefined}
+                      title={syncTitle}
+                      type="button"
+                    >
+                      {t("立即同步")}
+                    </button>
+                  </span>
+                );
+              })()}
             </div>
           </CxRow>
           {/* 自动接管只在完整功能模式下动作，所以只在这个模式下显示（首页 Claude 行下面也有一份）。 */}
@@ -811,7 +820,20 @@ export function ClaudeLocalizationScreen(
                       : t("启用并准备 SenseVoice")}
                 </button>
               </CxRow>
-              <CxRow badges={<CxBadge tone={local.nodeAvailable ? "ok" : "warn"}>{local.nodeAvailable ? t("已就绪") : t("缺少 Node.js")}</CxBadge>} title={t("运行环境")} />
+              <CxRow
+                badges={<CxBadge tone={local.nodeAvailable ? "ok" : "warn"}>{local.nodeAvailable ? t("已就绪") : t("缺少 Node.js")}</CxBadge>}
+                detail={local.nodeAvailable
+                  ? t("已检测到可用的 Node.js（22+），满足完整功能模式运行要求。")
+                  : t("完整功能模式需要 Node.js 22 及以上版本；安装后请点击右侧「重新检测」。")}
+                title={t("运行环境")}
+              >
+                {!local.nodeAvailable ? (
+                  <button className="cx-secondary" disabled={localDisabled} onClick={() => void refreshLocal()} type="button">
+                    <RefreshCw className={localBusy === "detect" ? "animate-spin" : ""} />
+                    {t("重新检测")}
+                  </button>
+                ) : null}
+              </CxRow>
               {localTemplates.length > 1 ? (
                 <CxRow
                   detail={t("录制 claude.ai 界面时的版本。新版本有问题时可以换回旧的；前端代码按所选版本从 Anthropic 下载。")}
@@ -836,35 +858,44 @@ export function ClaudeLocalizationScreen(
             <div {...settingsPanel("features")}>
             <CxCard className="claude-l10n-feature-grid">
               {([
-                ["localization", "界面汉化", "本地界面汉化", ""],
-                ["voiceInput", "原生听写", "本地原生听写", ""],
-                ["computerUse", "电脑控制", "本地电脑控制", ""],
-                ["backgroundMode", "后台模式", "本地后台模式", ""],
+                ["localization", "界面汉化", "本地界面汉化", "启动时注入官方中文词表，界面语言切到简体中文；关掉后按原语言启动。"],
+                ["voiceInput", "原生听写", "本地原生听写", "在 Claude 输入框右下角加一个麦克风入口，识别结果只写进输入框、不自动发送。"],
+                ["computerUse", "电脑控制", "本地电脑控制", "解锁桌面控制（订阅与灰度校验已解除）；首次使用会提示授权辅助功能与屏幕录制。与「Computer Use」页的 codex-plus-cu 二选一即可。"],
+                ["backgroundMode", "后台模式", "本地后台模式", "允许 Claude 在后台持续运行并响应任务；关掉时会一并关闭下方的新系统放行选项。"],
                 ["forceBackgroundMode", "新系统也开后台模式", "本地后台模式不限系统版本", "Claude 在较新的 macOS 上会提示「暂不支持后台模式」；打开后不再限制系统版本，未经 Claude 验证，可能不稳定"],
                 ["cowork", "Cowork", "本地 Cowork", "关掉后按 Claude 自己的开关，新版 Claude 通常只剩 Chat / Code。系统条件（Windows 需商店版、虚拟化可用）仍由 Claude 检查"],
                 ["hubHome", "合并式主页（实验）", "本地合并式主页", "Claude 正在小范围试验的主页布局：对话和 Cowork 合在一个输入框里，没有「对话 | Cowork」切换。默认开；关掉改用有切换的经典主页"],
               ] as const).map(([key, label, ariaLabel, hint]) => (
-                <label
-                  className="switch-row compact"
-                  key={key}
-                  title={hint ? t(hint) : undefined}
-                >
-                  <input
-                    aria-label={t(ariaLabel)}
-                    // Cowork 和合并式主页默认是开的。
-                    checked={local.config[key] ?? (key === "cowork" || key === "hubHome")}
-                    disabled={localDisabled}
-                    onChange={(event) => {
-                      const checked = event.currentTarget.checked;
-                      // 关后台模式时一并关掉「新系统也开」，否则保存时会被它重新打开。
-                      const extra = key === "backgroundMode" && !checked ? { forceBackgroundMode: false } : {};
-                      void configureLocal({ ...local.config, [key]: checked, ...extra });
-                    }}
-                    type="checkbox"
-                  />
-                  <span><strong>{t(label)}</strong></span>
-                  <ToggleVisual />
-                </label>
+                <div className="claude-local-feature-item" key={key}>
+                  <label
+                    className="switch-row compact"
+                    title={t(hint)}
+                  >
+                    <input
+                      aria-label={t(ariaLabel)}
+                      // Cowork 和合并式主页默认是开的。
+                      checked={local.config[key] ?? (key === "cowork" || key === "hubHome")}
+                      disabled={localDisabled}
+                      onChange={(event) => {
+                        const checked = event.currentTarget.checked;
+                        // 关后台模式时一并关掉「新系统也开」，否则保存时会被它重新打开。
+                        const extra = key === "backgroundMode" && !checked ? { forceBackgroundMode: false } : {};
+                        void configureLocal({ ...local.config, [key]: checked, ...extra });
+                      }}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>{t(label)}</strong>
+                      <small>{t(hint)}</small>
+                    </span>
+                    <ToggleVisual />
+                  </label>
+                  {key === "computerUse" && local.config.computerUse && claudeDesktopCuConnected ? (
+                    <p className="claude-l10n-hint is-warning" role="alert">
+                      {t("Claude Desktop 同时接入了「Computer Use」页的 codex-plus-cu：同一个对话里会有两套电脑控制，Claude 可能混着调用、互相抢前台，同一个应用也要确认两次。建议二选一：保留这里的开关，就到「Computer Use」页撤销 Claude Desktop 的接入；或者关掉这里的开关。")}
+                    </p>
+                  ) : null}
+                </div>
               ))}
             </CxCard>
             {enhance ? <FullModeBashTimeout timeout={enhance.bashTimeout} /> : null}
@@ -920,7 +951,12 @@ export function ClaudeLocalizationScreen(
       {/* 增强版状态一行：版本与词表收成一行小字；制作 / 检测 / 检查在右侧，启动在页头右上角。 */}
       <CxCard className="claude-l10n-hero">
         <CxRow
-          badges={<CxBadge tone={statusTone === "ok" ? "ok" : statusTone === "warn" ? "warn" : "neutral"}>{statusText}</CxBadge>}
+          badges={(
+            <>
+              {copyInline ? <CxBadge>{t("补丁副本")}</CxBadge> : null}
+              <CxBadge tone={statusTone === "ok" ? "ok" : statusTone === "warn" ? "warn" : "neutral"}>{statusText}</CxBadge>
+            </>
+          )}
           detail={<span title={t("所有补丁的前置条件：官方 Claude.app 与 app.asar 保持原样，补丁通过副本和启动时注入生效。")}>{s && !s.supported
             ? t("未检测到 Claude，请先安装官方应用。你可以继续使用 Codex++ 的其他功能。")
             : s?.supported && !s.prepared ? t("首次启动会先制作独立副本；官方 Claude.app 与 app.asar 不改动") : meta}</span>}
@@ -938,7 +974,7 @@ export function ClaudeLocalizationScreen(
                 {prepareLabel}
               </button>
             ) : null}
-            <Menu>
+            <Menu label={t("补丁版操作")}>
               {needsPrepare || !s ? null : (
                 <MenuItem disabled={busy !== null || !s?.supported} onClick={() => void act("prepare")}>{prepareLabel}</MenuItem>
               )}
@@ -961,6 +997,7 @@ export function ClaudeLocalizationScreen(
         <CxCard className="claude-l10n-feature-grid">
           <label className="switch-row compact">
             <input
+              aria-label={t("界面汉化")}
               checked={Boolean(s?.localization)}
               disabled={busy !== null || !s?.supported}
               onChange={(event) => void toggleLocalization(event.currentTarget.checked)}
@@ -974,6 +1011,7 @@ export function ClaudeLocalizationScreen(
           </label>
           <label className="switch-row compact">
             <input
+              aria-label={t("语音输入")}
               checked={Boolean(s?.voiceInput)}
               disabled={busy !== null || !s?.supported}
               onChange={(event) => void toggleVoiceInput(event.currentTarget.checked)}
@@ -987,6 +1025,7 @@ export function ClaudeLocalizationScreen(
           </label>
           <label className="switch-row compact">
             <input
+              aria-label={t("Computer Use")}
               checked={Boolean(s?.computerUse)}
               disabled={busy !== null || !s?.supported || s?.computerUseSupported === false}
               onChange={(event) => void toggleComputerUse(event.currentTarget.checked)}

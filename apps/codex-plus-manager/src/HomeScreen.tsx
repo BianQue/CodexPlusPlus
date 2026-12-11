@@ -1,4 +1,5 @@
 // 首页：双卡启动台（Codex / Claude）+ 薄型概览状态条 + 左图右文精选推荐 + 紧凑赞助商列表。
+import { useState, type CSSProperties } from "react";
 import {
   ArrowRight,
   ChevronRight,
@@ -55,6 +56,7 @@ export function HomeScreen({
 }) {
   const gateway = useGatewayPayload(10_000);
   const usage = useTodayUsage();
+  const [refreshingAds, setRefreshingAds] = useState(false);
   const connected = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   const gatewayInUse = connected.size > 0;
   const pool = gateway?.pool ?? [];
@@ -154,7 +156,14 @@ export function HomeScreen({
               <div className="home-takeover-title">
                 <span>{t("自动接管 Codex")}</span>
                 {autoTakeoverOn ? <StatusBadge status={takeover.status} label={takeover.label} /> : null}
-                <span className="home-help-tip" title={`${codexOffTip}\n${codexWarnTip}`}>?</span>
+                <button
+                  aria-label={`${codexOffTip} ${codexWarnTip}`}
+                  className="home-help-tip"
+                  title={`${codexOffTip}\n${codexWarnTip}`}
+                  type="button"
+                >
+                  ?
+                </button>
               </div>
               <div className="home-takeover-controls">
                 <label className="switch-row compact relay-master-switch relay-master-switch-compact home-takeover-switch">
@@ -289,7 +298,10 @@ export function HomeScreen({
   // 薄型概览条：复用首页已在拉的用量和本地服务状态，不引入额外请求或大模块。
   const todayCalls = usage?.totals.calls ?? 0;
   const todayCost = costText(usage?.costs);
-  const todayTokens = usage?.totals ? formatTokens(usage.totals.inputTokens + usage.totals.outputTokens) : "";
+  const totalTodayTokens = usage?.totals ? usage.totals.inputTokens + usage.totals.outputTokens : 0;
+  const todayTokens = usage?.totals
+    ? (totalTodayTokens > 0 ? tf("{0} tokens", [formatTokens(totalTodayTokens)]) : t("0 tokens"))
+    : "";
   const usageSub = todayCalls > 0
     ? (todayCost || todayTokens)
     : (gatewayInUse ? t("今日暂无调用") : t("经本地服务统计"));
@@ -299,15 +311,32 @@ export function HomeScreen({
     ? tf("端口 {0}", [gateway?.port ?? 0])
     : t("直连模式");
   const serviceSub = serviceRunning
-    ? tf("{0} 家供应商 · {1} 个接入", [pool.length, connected.size])
+    ? tf("{0} 供应商 · {1} 接入", [pool.length, connected.size])
     : pool.length
       ? tf("{0} 家共享供应商", [pool.length])
       : t("按需启用");
 
+  const handleRefreshAds = async () => {
+    if (refreshingAds) return;
+    setRefreshingAds(true);
+    try {
+      await actions.refreshAds();
+    } finally {
+      setRefreshingAds(false);
+    }
+  };
+
   const refreshAdsButton = (
-    <button className="home-refresh-btn" onClick={() => void actions.refreshAds()} title={t("刷新推荐")} type="button">
-      <RefreshCw aria-hidden="true" />
-      <span>{t("刷新推荐")}</span>
+    <button
+      aria-busy={refreshingAds}
+      className="home-refresh-btn"
+      disabled={refreshingAds}
+      onClick={() => void handleRefreshAds()}
+      title={t("刷新推荐")}
+      type="button"
+    >
+      <RefreshCw aria-hidden="true" className={refreshingAds ? "animate-spin" : undefined} />
+      <span>{refreshingAds ? t("刷新中…") : t("刷新推荐")}</span>
     </button>
   );
 
@@ -319,7 +348,7 @@ export function HomeScreen({
         </div>
       </CxSection>
 
-      <div className="home-metrics" role="region" aria-label={t("状态")}>
+      <div className="home-metrics" role="region" aria-label={t("快捷概览")}>
         <button className="home-metric" onClick={() => onNavigate("gatewayUsage")} type="button">
           <span className="home-metric-head">
             <span>{t("今日用量")}</span>
@@ -349,7 +378,7 @@ export function HomeScreen({
             <ChevronRight aria-hidden="true" />
           </span>
           <span className="home-metric-val">
-            <strong>{t("万物皆拓展")}</strong>
+            <strong>{t("管理拓展")}</strong>
             <small>{t("界面、工具与钩子")}</small>
           </span>
         </button>
@@ -360,7 +389,7 @@ export function HomeScreen({
             <ChevronRight aria-hidden="true" />
           </span>
           <span className="home-metric-val">
-            <strong>{t("会话")}</strong>
+            <strong>{t("查看会话")}</strong>
             <small>{t("继续或回退本地会话")}</small>
           </span>
         </button>
@@ -380,7 +409,7 @@ export function HomeScreen({
             className="home-heroes"
             data-dense={heroes.length >= 3 || undefined}
             data-single={heroes.length === 1 || undefined}
-            style={{ gridTemplateColumns: `repeat(${heroes.length}, minmax(0, 1fr))` }}
+            style={{ "--hero-cols": heroes.length } as CSSProperties}
           >
             {heroes.map((ad) => (
               <div

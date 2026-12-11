@@ -50,6 +50,9 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
   const knownRepos = snapshot.repos;
   const scanning = status === "scanning" || status === "idle";
   const busy = action !== null;
+  const shortenHomePath = (value: string) => value
+    .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~");
 
   useEffect(() => {
     const unsubscribe = scan.subscribe(() => setSnapshot(scan.getSnapshot()));
@@ -115,7 +118,7 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
     finally { pending.current = false; setAction(null); }
   };
 
-  return <ManagementDrawer title={id ? t("重新关联仓库来源") : t("匹配仓库来源")} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
+  return <ManagementDrawer title={id ? t("重新关联仓库来源") : t("匹配仓库来源")} closeDisabled={busy} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
     footer={<>
       {!scanning && <button type="button" className="mg-icon-button" title={t("重新匹配")} aria-label={t("重新匹配")} disabled={busy}
         onClick={() => { setSelected({}); setFeedback(""); scan.restart(knownRepos, evidenceIds ? evidenceIds.split("\0") : []); }}><RefreshCw size={14}/></button>}
@@ -124,31 +127,38 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
       {scanning ? <button type="button" className="cx-primary" disabled={busy || status === "idle"} onClick={() => scan.pause()}><Pause size={14}/>{t("暂停扫描")}</button>
         : <button type="button" className="cx-primary" disabled={busy || !complete} onClick={() => void apply()}>{action === "apply" ? t("正在关联来源…") : tf("关联所选 {0} 项", [choices.length])}</button>}
     </>}>
-    {localPath && <dl className="mg-detail"><dt>{t("所选安装位置")}</dt><dd>{agentLabel ? `${agentLabel} · ${localPath}` : localPath}</dd></dl>}
+    {localPath && <dl className="mg-detail"><dt>{t("所选安装位置")}</dt><dd title={localPath}>{agentLabel ? `${agentLabel} · ${shortenHomePath(localPath)}` : shortenHomePath(localPath)}</dd></dl>}
     <SkillRepoUrlInput className="mg-source-add" label={t("GitHub 仓库地址")} value={input} disabled={busy} busy={action === "add"}
       onChange={(value) => { setInput(value); setFeedback(""); }} onSubmit={() => void add()}
       icon={<Plus size={14}/>} buttonLabel={t("检查并添加")} busyLabel={t("正在检查仓库…")} />
     {feedback && <p className="mg-warning" role="alert">{feedback}</p>}
-    {evidenceErrors.length > 0 && <p className="mg-warning" role="alert">{evidenceErrors.join("；")}</p>}
+    {evidenceErrors.length > 0 && <p className="mg-warning" role="alert">{evidenceErrors.join(t("；"))}</p>}
     {evidenceScanning && <p className="mg-muted" role="status">{t(status === "paused" ? "正在完成当前线索" : "正在检查本地来源线索")}</p>}
     {evidence.length > 0 && <section><strong>{t("本地发现的仓库候选")}</strong>{[...evidence].sort((a, b) =>
       Number(["manifest-link", "script-link"].includes(a.kind)) - Number(["manifest-link", "script-link"].includes(b.kind))
       || a.localId.localeCompare(b.localId) || a.repo.localeCompare(b.repo)).map((item, index) => <div className="mg-source-row" key={`${item.localId}:${item.repo}:${item.path}:${index}`}>
       <div><strong>{item.repo}</strong><small>{id ? evidenceLabel(item.kind) : `${item.localId} · ${evidenceLabel(item.kind)}`}</small></div>
-      <div><small>{item.path}</small><button type="button" className="cx-secondary" disabled={busy} onClick={() => setInput(`https://github.com/${item.repo}`)}>{t("填入仓库地址")}</button></div>
+      <div><small title={item.path}>{shortenHomePath(item.path)}</small><button type="button" className="cx-secondary" disabled={busy} onClick={() => setInput(`https://github.com/${item.repo}`)}>{t("填入仓库地址")}</button></div>
     </div>)}</section>}
     <p className="mg-muted" role="status">{scanning
-      ? `${tf("正在检查仓库 {0}/{1}", [progress, knownRepos.length])}${currentRepo ? `：${currentRepo}` : ""}`
+      ? `${tf("正在检查仓库 {0}/{1}", [progress, knownRepos.length])}${currentRepo ? `${t("：")}${currentRepo}` : ""}`
       : status === "paused"
         ? `${tf("已暂停，已检查 {0}/{1} 个仓库", [progress, knownRepos.length])}${currentRepo ? ` · ${tf("正在完成当前仓库：{0}", [currentRepo])}` : ""}`
         : tf("已检查 {0} 个仓库，{1} 个 Skill 有候选来源", [progress, groups.size])}</p>
-    {id && <label className="mg-search mg-source-search"><Search size={14}/><input aria-label={t("搜索候选来源")} placeholder={t("搜索候选来源")} value={query} onChange={(event) => setQuery(event.currentTarget.value)}/></label>}
+    {(id || groups.size > 0) && <label className="mg-search mg-source-search"><Search size={14}/><input aria-label={t("搜索候选来源")} placeholder={t("搜索候选来源")} value={query} onChange={(event) => setQuery(event.currentTarget.value)}/></label>}
     {!!warnings.length && <details className="mg-source-warnings"><summary>{tf("{0} 项检查提示", [warnings.length])}</summary>{warnings.map((warning, index) => <p key={`${index}:${warning}`}>{warning}</p>)}</details>}
     {!scanning && !groups.size && <p className="mg-muted">{status === "paused" && progress < knownRepos.length
       ? t("已检查的仓库中没有候选来源，可继续扫描。") : t("没有找到候选来源，可添加 GitHub 仓库后重试。")}</p>}
     {groups.size > 0 && <div className="mg-source-list">{[...groups].map(([localId, options]) => {
-      const filtered = options.filter((item) => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(query.trim().toLowerCase()));
+      const needle = query.trim().toLowerCase();
+      const rowMatches = !needle || `${localId} ${options[0]?.localName || ""}`.toLowerCase().includes(needle);
+      const filtered = needle && !rowMatches
+        ? options.filter((item) => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(needle))
+        : needle && id
+          ? options.filter((item) => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(needle))
+          : options;
       const choice = options.find((item) => keyOfCandidate(item) === selected[localId]);
+      if (!id && needle && !rowMatches && filtered.length === 0 && !choice) return null;
       const visible = choice && !filtered.includes(choice) ? [choice, ...filtered] : filtered;
       return <div className="mg-source-row" key={localId}>
         <label><input type="checkbox" checked={Object.prototype.hasOwnProperty.call(selected, localId)} disabled={busy || scanning}
@@ -166,7 +176,7 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
             });
           }}/><span><strong>{options[0].localName || localId}</strong><small>{localId}</small></span></label>
         <div><AppSelect value={selected[localId] || ""} ariaLabel={`${t("选择仓库来源")} ${localId}`} placeholder={t("选择仓库来源")}
-          disabled={busy || scanning || !Object.prototype.hasOwnProperty.call(selected, localId)} menuWidth={400}
+          disabled={busy || scanning} menuWidth={400}
           options={visible.map((item) => ({ value: keyOfCandidate(item), label: `${item.repoKey} / ${item.repoPath}`, disabled: !!item.conflict, hint: item.conflict || (item.exact ? t("内容一致") : item.manual ? t("手动选择，内容不同") : t("名称相似，内容不同")) }))}
           onChange={(value) => setSelected((old) => ({ ...old, [localId]: value }))}/>
           {choice && <small>{choice.exact ? t("内容一致") : choice.manual ? t("手动选择，内容不同") : t("名称相似，内容不同")}</small>}

@@ -1,6 +1,6 @@
 use super::*;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
     let root = tempfile::tempdir().unwrap();
@@ -10,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
     let settings = root.path().join("settings.json");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let options = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
@@ -21,7 +21,12 @@ fn settled(home: &Path, settings: &Path, options: &Query) -> Value {
     settled_request(home, settings, options, &json!({}))
 }
 
-fn settled_request(home: &Path, settings: &Path, options: &Query, request: &Value) -> Value {
+pub(super) fn settled_request(
+    home: &Path,
+    settings: &Path,
+    options: &Query,
+    request: &Value,
+) -> Value {
     let mode = request["tokenSnapshot"] == true && !options.include_activity;
     for _ in 0..1000 {
         let response = query_with_settings(home, options, request, settings.to_owned());
@@ -36,7 +41,10 @@ fn settled_request(home: &Path, settings: &Path, options: &Query, request: &Valu
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("isolated index did not settle");
+    panic!(
+        "isolated index did not settle: {}",
+        query_with_settings(home, options, request, settings.to_owned())
+    );
 }
 
 #[test]
@@ -71,7 +79,7 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let _ = query_executions_with_settings(&home, &request, settings.clone());
@@ -93,6 +101,42 @@ fn execution_query_uses_the_same_permission_and_background_index() {
         assert!(Arc::ptr_eq(&cache, &homes[&key]));
         assert!(Arc::ptr_eq(&persistent_cache, &homes[&persistent_key]));
     }
+    clear(&home);
+}
+
+#[test]
+fn execution_detail_uses_the_same_grant_and_observes_revocation() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    let now = Local::now();
+    let session = "00000000-0000-4000-8000-000000000001";
+    let row = |kind, payload| json!({"type":kind,"timestamp":now.to_rfc3339(),"payload":payload});
+    let rows = [
+        row("session_meta", json!({"id":session})),
+        row("response_item", json!({"type":"function_call","call_id":"one","name":"query","arguments":"content-example"})),
+        row("response_item", json!({"type":"function_call_output","call_id":"one","output":"result-example"})),
+    ];
+    fs::write(
+        home.join("sessions/rollout-detail-fixture.jsonl"),
+        rows.iter().map(|row| format!("{row}\n")).collect::<String>(),
+    ).unwrap();
+    let list_request = json!({"startAt":now.timestamp_millis()-1000,"endAt":now.timestamp_millis()+1000});
+    assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let page = query_executions_with_settings(&home, &list_request, settings.clone());
+    assert_eq!(page["items"][0]["id"], "one");
+    assert!(!page.to_string().contains("content-example"));
+    let request = json!({"sessionId":session,"id":"one","revision":page["revision"]});
+    let response = execution_detail::query(&home, &settings, &request);
+    assert_eq!(response["status"], "ok", "{response}");
+    assert_eq!(response["detail"]["input"], "content-example");
+    assert_eq!(response["detail"]["output"], json!(["result-example"]));
+    let mut forged = request.clone();
+    forged["path"] = json!("outside.jsonl");
+    assert_eq!(execution_detail::query(&home, &settings, &forged)["status"], "unavailable");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
+    let response = execution_detail::query(&home, &settings, &request);
+    assert_eq!(response["permission"], "history");
+    assert!(response.get("detail").is_none());
     clear(&home);
 }
 

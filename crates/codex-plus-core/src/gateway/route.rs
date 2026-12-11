@@ -7,7 +7,7 @@
 //!
 //! 模型组还会记住每个会话上次是哪个成员回答的（见 [`GroupSticky`]），下次先试它，保住上游的提示词缓存。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -210,23 +210,144 @@ fn build_auto_group(
     })
 }
 
+/// 预解析池内供应商的模型列表，避免外层按模型遍历时反复解析 `model_list`（#3623）。
+struct RelayModelLookup<'a> {
+    relays: Vec<&'a RelayProfile>,
+    all_models: Vec<HashSet<String>>,
+    chat: Vec<Vec<String>>,
+    counts: HashMap<String, usize>,
+}
+
+impl<'a> RelayModelLookup<'a> {
+    fn new(relays: Vec<&'a RelayProfile>) -> Self {
+        let mut all_models = Vec::with_capacity(relays.len());
+        let mut chat = Vec::with_capacity(relays.len());
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for relay in &relays {
+            let parsed = relay_models(relay);
+            let mut set = HashSet::with_capacity(parsed.len());
+            let mut relay_chat = Vec::with_capacity(parsed.len());
+            for model in parsed {
+                let lower = model.to_ascii_lowercase();
+                if set.insert(lower.clone()) {
+                    *counts.entry(lower).or_insert(0) += 1;
+                }
+                if !crate::gateway::images::is_image_model(&model) && !is_non_chat_model(&model) {
+                    relay_chat.push(model);
+                }
+            }
+            all_models.push(set);
+            chat.push(relay_chat);
+        }
+        Self {
+            relays,
+            all_models,
+            chat,
+            counts,
+        }
+    }
+
+    fn serving_count(&self, model: &str) -> usize {
+        self.counts
+            .get(&model.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn declared_by_any(&self, model: &str) -> bool {
+        self.serving_count(model) > 0
+    }
+
+    fn qualified_in(&self, model: &str) -> Option<(usize, &'a RelayProfile, String)> {
+        if model.starts_with(GROUP_MODEL_PREFIX) {
+            return None;
+        }
+        let (prefix, rest) = model.split_once('/')?;
+        let trimmed = rest.trim();
+        if trimmed.is_empty() || self.declared_by_any(model) {
+            return None;
+        }
+        self.relays
+            .iter()
+            .enumerate()
+            .find(|(_, relay)| relay.id.eq_ignore_ascii_case(prefix))
+            .map(|(index, relay)| (index, *relay, trimmed.to_string()))
+    }
+
+    fn codex_model_owner(&self, model: &str) -> Option<(usize, String)> {
+        let lower = model.to_ascii_lowercase();
+        if let Some(index) = self
+            .all_models
+            .iter()
+            .position(|models| models.contains(&lower))
+        {
+            return Some((index, model.to_string()));
+        }
+        let (index, _, upstream) = self.qualified_in(model)?;
+        Some((index, upstream))
+    }
+}
+
 /// 池里打开的供应商里多家都有的模型，各自一个自动组（含已隐藏的），按模型第一次出现的先后。
 /// 成员是每家固定的那份 `<供应商 id>/<模型>`；未自定义顺序的成员按池顺序追加。
 pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
     let lists = enabled_relay_models(gateway);
-    let mut seen: Vec<String> = Vec::new();
-    let mut groups = Vec::new();
-    for (_, models) in &lists {
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    for (relay_idx, (_, models)) in lists.iter().enumerate() {
+        let mut seen_in_relay = HashSet::with_capacity(models.len());
         for model in models {
             let key = model.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen_in_relay.insert(key.clone()) {
                 continue;
             }
-            seen.push(key);
-            if let Some(group) = build_auto_group(gateway, &lists, model) {
-                groups.push(group);
-            }
+            let entry = by_key.entry(key.clone()).or_insert_with(|| {
+                order.push((key, model.clone()));
+                Vec::new()
+            });
+            entry.push(relay_idx);
         }
+    }
+    let defaults = AutoGroupSettings::default();
+    let mut groups = Vec::new();
+    for (key, model) in order {
+        let Some(indices) = by_key.get(&key) else {
+            continue;
+        };
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut matching: Vec<&RelayProfile> =
+            indices.iter().map(|&idx| lists[idx].0).collect();
+        let settings = gateway.auto_groups.get(&key).unwrap_or(&defaults);
+        if !settings.member_order.is_empty() {
+            matching.sort_by_key(|relay| {
+                settings
+                    .member_order
+                    .iter()
+                    .position(|id| id == &relay.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        let members = matching
+            .into_iter()
+            .map(|relay| GroupMember {
+                model: format!("{}/{model}", relay.id),
+                weight: 1,
+            })
+            .collect();
+        groups.push(GatewayGroup {
+            id: format!("{AUTO_GROUP_PREFIX}{key}"),
+            name: model,
+            disabled: false,
+            mode: settings.mode,
+            sticky: settings.sticky,
+            members,
+            hide_members: settings.hide_members,
+            pick: settings.pick.clone(),
+            image_input_model: String::new(),
+            extra: Default::default(),
+        });
     }
     groups
 }
@@ -354,22 +475,23 @@ pub fn codex_pool_models_led_by(
 
 /// Codex 公布的完整列表：补齐绑定声明，按路由归属分块，默认模型及其整组排在最前。
 pub fn codex_binding_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
-    let relays = binding_pool_relays(gateway, binding);
+    let lookup = RelayModelLookup::new(binding_pool_relays(gateway, binding));
     let block = |model: &str| {
         if model.starts_with(GROUP_MODEL_PREFIX) {
-            return relays.len() + 1;
+            return lookup.relays.len() + 1;
         }
-        match codex_model_route(gateway, binding, &relays, model) {
-            Some(route) if route.shared_bare => relays.len(),
+        match codex_model_route_with_lookup(gateway, binding, &lookup, model) {
+            Some(route) if route.shared_bare => lookup.relays.len(),
             Some(route) => route.index,
-            None => relays.len() + 2,
+            None => lookup.relays.len() + 2,
         }
     };
     let default = binding_default_model(gateway, binding);
     let default_block = block(&default);
     let mut models: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for model in std::iter::once(default)
-        .chain(codex_pool_models(gateway, binding))
+        .chain(codex_pool_blocks_with_lookup(gateway, binding, &lookup).concat())
         .chain(binding.declared_models())
         .chain(binding.model_selections.iter().filter_map(|selection| {
             let model = selection.model_name();
@@ -382,9 +504,7 @@ pub fn codex_binding_models(gateway: &GatewaySettings, binding: &AgentBinding) -
             && !is_disabled_group_model(gateway, &model)
             && !unavailable_registered_model(gateway, binding, &model)
             && !retired_codex_model(gateway, binding, &model)
-            && !models
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(&model))
+            && seen.insert(model.to_ascii_lowercase())
         {
             models.push(model);
         }
@@ -435,51 +555,60 @@ pub fn codex_pinned_default_alias(gateway: &GatewaySettings, binding: &AgentBind
 
 /// Codex 模型列表按分组切成的几块：每家一块、多家自动切换一块、模型组一块（空块不要）。
 fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<Vec<String>> {
-    let relays = binding_pool_relays(gateway, binding);
+    let lookup = RelayModelLookup::new(binding_pool_relays(gateway, binding));
+    codex_pool_blocks_with_lookup(gateway, binding, &lookup)
+}
+
+fn codex_pool_blocks_with_lookup(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    lookup: &RelayModelLookup<'_>,
+) -> Vec<Vec<String>> {
     let default_model = binding_default_model(gateway, binding);
-    let pinned_default = qualified_in(&relays, &default_model);
-    let mut seen: Vec<String> = Vec::new();
+    let pinned_default = lookup
+        .qualified_in(&default_model)
+        .map(|(_, provider, upstream)| (provider, upstream));
+    let mut seen: HashSet<String> = HashSet::new();
     let mut fresh = |entry: &str| {
-        if unavailable_registered_model(gateway, binding, entry)
-            || seen.iter().any(|known| known.eq_ignore_ascii_case(entry))
-        {
+        let lower = entry.to_ascii_lowercase();
+        if unavailable_registered_model(gateway, binding, entry) || !seen.insert(lower) {
             false
         } else {
-            seen.push(entry.to_string());
             true
         }
     };
     let mut blocks: Vec<Vec<String>> = Vec::new();
     let mut shared: Vec<String> = Vec::new();
+    let mut shared_seen: HashSet<String> = HashSet::new();
     // 隐藏了成员的组：成员不再单独列出，只能通过组来选。
     let unlisted = unlisted_members(gateway);
-    for relay in &relays {
+    for (relay_idx, relay) in lookup.relays.iter().enumerate() {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
         // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268 / #3488）。按不区分大小写
         // 剥掉本家前缀后的模型名去重，保留先出现的那份。
-        let mut identities: Vec<String> = Vec::new();
-        let mut fresh_entry = |entry: &str, block: &mut Vec<String>, identities: &mut Vec<String>| {
+        let mut identities: HashSet<String> = HashSet::new();
+        let mut fresh_entry = |entry: &str, block: &mut Vec<String>, identities: &mut HashSet<String>| {
             let identity = strip_self_prefix(&relay.id, entry).to_ascii_lowercase();
-            if identities.iter().any(|known| *known == identity) {
+            if identities.contains(&identity) {
                 return;
             }
             if fresh(entry) {
-                identities.push(identity);
+                identities.insert(identity);
                 block.push(entry.to_string());
             }
         };
-        for model in chat_models(relay) {
-            if is_disabled_group_model(gateway, &model) {
+        for model in &lookup.chat[relay_idx] {
+            if is_disabled_group_model(gateway, model) {
                 let pinned = format!("{}/{model}", relay.id);
                 if !unlisted.contains(&pinned.to_ascii_lowercase()) {
                     fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 continue;
             }
-            if serving_count(&relays, &model) > 1 {
-                let pinned = if unavailable_registered_model(gateway, binding, &model) {
-                    let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
+            if lookup.serving_count(model) > 1 {
+                let pinned = if unavailable_registered_model(gateway, binding, model) {
+                    let Some(pinned) = qualified_catalog_model(gateway, binding, relay, model)
                     else {
                         continue;
                     };
@@ -490,22 +619,19 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
                 if !unlisted.contains(&pinned.to_ascii_lowercase()) {
                     fresh_entry(&pinned, &mut block, &mut identities);
                 }
-                if !shared
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&model))
-                {
-                    shared.push(model);
+                if shared_seen.insert(model.to_ascii_lowercase()) {
+                    shared.push(model.clone());
                 }
             } else if !unlisted.contains(&model.to_ascii_lowercase()) {
                 let entry = match &pinned_default {
                     Some((provider, upstream))
                         if provider.id.eq_ignore_ascii_case(&relay.id)
-                            && upstream.eq_ignore_ascii_case(&model) =>
+                            && upstream.eq_ignore_ascii_case(model) =>
                     {
                         default_model.clone()
                     }
-                    _ if unavailable_registered_model(gateway, binding, &model) => {
-                        let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
+                    _ if unavailable_registered_model(gateway, binding, model) => {
+                        let Some(pinned) = qualified_catalog_model(gateway, binding, relay, model)
                         else {
                             continue;
                         };
@@ -514,7 +640,7 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
                         }
                         pinned
                     }
-                    _ => model,
+                    _ => model.clone(),
                 };
                 fresh_entry(&entry, &mut block, &mut identities);
             }
@@ -708,6 +834,17 @@ pub(crate) fn codex_model_route(
     relays: &[&RelayProfile],
     model: &str,
 ) -> Option<CodexModelRoute> {
+    let lookup = RelayModelLookup::new(relays.to_vec());
+    codex_model_route_with_lookup(gateway, binding, &lookup, model)
+}
+
+fn codex_model_route_with_lookup(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    lookup: &RelayModelLookup<'_>,
+    model: &str,
+) -> Option<CodexModelRoute> {
+    let relays = &lookup.relays;
     if binding.selection_for(model).is_some() {
         let members = model_entry_members(gateway, binding, model);
         let (relay, upstream) = members.first()?;
@@ -715,15 +852,15 @@ pub(crate) fn codex_model_route(
         return Some(CodexModelRoute {
             index,
             upstream: upstream.clone(),
-            providers: serving_count(relays, upstream),
+            providers: lookup.serving_count(upstream),
             shared_bare: false,
         });
     }
     if model.starts_with(GROUP_MODEL_PREFIX) {
         return None;
     }
-    if let Some((index, upstream)) = codex_model_owner(relays, model) {
-        let providers = serving_count(relays, &upstream);
+    if let Some((index, upstream)) = lookup.codex_model_owner(model) {
+        let providers = lookup.serving_count(&upstream);
         let mut route = CodexModelRoute {
             index,
             shared_bare: providers > 1 && upstream.eq_ignore_ascii_case(model),
@@ -945,22 +1082,22 @@ fn drop_bare_duplicates_of_pinned(
     binding: &AgentBinding,
     models: Vec<String>,
 ) -> Vec<String> {
-    let relays = binding_pool_relays(gateway, binding);
+    let lookup = RelayModelLookup::new(binding_pool_relays(gateway, binding));
     let declared = binding.declared_models();
     let default = binding_default_model(gateway, binding);
-    let redundant: Vec<String> = models
+    let redundant: HashSet<String> = models
         .iter()
         .filter_map(|model| {
-            let (relay, upstream) = qualified_in(&relays, model)?;
-            let bare = chat_models(relay)
-                .into_iter()
+            let (relay_idx, _, upstream) = lookup.qualified_in(model)?;
+            let bare = lookup.chat[relay_idx]
+                .iter()
                 .find(|known| known.eq_ignore_ascii_case(&upstream))?;
-            (serving_count(&relays, &bare) == 1
+            (lookup.serving_count(bare) == 1
                 && !bare.eq_ignore_ascii_case(&default)
-                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare))
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(bare))
                 // #3445：裸名上的登记选择已失效但模型仍被服务时，历史选择不该被当成
                 // 冗余重复剔除——裸名与限定名都保留。
-                && !unavailable_registered_model(gateway, binding, &bare))
+                && !unavailable_registered_model(gateway, binding, bare))
             .then(|| bare.to_ascii_lowercase())
         })
         .collect();
@@ -1448,6 +1585,90 @@ pub fn member_outlives_provider(remaining: &[GatewayProvider], id: &str, member:
     declared_by_any(&relays, member)
 }
 
+/// 路由组成员（或图像输入模型）对这个 Agent 来说为什么用不了（#2972）；能用、或说不清是谁的模型时为 None。
+/// `gateway` 要已经换成这个 Agent 的视角（[`GatewaySettings::for_agent`]），`binding` 是它的绑定。
+///
+/// 成员不会因为这些原因被删掉：供应商重新接入该 Agent、重新打开后自动恢复可用。用不了的成员
+/// 本来就展开不出候选（[`binding_pool_relays`] 只给打开、没被排除的供应商），这里只是给界面说明原因。
+pub fn member_unavailable_reason(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    member: &str,
+) -> Option<&'static str> {
+    let member = member.trim();
+    if member.is_empty() {
+        return None;
+    }
+    if let Some(id) = member
+        .get(..GROUP_MODEL_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))
+        .map(|_| &member[GROUP_MODEL_PREFIX.len()..])
+    {
+        return match gateway
+            .groups
+            .iter()
+            .find(|group| group.id.eq_ignore_ascii_case(id))
+        {
+            None => Some("模型组不存在"),
+            Some(group) if group.disabled => Some("模型组已停用"),
+            Some(_) => None,
+        };
+    }
+    let pool = binding_pool_relays(gateway, binding);
+    let all: Vec<&RelayProfile> = gateway.providers.iter().map(|provider| &provider.relay).collect();
+    // 本来会提供它的供应商（不看开关和挑选）：这个 Agent 一家都用不了时才算不可用。
+    let owners: Vec<&GatewayProvider> = if is_pattern(member) {
+        if pool.iter().any(|relay| {
+            relay_models(relay)
+                .iter()
+                .any(|model| pattern_hits(member, relay, model, &pool))
+        }) {
+            return None;
+        }
+        gateway
+            .providers
+            .iter()
+            .filter(|provider| {
+                relay_models(&provider.relay)
+                    .iter()
+                    .any(|model| pattern_hits(member, &provider.relay, model, &all))
+            })
+            .collect()
+    } else {
+        if qualified_provider(gateway, binding, member).is_some() || declared_by_any(&pool, member) {
+            return None;
+        }
+        if declared_by_any(&all, member) {
+            gateway
+                .providers
+                .iter()
+                .filter(|provider| serves(&provider.relay, member))
+                .collect()
+        } else {
+            member
+                .split_once('/')
+                .filter(|(_, rest)| !rest.trim().is_empty())
+                .and_then(|(prefix, _)| {
+                    gateway
+                        .providers
+                        .iter()
+                        .find(|provider| provider.relay.id.eq_ignore_ascii_case(prefix))
+                })
+                .into_iter()
+                .collect()
+        }
+    };
+    if owners.is_empty() {
+        return None;
+    }
+    // 有打开的、只是这个 Agent 没用它：说「未接入」，重新勾选就能恢复；全关了才说「已关闭」。
+    if owners.iter().any(|provider| provider.enabled) {
+        Some("未接入该 Agent")
+    } else {
+        Some("供应商已关闭")
+    }
+}
+
 /// 展示时使用当前组名；请求里的模型 ID 保持不变。
 pub fn model_display_name<'a>(gateway: &'a GatewaySettings, model: &'a str) -> &'a str {
     group_by_model(gateway, model)
@@ -1788,6 +2009,21 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     );
 }
 
+/// 这个成员刚按成功被记成会话固定，结果流半途断了（#3563）：撤掉这条固定，
+/// 下一次请求重新按组的顺序挑成员。已经改记成别的成员时不动。
+pub fn forget_answer(group: &str, conversation: &str, relay_id: &str, upstream_model: &str) {
+    let mut table = sticky_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (group.to_string(), conversation.to_string());
+    if table
+        .get(&key)
+        .is_some_and(|(relay, model, ..)| relay == relay_id && model == upstream_model)
+    {
+        table.remove(&key);
+    }
+}
+
 /// 表满了：先按各条自己的有效期清掉过期的；还多就从最久没用的开始淘汰，清到上限的 3/4，
 /// 之后一段时间的请求不用再扫表。
 fn trim_sticky(table: &mut StickyTable, now: Instant) {
@@ -1896,6 +2132,44 @@ fn group_counter(group_id: &str, advance: bool) -> u64 {
     value
 }
 
+/// 预览某个绑定和目标模型实际会命中的所有候选供应商（不推进轮换 / 权重进度）。
+/// 若目标模型是带图像输入模型的路由组，也会把图像输入模型的候选一并纳入。
+pub(crate) fn preview_binding_model_relays(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    requested_model: &str,
+) -> Vec<RelayProfile> {
+    if binding_pool_relays(gateway, binding).is_empty() {
+        return Vec::new();
+    }
+    let default_model = binding_default_model(gateway, binding);
+    let (model, _) = effective_model_detailed(gateway, binding, &default_model, requested_model);
+    let selected = match selected_provider(gateway, binding, &model) {
+        Ok(selected) => selected,
+        Err(_) => return Vec::new(),
+    };
+    if let Some((relay, _)) = selected {
+        return vec![relay.clone()];
+    }
+    if is_disabled_group_model(gateway, &model) {
+        return Vec::new();
+    }
+    let mut relays = expand_model(gateway, binding, &model, 0, &mut Vec::new(), false)
+        .into_iter()
+        .map(|(relay, _)| relay)
+        .collect::<Vec<_>>();
+    if let Some(group) = group_for(gateway, &model)
+        && !group.image_input_model.trim().is_empty()
+    {
+        for (relay, _) in expand_image_input_model(gateway, binding, &group, false) {
+            if !relays.iter().any(|existing| existing.id == relay.id) {
+                relays.push(relay);
+            }
+        }
+    }
+    relays
+}
+
 /// 按绑定解析出本次请求的候选上游。会推进模型组的轮换 / 权重进度和多 Key 的轮询进度。
 pub fn resolve_plan(
     gateway: &GatewaySettings,
@@ -1950,6 +2224,9 @@ fn resolve_plan_with(
     advance: bool,
     images: bool,
 ) -> anyhow::Result<RoutePlan> {
+    // 路由组按 Agent 各自一份（#2972）：只按这个 Agent 的路由组展开。
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let binding = gateway
         .active_binding(agent)
         .with_context(|| format!("Codex++ 本地服务模式没有为 {} 开启", agent.as_str()))?;
@@ -2136,12 +2413,15 @@ fn resolve_plan_with(
         if let Some(soonest) = order.soonest {
             cooling = Some(cooling.map_or(soonest, |current| current.min(soonest)));
         }
-        let candidate = |key: key_pool::KeyCandidate| GatewayCandidate {
-            relay: key.relay,
-            key: key.key,
-            upstream_model: upstream_model.clone(),
-            window,
-            limits,
+        let candidate = |mut key: key_pool::KeyCandidate| {
+            key.relay.protocol = key.relay.protocol_for_model(&upstream_model);
+            GatewayCandidate {
+                relay: key.relay,
+                key: key.key,
+                upstream_model: upstream_model.clone(),
+                window,
+                limits,
+            }
         };
         for key in order.available {
             if pinned_key.as_ref().is_some_and(|pinned| pinned != &key.key) {

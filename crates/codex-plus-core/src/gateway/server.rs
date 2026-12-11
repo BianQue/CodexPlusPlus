@@ -29,8 +29,8 @@ use crate::gateway::route;
 use crate::gateway::store::{GatewaySettings, GatewayStore, token_matches};
 use crate::launcher::{
     ProxyOpener, ProxyRequestLog, SseSink, current_time_ms, decode_protocol_proxy_request_body,
-    forward_protocol_proxy_stream, handle_protocol_proxy_connection, header_value_from_headers,
-    log_helper_response, non_stream_body_to_responses, write_http_response,
+    handle_protocol_proxy_connection, header_value_from_headers, log_helper_response,
+    non_stream_body_to_responses, write_http_response,
 };
 use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse, UpstreamWireApi};
 use crate::settings::SettingsStore;
@@ -129,7 +129,12 @@ pub(crate) async fn handle(
         stream.shutdown().await?;
         return Ok(());
     }
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    // 路由组按 Agent 各自一份（#2972）：这次请求从头到尾只看这个 Agent 的那份。
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(&agent);
     let Some(binding) = gateway.active_binding(&agent) else {
         let message = format!(
             "Codex++ 本地服务模式没有为 {} 开启，请在 Codex++ 里打开本地服务模式或切回直连供应商",
@@ -338,7 +343,11 @@ pub(crate) async fn handle_codex_images_from_helper(
     path: &str,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
     handle_images(
         stream,
         &gateway,
@@ -424,10 +433,12 @@ async fn handle_images(
                 continue;
             }
         };
-        let request = match &target.model {
-            Some(model) => crate::gateway::images::rewrite_model(body, content_type, model),
-            None => body.to_vec(),
-        };
+        let request = crate::gateway::images::prepare_request_body(
+            body,
+            content_type,
+            &relay,
+            target.model.as_deref(),
+        );
         log.entry.attempts += 1;
         log.entry.relay_id = target.relay.id.clone();
         log.entry.relay_name = target.relay.name.clone();
@@ -455,8 +466,8 @@ async fn handle_images(
             last_error = format!("{} 返回 {}", target.relay.name, upstream.status_code);
             continue;
         }
-        let status = upstream.status();
-        let content_type = if upstream.content_type.is_empty() {
+        let mut status = upstream.status();
+        let mut resp_content_type = if upstream.content_type.is_empty() {
             JSON.to_string()
         } else {
             upstream.content_type.clone()
@@ -469,6 +480,35 @@ async fn handle_images(
                 continue;
             }
         };
+        // 若上游仍因可选扩展参数 400/422 拒收，剥离非通用字段后对同一上游重试一次（#3503）。
+        if !upstream.is_success()
+            && crate::gateway::images::looks_like_unsupported_param_error(
+                upstream.status_code,
+                &answer,
+            )
+            && let Some(minimal_request) =
+                crate::gateway::images::strip_optional_json_fields(&request, content_type)
+            && let Ok(mut retry_upstream) = crate::protocol_proxy::open_gateway_image_request(
+                &relay,
+                edits,
+                &minimal_request,
+                content_type,
+                user_agent,
+            )
+            .await
+        {
+            log.entry.auto_retries += 1;
+            if let Ok(retry_answer) = retry_upstream.read_body().await {
+                upstream = retry_upstream;
+                status = upstream.status();
+                resp_content_type = if upstream.content_type.is_empty() {
+                    JSON.to_string()
+                } else {
+                    upstream.content_type.clone()
+                };
+                answer = retry_answer;
+            }
+        }
         if upstream.is_success() && gateway.inline_image_urls_for(agent) {
             // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
             if let Ok(client) =
@@ -482,9 +522,13 @@ async fn handle_images(
         if upstream.is_success() {
             log.record_usage_json(&answer);
         } else {
-            log.entry.error = Some(String::from_utf8_lossy(&answer).chars().take(500).collect());
+            let preview: String = String::from_utf8_lossy(&answer).chars().take(460).collect();
+            log.entry.error = Some(format!(
+                "上游「{}」返回 HTTP {}：{}",
+                target.relay.name, upstream.status_code, preview
+            ));
         }
-        write_http_response(stream, &status, &content_type, &answer).await?;
+        write_http_response(stream, &status, &resp_content_type, &answer).await?;
         log_helper_response(
             if upstream.is_success() {
                 "gateway.image_ok"
@@ -522,7 +566,11 @@ pub(crate) async fn open_responses_for_agent(
     probe: Option<&route::RoutePlan>,
 ) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
     // 往返验证的探针请求钉在指定的供应商 + 模型上：不改发起名模型，不做子代理模型继承登记。
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
@@ -784,16 +832,26 @@ async fn write_dialect_error(
     Ok(())
 }
 
-/// 写出客户端格式的 SSE：Responses SSE 先过转换器，再落到 TCP 连接。
+/// 写出客户端格式的 SSE：Responses SSE 先过转换器，再按脱敏会话还原占位符后落到 TCP 连接。
 struct DialectSink<'a> {
     inner: &'a mut tokio::net::TcpStream,
     converter: StreamConverter,
+    restorer: Option<crate::gateway::redaction::StreamRestorer<'a>>,
 }
 
 impl SseSink for DialectSink<'_> {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let converted = self.converter.push_bytes(bytes);
         if converted.is_empty() {
+            return Ok(());
+        }
+        if let Some(restorer) = self.restorer.as_mut()
+            && let Ok(text) = std::str::from_utf8(&converted)
+        {
+            let restored = restorer.push(text);
+            if !restored.is_empty() {
+                self.inner.write_all(restored.as_bytes()).await?;
+            }
             return Ok(());
         }
         self.inner.write_all(&converted).await
@@ -980,6 +1038,11 @@ async fn handle_claude_messages(
             return write_dialect_error(stream, &dialect, 503, &message).await;
         }
     };
+    let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
+    let mut request = request;
+    if let Some(session) = redaction_session.as_mut() {
+        session.redact_json_value(&mut request);
+    }
     let responses_body = match dialect.to_responses(&request) {
         Ok(body) => body,
         Err(error) => {
@@ -1109,7 +1172,15 @@ async fn handle_claude_messages(
                 request_log.record_stream(None, usage, None);
                 let message = dialect.json_reply(&responses_json, &client_model);
                 write_stream_headers(stream).await?;
-                stream.write_all(&dialect.reply_to_sse(&message)).await?;
+                let sse = dialect.reply_to_sse(&message);
+                if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
+                    && let Ok(text) = std::str::from_utf8(&sse)
+                {
+                    let restored = session.restore_json_encoded_bytes(text);
+                    stream.write_all(restored.as_bytes()).await?;
+                } else {
+                    stream.write_all(&sse).await?;
+                }
                 stream.shutdown().await?;
                 return Ok(());
             }
@@ -1118,6 +1189,10 @@ async fn handle_claude_messages(
                 let mut sink = DialectSink {
                     inner: stream,
                     converter: dialect.converter(&client_model, input_estimate),
+                    restorer: redaction_session
+                        .as_ref()
+                        .filter(|s| s.has_replacements())
+                        .map(|s| s.stream_restorer(true)),
                 };
                 let mut explicit_chat_zero = false;
                 // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
@@ -1132,13 +1207,14 @@ async fn handle_claude_messages(
                         let prefix = std::mem::take(&mut response.stream_prefix);
                         let wire_api = response.wire_api;
                         let (failure, upstream_usage, detail, first_output_at_ms) =
-                            forward_protocol_proxy_stream(
+                            crate::launcher::forward_protocol_proxy_stream_with_live_request(
                                 &mut filtered,
                                 &prefix,
                                 response.take_response()?,
                                 wire_api,
                                 Some(&responses_body),
                                 session.as_deref(),
+                                Some(live_request_id.as_str()),
                             )
                             .await?;
                         upstream_failure = failure;
@@ -1154,7 +1230,22 @@ async fn handle_claude_messages(
                 }
                 let tail = sink.converter.finish();
                 if !tail.is_empty() {
-                    sink.inner.write_all(&tail).await?;
+                    if let Some(restorer) = sink.restorer.as_mut()
+                        && let Ok(text) = std::str::from_utf8(&tail)
+                    {
+                        let restored = restorer.push(text);
+                        if !restored.is_empty() {
+                            sink.inner.write_all(restored.as_bytes()).await?;
+                        }
+                    } else {
+                        sink.inner.write_all(&tail).await?;
+                    }
+                }
+                if let Some(restorer) = sink.restorer.as_mut() {
+                    let flushed = restorer.finish();
+                    if !flushed.is_empty() {
+                        sink.inner.write_all(flushed.as_bytes()).await?;
+                    }
                 }
                 let failure = sink.converter.failure().map(str::to_string);
                 let mut usage = sink.converter.usage();
@@ -1196,7 +1287,13 @@ async fn handle_claude_messages(
             };
             request_log.record_stream(None, usage, None);
             let message = dialect.json_reply(&responses_json, &client_model);
-            write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&message)?).await?;
+            let mut body_bytes = serde_json::to_vec(&message)?;
+            if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
+                && let Ok(text) = std::str::from_utf8(&body_bytes)
+            {
+                body_bytes = session.restore_json_encoded_bytes(text).into_bytes();
+            }
+            write_http_response(stream, "200 OK", JSON, &body_bytes).await?;
             stream.shutdown().await?;
             Ok(())
         }
@@ -1319,6 +1416,9 @@ async fn write_native(
         // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
         // InFlight 标记和本地限速名额一起泄漏（#3265）。
         _ = pipeline::client_gone(Some(&*stream)) => None,
+        _ = crate::request_log::wait_cancelled(Some(&request_log.entry.id)) => {
+            Some(Err("请求已在请求日志中手动取消".to_string()))
+        }
     } {
         match next {
             Ok(bytes) => {
@@ -1406,6 +1506,10 @@ fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
             .and_then(Value::as_u64)
             .is_some(),
         reasoning_tokens: 0,
+        service_tier: value
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -1472,6 +1576,7 @@ impl AnthropicSseObserver {
                 cached_tokens: self.cached_tokens,
                 cached_tokens_known: self.cached_tokens_known,
                 reasoning_tokens: 0,
+                service_tier: None,
             }
         })
     }
@@ -1638,6 +1743,8 @@ async fn handle_models(
 
 /// 模型声明过的输入 / 输出模态（从上游 `/models` 同步来的），给模型列表的 `architecture` 用。
 fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) -> Option<Value> {
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let binding = gateway.binding(agent)?;
     for (relay, upstream) in route::model_entry_members(gateway, binding, model) {
         let Some(provider) = gateway
@@ -1662,13 +1769,14 @@ fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) ->
 
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn exposed_models(gateway: &GatewaySettings, agent: &ToolId) -> Vec<String> {
+    let gateway = gateway.for_agent(agent);
     gateway
         .binding(agent)
         .map(|binding| {
             if *agent == ToolId::Codex {
-                route::codex_binding_models(gateway, binding)
+                route::codex_binding_models(&gateway, binding)
             } else {
-                route::binding_exposed_models(gateway, binding)
+                route::binding_exposed_models(&gateway, binding)
             }
         })
         .unwrap_or_default()

@@ -110,6 +110,17 @@ pub(crate) fn is_agent_recovery_owner_conflict(status: u16, body: &[u8]) -> bool
         })
 }
 
+/// 识别 Multi-Agent 加密载荷归属冲突（#3509）：上游明确要求不得切换账号或重放，
+/// 网关与协议代理均应立即原样返回 409，禁止切换候选或自动重试。
+pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> bool {
+    if status != 409 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    text.contains("encrypted_agent_recovery_owner_conflict")
+        || text.contains("encrypted agent items have conflicting compatible owners")
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -277,6 +288,7 @@ fn reset_after_from_body(text: &str) -> Option<Duration> {
 struct KeyHealth {
     /// 整个 Key 的冷却：额度耗尽、官方登录 401，以及不知道上游模型时的 429。
     cooldown_until: Option<Instant>,
+    quota_cooldown_started_at: Option<Instant>,
     /// 停用时 Key 的指纹；指纹变化（用户改了 Key）即解除。
     disabled_fingerprint: Option<u64>,
     /// 不知道上游模型时连续 429 的次数（按模型的计数在 `models` 里）。
@@ -774,6 +786,7 @@ pub fn record_failure_with_policy(
         FailureClass::RateLimited { retry_after } => {
             let model = model_key(upstream_model);
             if model.is_empty() {
+                entry.quota_cooldown_started_at = None;
                 entry.consecutive_rate_limits = entry.consecutive_rate_limits.saturating_add(1);
                 let backoff = rate_limit_backoff(*retry_after, entry.consecutive_rate_limits);
                 entry.cooldown_until = Some(now + backoff);
@@ -787,12 +800,15 @@ pub fn record_failure_with_policy(
         }
         FailureClass::QuotaExhausted { reset_after } => {
             entry.cooldown_until = Some(now + reset_after.unwrap_or(QUOTA_DEFAULT_COOLDOWN));
+            entry.quota_cooldown_started_at = Some(now);
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
+            entry.quota_cooldown_started_at = None;
         }
         FailureClass::AuthInvalid if !disable_on_auth_error => {
             entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
+            entry.quota_cooldown_started_at = None;
         }
         FailureClass::AuthInvalid => {
             entry.disabled_fingerprint = Some(key.fingerprint);
@@ -824,6 +840,7 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
     {
         entry.consecutive_rate_limits = 0;
         entry.cooldown_until = None;
+        entry.quota_cooldown_started_at = None;
         let model = model_key(upstream_model);
         if model.is_empty() {
             entry.models.clear();
@@ -845,6 +862,35 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
             (key.relay_id.clone(), conversation.to_string()),
             key.key_id.clone(),
         );
+    }
+}
+
+/// 响应头之后上游断流（#3563）：这次已按成功把会话固定到了这个 Key，撤掉它，
+/// 下一次请求按策略重新选 Key。会话已经改固定到别的 Key 时不动。
+pub fn unpin_conversation(key: &KeyRef, conversation: &str) {
+    let mut state = lock();
+    let slot = (key.relay_id.clone(), conversation.to_string());
+    if state.sticky.get(&slot).is_some_and(|pinned| *pinned == key.key_id) {
+        state.sticky.remove(&slot);
+    }
+}
+
+pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
+    (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
+}
+
+/// 只解除这次重置之前已有的账号级额度冷却。
+pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Instant) {
+    let mut state = lock();
+    if let Some(entry) = state.keys.get_mut(key)
+        && entry.quota_cooldown_started_at.is_some_and(|since| since <= reset_started_at)
+    {
+        entry.cooldown_until = None;
+        entry.quota_cooldown_started_at = None;
+        if entry.last_failure.as_deref() == Some("quota_exhausted") {
+            entry.last_failure = None;
+            entry.last_failure_at_ms = None;
+        }
     }
 }
 
@@ -1150,6 +1196,36 @@ mod tests {
     use crate::settings::{RelayApiKey, RelayMode};
     use reqwest::header::{HeaderMap, HeaderValue};
 
+    #[test]
+    fn quota_reset_releases_only_the_matching_accounts_older_quota_cooldown() {
+        let mut profile = relay("quota-reset-account", &[]);
+        profile.account_id = "second-account".into();
+        let key = KeyRef {
+            relay_id: profile.id.clone(),
+            key_id: profile.account_id.clone(),
+            fingerprint: 0,
+        };
+        let primary = KeyRef { key_id: OFFICIAL_KEY_ID.into(), ..key.clone() };
+        let health_key = official_health_key(&profile);
+        let started = Instant::now();
+        let later = started + Duration::from_secs(1);
+        let quota = FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(60)) };
+        record_failure(&primary, "", &quota, started);
+        record_failure(&key, "", &quota, started);
+        record_failure(&key, "limited-model", &FailureClass::RateLimited { retry_after: None }, later);
+        clear_quota_cooldown(&health_key, started);
+        assert!(cooling_remaining(&primary, "", later).is_some());
+        assert!(cooling_remaining(&key, "", later).is_none());
+        assert!(cooling_remaining(&key, "limited-model", later).is_some());
+        record_failure(&key, "", &quota, later);
+        clear_quota_cooldown(&health_key, started);
+        assert!(cooling_remaining(&key, "", later).is_some());
+        record_failure(&key, "", &FailureClass::AuthInvalid, later);
+        clear_quota_cooldown(&health_key, later);
+        assert_eq!(cooling_remaining(&key, "", later), Some(OFFICIAL_AUTH_COOLDOWN));
+        reset(&profile.id);
+    }
+
     fn relay(id: &str, keys: &[(&str, &str)]) -> RelayProfile {
         RelayProfile {
             id: id.to_string(),
@@ -1416,6 +1492,20 @@ mod tests {
         assert_eq!(keys[0].key.key_id, "b");
         let (keys, _) = order_keys(&relay, KeyRotationMode::Sticky, Some("conv-2"), now);
         assert_eq!(keys[0].key.key_id, "a");
+    }
+
+    #[test]
+    fn a_cut_off_stream_unpins_only_its_own_key() {
+        let relay = relay("kp-unpin", &[("a", "sk-a"), ("b", "sk-b")]);
+        let now = Instant::now();
+        let keys = expand_keys(&relay);
+        let (key_a, key_b) = (keys[0].key.clone(), keys[1].key.clone());
+        record_success(&key_b, "m", Some("conv-1"));
+        // 会话已经固定到 b：撤 a 的固定不影响它。
+        unpin_conversation(&key_a, "conv-1");
+        assert_eq!(order_keys(&relay, KeyRotationMode::Sticky, Some("conv-1"), now).0[0].key.key_id, "b");
+        unpin_conversation(&key_b, "conv-1");
+        assert_eq!(order_keys(&relay, KeyRotationMode::Sticky, Some("conv-1"), now).0[0].key.key_id, "a");
     }
 
     #[test]
@@ -1853,5 +1943,22 @@ mod tests {
         let (after_clear, _) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
         assert_eq!(after_clear.len(), 1);
         reset("kp-auth-policy-3386");
+    }
+
+    #[test]
+    fn encrypted_agent_owner_conflict_409_does_not_failover() {
+        let headers = reqwest::header::HeaderMap::new();
+        let by_code = br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict","message":"conflict"}}"#;
+        let by_message = br#"The encrypted agent items have conflicting compatible owners."#;
+        assert!(is_encrypted_agent_owner_conflict(409, by_code));
+        assert!(is_encrypted_agent_owner_conflict(409, by_message));
+        assert_eq!(classify_failure(409, &headers, by_code), FailureClass::ClientError);
+        assert!(!classify_failure(409, &headers, by_code).should_failover());
+        assert_eq!(classify_failure(409, &headers, by_message), FailureClass::ClientError);
+
+        // 普通 409 冲突不误拦，仍允许切换。
+        let generic_409 = br#"{"error":{"message":"resource busy"}}"#;
+        assert!(!is_encrypted_agent_owner_conflict(409, generic_409));
+        assert_eq!(classify_failure(409, &headers, generic_409), FailureClass::Failover);
     }
 }

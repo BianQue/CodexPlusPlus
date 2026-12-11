@@ -4,7 +4,7 @@ import { CalendarDays, ChartLine, RefreshCw } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { getLanguage, t, tf } from "./i18n";
 import { formatRemaining, maskAccountName, quotaWindowLabel, type GatewayPoolEntry, type QuotaObservation, type QuotaWindow } from "./gateway-model";
-import { quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaTimeScale, quotaTrend } from "./quota-timeline";
+import { quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaTimeScale, quotaShortWindowBand, quotaTrend } from "./quota-timeline";
 import { QuotaCalendar } from "./QuotaCalendar";
 import "./ProviderQuotaPanel.css";
 
@@ -98,7 +98,8 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const tooltipId = useId();
   const quota = entry.quota;
   const age = entry.subscriptionPolicy?.maxAgeSeconds;
-  const percent = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
+  const percent = (value: number) => value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const series = [...windows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity)).map((window, index) => {
     const minutes = window.windowMinutes;
     const cycle = quotaCycle(history, window, quota?.updatedAtMs ?? 0, now);
@@ -126,10 +127,10 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
     return Math.min(item.cycle.start, first?.fullAt ?? first?.points[0]?.observedAtMs ?? Infinity);
   }));
   const end = Math.max(...visible.map(item => item.cycle.end));
-  const short = !focused && visible.length > 1 ? visible.find(item =>
-    item.cycle.current?.fullAt !== undefined && item.cycle.current.fullAt <= now && item.cycle.end > now) : undefined;
-  const shortStart = short?.cycle.current?.fullAt;
-  const band = short && shortStart !== undefined ? { start: shortStart, end: short.cycle.end } : undefined;
+  const short = !focused && visible.length > 1
+    ? visible.find(item => quotaShortWindowBand(item.cycle, item.minutes, now))
+    : undefined;
+  const band = short ? quotaShortWindowBand(short.cycle, short.minutes, now) : undefined;
   const scale = quotaTimeScale(start, end, band);
   const x = (ms: number) => 2 + 476 * scale.position(ms);
   const y = (left: number) => 4 + (100 - left) * .96;
@@ -154,7 +155,6 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const hasProjection = visible.some(item => item.trend.forecast);
   const chooseWindow = (key: number | "all") => { setSelected(key); setShowRecent(false); setHover(null); };
   const choosePage = (next: typeof page) => {
-    if (next === "calendar" && !focused) chooseWindow(calendarWindow.key);
     setHover(null);
     setPage(next);
   };
