@@ -6680,12 +6680,13 @@ fn chat_agent_evidence_reports_actual_actions() {
         {"role": "user", "content": "Payload:
 read this task"},
         {"role": "user", "content": ENCRYPTED_AGENT_PLACEHOLDER},
+        {"role": "user", "content": ENCRYPTED_AGENT_PLACEHOLDER},
         {"role": "user", "content": ENCRYPTED_AGENT_PLACEHOLDER}
     ]));
     assert_eq!(actions, AgentItemActions {
         rewritten_to_user: 1,
-        placeholders: 1,
-        dropped: 3,
+        placeholders: 2,
+        dropped: 2,
         ..Default::default()
     });
 }

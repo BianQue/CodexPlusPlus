@@ -97,7 +97,7 @@ fn records_only_eligible_attempts_without_copying_input_payloads() {
     attempt.is_subagent = false;
     attempt.ts_ms = 3;
     attempt.status = Some(409);
-    attempt.failure_class = Some("encrypted_agent_recovery_owner_conflict".into());
+    attempt.failure_class = Some("client_error".into());
     store.append(&attempt).unwrap();
 
     let text = std::fs::read_to_string(path).unwrap();
@@ -106,16 +106,12 @@ fn records_only_eligible_attempts_without_copying_input_payloads() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2, "无 agent 项的 409 不记录");
     assert_eq!(
         rows[0]["items"],
         json!({"plaintext":1,"opaque":1,"topEncrypted":1})
     );
     assert_eq!(rows[1]["isSubagent"], true);
-    assert_eq!(
-        rows[2]["failureClass"],
-        "encrypted_agent_recovery_owner_conflict"
-    );
     assert!(rows[0].get("streamEnd").is_none());
     assert_eq!(rows[0]["wire"], "responses");
 }

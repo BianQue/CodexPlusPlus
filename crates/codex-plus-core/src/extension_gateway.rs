@@ -801,7 +801,10 @@ pub async fn decide_retry_for(
     request_path: &str,
     attempt: usize,
 ) -> Option<RetryDecision> {
-    if middlewares.is_empty() {
+    // 409 owner conflict 严禁重发（#3509），拓展中间件也不能让它重试。
+    if middlewares.is_empty()
+        || crate::gateway::key_pool::is_encrypted_agent_owner_conflict(status, body)
+    {
         return None;
     }
     let text = String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_LIMIT)]).to_string();
