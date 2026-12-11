@@ -693,17 +693,8 @@ function AgentDetail({
           {t("高级")}
         </summary>
         {agent.ownModels ? <OwnModelsRow agent={agent} busy={busy} payload={payload} run={run} /> : null}
-        {agent.agent === "claude" && agent.claudeImageMcpInstalled !== undefined ? (
-          <SetLine hint={t("启用后重启 Claude Code，即可使用本地网关生图")} title={t("Claude Code 生图工具")}>
-            <Switch
-              pending={busy !== null}
-              label={t("Claude Code 生图工具")}
-              on={agent.claudeImageMcpInstalled}
-              onToggle={() => void run("claude-image-mcp", "set_claude_image_mcp", { enabled: !agent.claudeImageMcpInstalled }, t("设置 Claude Code 生图工具"))}
-            />
-          </SetLine>
-        ) : null}
-        {agent.agent === "codex" || agent.agent === "claude" ? <ImageModelRow agent={agent.agent} busy={busy} payload={payload} run={run} /> : null}
+        {/* 目前只有 Codex 自己会发生图请求；别的 Agent 有了生图工具再显示。 */}
+        {agent.agent === "codex" ? <ImageModelRow agent={agent.agent} busy={busy} payload={payload} run={run} /> : null}
         {/* Codex 给会话起名时另开临时线程（首次用内置轻量模型，重新起名用会话当前模型），默认照原模型路由，可单独指定。 */}
         {agent.agent === "codex" ? (
           <SetLine hint={t("给会话起名用；不指定时跟 Codex 自己选的一样")} title={t("起名模型")} tooltip={t("Codex 给会话起名、重新起名的请求发给这个模型；不指定时照 Codex 自己选的模型路由")}>
@@ -1295,7 +1286,7 @@ function ImageModelRow({ agent, payload, busy, run }: { agent: string; payload: 
   return (
     <>
       <SetLine
-        hint={value === "" && !auto ? t("池里还没有能生图的模型：登录 ChatGPT 账号，或给供应商加上生图模型") : agent === "claude" ? t("Claude Code 的生图请求发给谁") : t("Codex 的生图请求发给谁")}
+        hint={value === "" && !auto ? t("池里还没有能生图的模型：登录 ChatGPT 账号，或给供应商加上生图模型") : t("Codex 的生图请求发给谁")}
         title={t("生图模型")}
       >
         <AppSelect
@@ -1308,7 +1299,7 @@ function ImageModelRow({ agent, payload, busy, run }: { agent: string; payload: 
           value={value}
         />
       </SetLine>
-      {agent === "codex" && value !== "off" ? (
+      {value !== "off" ? (
         <SetLine
           hint={t("上游只给图片链接时，下载下来再交给 Codex")}
           title={t("图片链接转成图片数据")}

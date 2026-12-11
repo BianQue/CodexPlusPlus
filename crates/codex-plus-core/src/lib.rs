@@ -21,7 +21,6 @@ pub mod claude_auto_takeover;
 #[cfg(any(target_os = "windows", test))]
 mod claude_ion_asar;
 pub mod claude_hooks;
-pub mod claude_image_mcp;
 pub mod claude_local_backend;
 pub mod claude_localization;
 pub mod claude_page_host;
