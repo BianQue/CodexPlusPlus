@@ -995,6 +995,7 @@
     "已打开：下面的覆盖在页面重新加载后生效。": "Enabled: overrides below take effect after reloading the page.",
     "已扫码，请在手机上确认": "Scanned. Confirm on your phone",
     "已按 prompt 展开参数，按回车发送": "Arguments expanded from prompt; press Enter to send",
+    "已接入": "Connected",
     "已收藏（在 Codex++ 里收藏的模型）": "Starred (models starred in Codex++)",
     "已断开本地服务，Codex 改回直连。": "Disconnected from Local Service; Codex switched back to Direct.",
     "已添加消息书签": "Message bookmarked",
@@ -1816,6 +1817,7 @@
     "等待会话供应商准备超时，请重试": "Timed out waiting for the session provider to get ready. Please try again.",
     "等待原生插件生成运行时": "Waiting for native plugin to generate runtime",
     "等待请求验证": "Waiting for a request",
+    "等待首个请求": "Waiting for first request",
     "简洁，不要寒暄，不要贴完整的工具输出。": "Be concise. No pleasantries, and do not paste full tool outputs.",
     "管理器面板": "Manager panels",
     "管理工具": "Manager",
@@ -2433,7 +2435,9 @@
     "默认：{0}": "Default: {0}"
   };
   const codexPlusInjectEnAppended = {
-    "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。": "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\"."
+    "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。": "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+    "跨供应商保留 v2（实验）": "Keep v2 across providers (experimental)",
+    "重启 Codex 后生效。成员显式指定 v1 或禁用时仍会收窄。换供应商可能无法恢复加密子代理历史。": "Restart Codex for this change to take effect. Explicit v1 or disabled member settings still limit this group. Switching providers may prevent recovery of encrypted subagent history."
   };
   const codexPlusInjectEnPatterns = [
     [/^复制地址 (.+)$/, "Copy address $1"],
@@ -2966,6 +2970,14 @@
     [/^替换 Key 失败：(.+)$/, "Failed to replace key: $1"],
     [/^删除 Key 失败：(.+)$/, "Failed to delete key: $1"],
     [/^测试失败：(.+)$/, "Test failed: $1"],
+    [/^验证没能进行：往返验证经 Codex 的本地服务发请求：请先为 Codex 开启本地服务模式$/, "Verification could not run. Enable local service mode for Codex first."],
+    [/^验证没能进行：找不到可用的 Codex CLI（Codex 桌面版内置的或单独安装的）$/, "Verification could not run. No Codex CLI was found in Codex Desktop or as a standalone installation."],
+    [/^验证没能进行：([\s\S]+)$/, "Verification could not run: $1"],
+    [/^验证任务异常退出：([\s\S]+)$/, "Verification exited unexpectedly: $1"],
+    [/^(.+?) 已暂停接入：网关对它的请求返回 503，API Key 保留，重新打开即可继续用。$/, "$1 is paused: the gateway answers its requests with 503. The API key is kept and works again once you turn it back on."],
+    [/^(.+?) 已开启接入，按「接入指引」在 (.+?) 里添加模型。$/, "$1 is connected. Follow the setup guide to add models in $2."],
+    [/^已更换网关 token。请到 (.+?) 里把每个自定义模型的 API Key 换成新的。$/, "Gateway token changed. Replace the API key of every custom model in $1."],
+    [/^(.+?) 由用户在应用里手动配置，Codex\+\+ 没有改动它的文件$/, "$1 is configured by hand in the app; Codex++ did not change its files"],
     [/^服务端拒绝了这次重置（HTTP (\d+)），没有扣卡，可以重新发起。$/, "The server rejected this reset (HTTP $1); no voucher was used. You can start a new one."],
     [/^使用重置卡失败：(.+)$/, "Failed to use reset voucher: $1"],
     [/^放弃重置操作失败：(.+)$/, "Failed to abandon reset operation: $1"],
