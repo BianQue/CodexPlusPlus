@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use codex_plus_core::claude_image_mcp::{handle_request, installed_at, set_installed_at};
-use codex_plus_core::paths::strip_verbatim_prefix;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -68,11 +67,6 @@ async fn call(dir: &Path, args: Value) -> Value {
     })).await.unwrap()["result"].clone()
 }
 
-// 工具按规范化后的 cwd 返回路径；Windows CI 的临时目录是 8.3 短名（RUNNER~1），断言要先规范化
-fn canonical(dir: &Path) -> PathBuf {
-    strip_verbatim_prefix(&dir.canonicalize().unwrap())
-}
-
 fn paths(result: Value) -> Vec<PathBuf> {
     assert_ne!(result["isError"], true, "{result}");
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -120,7 +114,7 @@ async fn generation_uses_claude_binding_and_saves_a_png_in_the_project() {
     assert!(paths[0].is_absolute());
     assert_eq!(
         paths[0].parent().unwrap(),
-        canonical(dir.path()).join("output/imagegen")
+        dir.path().join("output/imagegen")
     );
     assert_eq!(fs::read(&paths[0]).unwrap(), STANDARD.decode(PNG).unwrap());
     let (headers, body) = request.await.unwrap();
@@ -155,8 +149,8 @@ async fn data_urls_save_to_requested_path_without_overwriting() {
     assert_eq!(
         files,
         [
-            canonical(dir.path()).join("pictures/image.png"),
-            canonical(dir.path()).join("pictures/image-2.png")
+            dir.path().join("pictures/image.png"),
+            dir.path().join("pictures/image-2.png")
         ]
     );
     let failure = call(dir.path(), args).await;
