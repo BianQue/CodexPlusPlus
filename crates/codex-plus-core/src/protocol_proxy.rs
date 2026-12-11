@@ -17,7 +17,6 @@ use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
 mod local_compaction;
-mod responses_tool_retry;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -4575,7 +4574,6 @@ async fn open_responses_proxy_request_once(
     let mut foreign_compaction_dropped = false;
     // 上游不收推理项的明文 content、已清空后重发过（#2917）：每个请求只重发这一次，不占上面两项的预算。
     let mut reasoning_content_retried = false;
-    let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -4591,11 +4589,7 @@ async fn open_responses_proxy_request_once(
         let attempt = candidate_index;
         candidate_index += 1;
         let relay = relays[attempt].clone();
-        let tool_replay = tool_retry.begin_attempt(attempt);
-        let replaying_tool_request = tool_replay.is_some();
-        if !replaying_tool_request
-            && let Some(observation) = observation.as_deref_mut()
-        {
+        if let Some(observation) = observation.as_deref_mut() {
             *observation = AttemptAgentObservation {
                 wire: match relay.protocol {
                     RelayProtocol::Responses => EvidenceWire::Responses,
@@ -4925,16 +4919,13 @@ async fn open_responses_proxy_request_once(
         {
             upstream_context["__credential"] = json!({ "apiKey": relay.api_key.trim(), "protocol": relay.protocol });
         }
-        // 中间件可改请求体和鉴权头。工具拒收重试保留实际发出的版本，不再过一遍中间件。
-        if let Some(body) = tool_replay {
-            upstream_body = body;
-        } else if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
+        if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
         .await
         {
             return Ok(extension_rejected_response(&reason)?);
         }
         let final_model = upstream_body.get("model").and_then(Value::as_str);
-        let auto_compat = if !replaying_tool_request && auto_subagent_compat && wire_api == UpstreamWireApi::Responses
+        let auto_compat = if auto_subagent_compat && wire_api == UpstreamWireApi::Responses
             && !xai_upstream && !is_compaction_request && !relay.subagent_compat
             && let Some(scope) = forced.as_ref().and_then(|forced| forced.gateway_retry.as_ref())
             && let Some(model) = final_model
@@ -5033,8 +5024,7 @@ async fn open_responses_proxy_request_once(
                     &relay.id, &builder.build()?, &upstream_body, &user_agent,
                 ));
             }
-            if !replaying_tool_request
-                && key.as_ref().is_some_and(crate::responses_exec_transport::cached)
+            if key.as_ref().is_some_and(crate::responses_exec_transport::cached)
                 && let Ok(adapted) = crate::responses_exec::adapt_request(upstream_body.clone())
             {
                 upstream_body = adapted;
@@ -5741,7 +5731,6 @@ async fn open_responses_proxy_request_once(
         let reasoning_content_watch = foreign_reasoning_handled
             && !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
-        let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
         let mut stream_prefix = Vec::new();
         if is_stream
             && (200..300).contains(&status_code)
@@ -5758,18 +5747,6 @@ async fn open_responses_proxy_request_once(
                     first_output_at_ms,
                     terminal_failure,
                 } => {
-                    if tool_rejection_watch
-                        && let Some((code, message)) = terminal_failure.as_ref()
-                        && let Some(action) = tool_retry.prepare(
-                            &mut upstream_body,
-                            code.as_deref(),
-                            message.as_deref(),
-                        )
-                    {
-                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
-                        candidate_index = attempt;
-                        continue 'request_attempts;
-                    }
                     if let Some(first_output_at_ms) = first_output_at_ms {
                         request_trace.first_output_at_ms = Some(first_output_at_ms);
                     }
@@ -5891,13 +5868,11 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && (auto_retry.is_some()
-                || foreign_stream_watch
-                || reasoning_content_watch
-                || tool_rejection_watch)
+            && (auto_retry.is_some() || foreign_stream_watch || reasoning_content_watch)
         {
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
-            // 避免为首字白等一个宽限窗口。没开「请求避震」时只按住生命周期事件。
+            // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
+            // 只按住生命周期事件。
             let attempt_commit_policy = match auto_retry.as_ref() {
                 Some(retry) if retry.remaining > 0 => commit_policy,
                 Some(_) => commit_policy.without_retry_budget(),
@@ -5925,17 +5900,6 @@ async fn open_responses_proxy_request_once(
                     message,
                     first_output_at_ms,
                 } => {
-                    if tool_rejection_watch
-                        && let Some(action) = tool_retry.prepare(
-                            &mut upstream_body,
-                            code.as_deref(),
-                            message.as_deref(),
-                        )
-                    {
-                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
-                        candidate_index = attempt;
-                        continue 'request_attempts;
-                    }
                     // 预读还没提交给 Codex：流内拒收推理明文（#2917）就清空后对同一候选重发。
                     if reasoning_content_watch
                         && crate::foreign_reasoning::is_reasoning_content_stream_failure(
@@ -5977,7 +5941,7 @@ async fn open_responses_proxy_request_once(
                         candidate_index = attempt;
                         continue 'request_attempts;
                     }
-                    // 没开「请求避震」时，其它失败照旧原样交给 Codex
+                    // 没开「请求避震」时这里只是为 #2777 / #2917 预读，其它失败照旧原样交给 Codex
                     // （过载由 ResponsesSseTransformer 改写成 Codex 认得的 server_overloaded，交给 Codex 自己重试）。
                     let retryable = auto_retry.is_some()
                         && stream_failure_is_retryable(code.as_deref(), message.as_deref());
@@ -6119,25 +6083,6 @@ fn fill_retry_trace(
             .retry_reasons
             .push(crate::foreign_reasoning::COMPACTION_DROPPED_REASON.to_string());
     }
-}
-
-fn record_responses_tool_retry(
-    relay: &crate::settings::RelayProfile,
-    action: responses_tool_retry::ToolRetryAction,
-    request_attempt: usize,
-    retry_reasons: &mut Vec<String>,
-) {
-    let reason = action.reason();
-    retry_reasons.push(reason.to_string());
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        "protocol_proxy.responses_tool_retry",
-        json!({
-            "relayId": relay.id,
-            "relayName": relay.name,
-            "requestAttempt": request_attempt,
-            "reason": reason,
-        }),
-    );
 }
 
 /// 上游拒收了别家签发的加密内容（#2777）：按报错去掉一批加密项并记住被这家（`scope`，见
