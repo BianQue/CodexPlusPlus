@@ -1764,6 +1764,7 @@ fn openbot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 }
 
 pub const OPENBOT: AgentSpec = AgentSpec {
+    manual: None,
     id: "openbot",
     preferences: Preferences::ReadOnly,
     name: "OpenBot",
@@ -1803,6 +1804,7 @@ fn lobehub_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 }
 
 pub const LOBEHUB: AgentSpec = AgentSpec {
+    manual: None,
     id: "lobehub",
     preferences: Preferences::ReadOnly,
     name: "LobeHub",
@@ -1839,6 +1841,7 @@ fn openai_compat_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> an
 }
 
 pub const OPENAI_COMPAT: AgentSpec = AgentSpec {
+    manual: None,
     id: "openai-compat",
     preferences: Preferences::ReadOnly,
     name: "OpenAI 兼容客户端",

@@ -17260,6 +17260,7 @@ mod callless_function_output_tests {
             &mut pending_reasoning,
             &mut seen_tool_call_ids,
             &mut seen_tool_output_ids,
+            &mut AgentItemActions::default(),
         )
         .expect_err("顶层加密 agent_message 在 append_responses_item 应 fail-closed");
         assert!(

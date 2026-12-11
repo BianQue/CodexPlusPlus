@@ -346,6 +346,7 @@ pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
             hide_members: settings.hide_members,
             pick: settings.pick.clone(),
             image_input_model: String::new(),
+            cross_provider_multi_agent_v2: false,
             extra: Default::default(),
         });
     }
