@@ -39,6 +39,8 @@ fn provider(name: &str, models: &str) -> ProviderInput {
         image_compress: None,
         multi_agent: None,
         subagent_compat: None,
+        zstd_request_compression: None,
+        compaction_model: None,
     }
 }
 
