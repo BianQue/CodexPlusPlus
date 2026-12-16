@@ -170,7 +170,7 @@ Version: ${VERSION}
 Section: misc
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: BigPizzaV3 <1727732@qq.com>
+Maintainer: BigPizzaV3 <237402563+BigPizzaV3@users.noreply.github.com>
 Installed-Size: ${installed_size}
 Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0, libssl3t64 (>= 3.0.0), libz3-4, libatspi2.0-0t64, libasound2t64
 Recommends: codex

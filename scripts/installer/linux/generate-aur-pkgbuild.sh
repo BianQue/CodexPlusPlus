@@ -39,7 +39,7 @@ post_upgrade() {
 EOF
 
 cat > "$OUT_DIR/PKGBUILD" <<EOF
-# Maintainer: BigPizzaV3 <1727732@qq.com>
+# Maintainer: BigPizzaV3 <237402563+BigPizzaV3@users.noreply.github.com>
 pkgname=codex-plus-plus-bin
 epoch=${EPOCH}
 pkgver=${PKGVER}

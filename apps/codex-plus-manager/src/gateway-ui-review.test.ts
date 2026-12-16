@@ -26,7 +26,7 @@ function payload(): GatewayPayload {
     port: 57321,
     helperRunning: true,
     pool: [
-      { id: "chatgpt-1", name: "ChatGPT Pro · 2649340134@qq.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-5.5"], keyCount: 1, enabled: true, source: "login:chatgpt", account: "chatgpt" },
+      { id: "chatgpt-1", name: "ChatGPT Pro · 1000000001@example.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-5.5"], keyCount: 1, enabled: true, source: "login:chatgpt", account: "chatgpt" },
       { id: "copilot-1", name: "Copilot · BigPizzaV3", baseUrl: "", protocol: "chatCompletions", official: true, models: ["claude-sonnet-5", "GPT-5.5"], keyCount: 1, enabled: true, source: "login:copilot", account: "copilot" },
     ],
     groups: [],
@@ -118,19 +118,19 @@ test("官方明确受限时即使未返回窗口也不显示绿色套餐名", ()
 test("裸模型名的显示、模型组成员标签里的账号名打码", () => {
   const data = payload();
   // 两家都有的 gpt-5.5：裸名是「多家自动切换」，列出按顺序尝试的几家（都打码）；带前缀的固定一家。
-  assert.deepEqual(modelDisplay(data, "gpt-5.5"), { title: "GPT-5.5", sub: "ChatGPT Pro · 26****34@qq.com → Copilot · Bi****V3", group: false, auto: true });
-  assert.equal(memberLabel(data, "gpt-5.5"), "GPT-5.5 · ChatGPT Pro · 26****34@qq.com → Copilot · Bi****V3");
+  assert.deepEqual(modelDisplay(data, "gpt-5.5"), { title: "GPT-5.5", sub: "ChatGPT Pro · 10****01@example.com → Copilot · Bi****V3", group: false, auto: true });
+  assert.equal(memberLabel(data, "gpt-5.5"), "GPT-5.5 · ChatGPT Pro · 10****01@example.com → Copilot · Bi****V3");
   assert.equal(memberLabel(data, "claude-sonnet-5"), "Copilot · Bi****V3 · Claude-Sonnet-5");
   assert.equal(memberLabel(data, "copilot-1/claude-sonnet-5"), "Copilot · Bi****V3 · Claude-Sonnet-5");
   // 调度表里的供应商名也打码；大小写不同的同名模型算一行。
   const rows = modelDispatch(data);
   assert.equal(rows[0].model, "gpt-5.5");
-  assert.deepEqual(rows[0].providers.map((provider) => provider.name), ["ChatGPT Pro · 26****34@qq.com", "Copilot · Bi****V3"]);
+  assert.deepEqual(rows[0].providers.map((provider) => provider.name), ["ChatGPT Pro · 10****01@example.com", "Copilot · Bi****V3"]);
   assert.deepEqual(agentModels(data), ["gpt-5.5", "claude-sonnet-5"]);
 });
 
 test("后端提示文字里的账号打码：「」里的名字和裸邮箱，已打码的不再打一次", () => {
-  assert.equal(maskAccountText("已添加「ChatGPT Pro · 2649340134@qq.com」，3 个模型。"), "已添加「ChatGPT Pro · 26****34@qq.com」，3 个模型。");
+  assert.equal(maskAccountText("已添加「ChatGPT Pro · 1000000001@example.com」，3 个模型。"), "已添加「ChatGPT Pro · 10****01@example.com」，3 个模型。");
   assert.equal(maskAccountText("已更新「Copilot · BigPizzaV3」的登录。"), "已更新「Copilot · Bi****V3」的登录。");
   assert.equal(maskAccountText("登录失败：me@example.com 没有订阅"), "登录失败：m***@example.com 没有订阅");
   assert.equal(maskAccountText("已添加「DeepSeek」。"), "已添加「DeepSeek」。");

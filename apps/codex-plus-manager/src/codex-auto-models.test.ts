@@ -9,7 +9,7 @@ function payload(): GatewayPayload {
     port: 1,
     helperRunning: true,
     pool: [
-      { id: "chatgpt", name: "ChatGPT Pro · 2649340134@qq.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-6.1-sol", "gpt-6.1-terra"], keyCount: 1, enabled: true },
+      { id: "chatgpt", name: "ChatGPT Pro · 1000000001@example.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-6.1-sol", "gpt-6.1-terra"], keyCount: 1, enabled: true },
       { id: "jojo", name: "jojocodemax", baseUrl: "https://jojo.test/v1", protocol: "responses", official: false, models: ["gpt-6.1-sol", "gpt-image-2"], keyCount: 1, enabled: true },
     ],
     groups: [],
@@ -29,7 +29,7 @@ test("模型选择器：多家都有的模型在每家名下固定发给那一�
   assert.deepEqual(byKey["provider:jojo"], ["jojo/gpt-6.1-sol", "gpt-image-2"]);
   assert.deepEqual(byKey.auto, ["gpt-6.1-sol"]);
   const auto = sections.find((section) => section.key === "auto")!;
-  assert.equal(auto.items[0].sub, "ChatGPT Pro · 26****34@qq.com → jojocodemax", "列出按顺序尝试的几家，账号打码");
+  assert.equal(auto.items[0].sub, "ChatGPT Pro · 10****01@example.com → jojocodemax", "列出按顺序尝试的几家，账号打码");
   for (const model of ["chatgpt/gpt-6.1-sol", "jojo/gpt-6.1-sol", "gpt-6.1-sol"]) assert.equal(modelRoutable(payload(), model), true, model);
 });
 

@@ -37,7 +37,7 @@ test("源码里不用正则后行断言：旧 WebKit 解析不了，构建也降
 });
 
 test("邮箱打码改写成不带后行断言后行为不变：已打码的尾巴不再打一次，行首和句中的邮箱都能识别", () => {
-  assert.equal(maskAccountName("ChatGPT Pro · 2649340134@qq.com"), "ChatGPT Pro · 26****34@qq.com");
+  assert.equal(maskAccountName("ChatGPT Pro · 1000000001@example.com"), "ChatGPT Pro · 10****01@example.com");
   assert.equal(maskAccountText("me@example.com 和 you@example.org"), "m***@example.com 和 y***@example.org");
   // 邮箱前面的那个字符被捕获后要原样放回，不能吃掉。
   const masked = maskAccountText("（备用 ab.cd@x.io）");

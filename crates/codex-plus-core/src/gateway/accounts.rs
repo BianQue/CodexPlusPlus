@@ -2217,8 +2217,8 @@ mod tests {
     #[test]
     fn masks_account_names_like_the_manager() {
         assert_eq!(
-            mask_account_name("ChatGPT Pro · 2649340134@qq.com"),
-            "ChatGPT Pro · 26****34@qq.com"
+            mask_account_name("ChatGPT Pro · 1000000001@example.com"),
+            "ChatGPT Pro · 10****01@example.com"
         );
         assert_eq!(
             mask_account_name("ChatGPT Plus · ab@x.io"),
