@@ -1200,6 +1200,7 @@ function RelayProfileEditor({
     profile.stripResponsesOutputEncryptedContent === true,
     profile.imageCompress === true,
     profile.subagentCompat === true,
+    profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,
   ].filter(Boolean).length;

@@ -2185,6 +2185,15 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 60px; min-width: 48px; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] {
+        width: 96px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        appearance: textfield;
+      }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"]::-webkit-inner-spin-button { appearance: none; }
+      .codex-plus-settings .codex-plus-usage-unit { width: 52px; padding-inline: 6px; }
+      .codex-plus-settings .codex-plus-usage-unit:disabled { opacity: .55; cursor: default; }
       .codex-plus-settings .codex-plus-daily-project-controls .codex-plus-daily-project-path { width: 220px; min-width: 140px; text-align: left; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }
@@ -3166,15 +3175,21 @@
         transition: background-color .14s ease, border-color .14s ease, color .14s ease;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
+        flex: 0 1 auto;
         width: auto;
         min-width: 0;
         height: 24px;
         padding: 0 9px;
         gap: 4px;
-        font-size: 11.5px;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 550;
-        line-height: 1;
+        line-height: 16px;
         white-space: nowrap;
+      }
+      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
         width: 13px;
@@ -3455,7 +3470,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -3479,6 +3494,7 @@
     turnRewind: "codexAppTurnRewind",
     pasteFix: "codexAppPasteFix",
     promptArgs: "codexAppPromptArgs",
+    slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
@@ -3540,6 +3556,7 @@
         sideChatSave: false,
         pasteFix: false,
         promptArgs: false,
+        slashSkillsBar: false,
         offlineAutoReview: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,

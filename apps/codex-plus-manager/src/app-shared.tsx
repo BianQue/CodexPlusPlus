@@ -9,6 +9,7 @@ import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./wh
 import { defaultDictationSettings, normalizeDictationSettings } from "./dictation-settings";
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
+import { normalizeUpstreamHeaderTimeoutSecs } from "./upstream-header-timeout";
 import { t, tf } from "@/i18n";
 import { allGroups, globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 import { getGatewayState } from "./gateway-store";
@@ -61,6 +62,8 @@ export const enhancementPlatform = enhancementPlatformFromUserAgent(navigator.us
 export const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.url).href;
 
 export const defaultSettings: BackendSettings = {
+  sessionSourceRules: [],
+  sessionRetentionPolicies: [],
   ...defaultWhaleBalanceSettings(),
   codexAppPath: "",
   codexAppAutoTakeover: false,
@@ -77,6 +80,8 @@ export const defaultSettings: BackendSettings = {
   updateAutoCheck: true,
   updateAutoDownload: true,
   updateSkippedVersion: "",
+  updateChannel: "",
+  updateDownloadMirror: "",
   ccsDbPath: "",
   providerSyncSavedProviders: [],
   providerSyncManualProviders: [],
@@ -96,6 +101,7 @@ export const defaultSettings: BackendSettings = {
   codexAppProxyRequestStatus: true,
   codexAppPasteFix: false,
   codexAppPromptArgs: true,
+  codexAppSlashSkillsBar: true,
   codexAppForceChineseLocale: false,
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
@@ -810,6 +816,8 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
   return syncLegacyRelayFields({
     ...defaultSettings,
     ...settings,
+    sessionSourceRules: settings.sessionSourceRules ?? [],
+    sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
@@ -833,11 +841,8 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
     protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
-    // 未设置（null / 缺失）表示用后端默认 120；设置了就按后端同样的 120~3600 区间收口。
-    upstreamStreamHeaderTimeoutSecs:
-      typeof settings.upstreamStreamHeaderTimeoutSecs === "number"
-        ? clampNumber(settings.upstreamStreamHeaderTimeoutSecs, 120, 3600)
-        : null,
+    // 未设置（null / 缺失）沿用后端默认（流式 120 / 非流式 600）；0 表示关闭超时；正数按 120~86400 夹取。
+    upstreamStreamHeaderTimeoutSecs: normalizeUpstreamHeaderTimeoutSecs(settings.upstreamStreamHeaderTimeoutSecs),
     codexAppDreamSkinPaused: settings.codexAppDreamSkinPaused === true,
     codexAppDreamSkinThemeConfig: normalizeDreamSkinTheme(settings.codexAppDreamSkinThemeConfig),
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),

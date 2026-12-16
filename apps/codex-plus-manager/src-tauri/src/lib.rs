@@ -23,7 +23,9 @@ mod multi_agent_evidence_commands;
 mod multi_agent_roundtrip_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
+mod remote_control_worker;
 mod runtime_health;
+mod session_retention;
 mod skill_backup_usage;
 mod tray_panel;
 mod shutdown_watchdog;
@@ -389,6 +391,7 @@ pub fn run() {
             // WSL 网卡查询与监听绑定不拖慢窗口出现。
             gateway_commands::start_from_saved_state_in_background();
             gateway_commands::start_model_watch();
+            session_retention::start_scheduler();
             // 自动接管官方 App（默认关闭）：设置里开着才起守护线程。
             auto_takeover::start_supervisor();
             // Claude 自动接管（默认关闭，只在完整功能模式下动作）：同上，开着才起守护线程。
@@ -490,6 +493,7 @@ pub fn run() {
             computer_use_commands::computer_use_preview_stop,
             commands::native_browser_status,
             commands::save_settings,
+            commands::save_imported_settings,
             commands::set_manager_agent_focus,
             commands::list_tools,
             commands::test_vlm,
@@ -558,6 +562,7 @@ pub fn run() {
             gateway_commands::save_gateway_provider_models,
             gateway_commands::refresh_gateway_quota,
             gateway_commands::load_gateway_quota_history,
+            gateway_commands::load_gateway_quota_value,
             gateway_commands::sync_gateway_provider_prices,
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
@@ -630,6 +635,12 @@ pub fn run() {
             commands::dismiss_pending_provider_import,
             commands::list_local_sessions,
             commands::list_project_sessions,
+            commands::list_source_group_sessions,
+            commands::save_session_source_rules,
+            commands::save_session_retention_policy,
+            commands::get_session_retention_status,
+            commands::inspect_session_retention_undo,
+            commands::undo_session_retention,
             commands::delete_local_session,
             commands::delete_local_sessions,
             commands::undo_delete_local_sessions,
@@ -794,6 +805,7 @@ pub fn run() {
                             );
                         },
                     );
+                    session_retention::begin_shutdown();
                 }
                 // 入口状态已采样；首次退出必须先启用兜底，再交给后台写盘。
                 record_shutdown_entry("app.exit_requested", detail);
@@ -802,6 +814,7 @@ pub fn run() {
                     claude_auto_takeover::stop_supervisor();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        session_retention::wait_for_mutations();
                         // 退出前先等待自有 CLI 任务清理，避免进程退出后遗留执行器。
                         tauri::async_runtime::block_on(
                             codex_plus_core::agent_collaboration::executor::shutdown_owned_tasks(),

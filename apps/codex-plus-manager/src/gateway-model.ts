@@ -119,6 +119,10 @@ export type GatewayPoolEntry = {
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
   imageCompress?: boolean;
   subagentCompat?: boolean;
+  /** 上游 Zstd 请求体压缩（#3578）：发往上游前以 Zstd 无损压缩 JSON 请求体。旧版后端没有。 */
+  zstdRequestCompression?: boolean;
+  /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。旧版后端没有。 */
+  compactionModel?: string;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。旧版后端没有。 */
@@ -1663,6 +1667,10 @@ export type ProviderDraft = {
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
   imageCompress?: boolean;
   subagentCompat?: boolean;
+  /** 上游 Zstd 请求体压缩（#3578）。 */
+  zstdRequestCompression?: boolean;
+  /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。 */
+  compactionModel?: string;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
@@ -1671,7 +1679,7 @@ export type ProviderDraft = {
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, subagentCompat: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, subagentCompat: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1706,8 +1714,10 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
     imageCompress: entry.imageCompress === true,
     subagentCompat: entry.subagentCompat === true,
+    zstdRequestCompression: entry.zstdRequestCompression === true,
     disableToolSearch: entry.disableToolSearch === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
+    compactionModel: entry.compactionModel?.trim() ?? "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
@@ -1730,8 +1740,10 @@ export function providerInput(draft: ProviderDraft) {
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
     imageCompress: draft.imageCompress === true,
     subagentCompat: draft.subagentCompat === true,
+    zstdRequestCompression: draft.zstdRequestCompression === true,
     disableToolSearch: draft.disableToolSearch === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+    compactionModel: draft.compactionModel?.trim() ?? "",
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }

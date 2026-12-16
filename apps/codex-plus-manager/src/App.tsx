@@ -39,7 +39,7 @@ import type { ExtensionHost } from "./extension-host-model";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
 import { McpPage } from "./ManagementPages";
 import { ProjectSessionPage } from "./ProjectSessionPage";
-import type { LocalSessionFilter } from "./management-model";
+import { sameLocalSessionFilter, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type SessionSourceRule } from "./management-model";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
 import { shouldBackfillRelayProfileBeforeSwitch } from "./relay-live-files";
 import {
@@ -106,6 +106,9 @@ import type {
   SessionIndexRepairReport,
   SettingsPayload,
   SettingsResult,
+  SaveSessionSourceRulesResult,
+  SaveSessionRetentionPolicyResult,
+  SessionRetentionPolicyInput,
   Status,
   TaskProgress,
   Theme,
@@ -665,6 +668,10 @@ export function App() {
 
   const call = <T,>(command: string, args?: Record<string, unknown>) => {
     const snapshot = args?.settings as BackendSettings | undefined;
+    // 导入时保留预览版本，禁止冲突后用最新版本自动重试旧规则。
+    if (command === "save_settings" && snapshot?.importPreviewRevision) {
+      return invoke<T>("save_imported_settings", { settings: snapshot, expectedRevision: snapshot.importPreviewRevision });
+    }
     return invoke<T>(command, command === "save_settings"
       ? { ...args, expectedRevision: snapshot?.revision || "" }
       : args).then(async (result) => {
@@ -1068,22 +1075,71 @@ export function App() {
 
   /** 会话页的搜索词和归档筛选；导航、删除后的刷新沿用最近一次的条件。 */
   const localSessionFilter = useRef<LocalSessionFilter>({ query: "", archived: false });
+  const localSessionRequest = useRef(0);
+  const updateLocalSessionFilter = (filter: LocalSessionFilter) => {
+    if (!sameLocalSessionFilter(localSessionFilter.current, filter)) localSessionRequest.current += 1;
+    localSessionFilter.current = filter;
+  };
   const refreshLocalSessions = async (silent = false, offset = 0, filter?: LocalSessionFilter): Promise<LocalSessionsResult | null> => {
-    if (filter) localSessionFilter.current = filter;
-    const { query, archived } = localSessionFilter.current;
+    if (filter) updateLocalSessionFilter(filter);
+    const requestedFilter = localSessionFilter.current;
+    const { query, archived, sourceGroupKey = null } = requestedFilter;
+    const sequence = ++localSessionRequest.current;
     const result = await run(() =>
       call<LocalSessionsResult>("list_local_sessions", {
-        request: { offset, limit: 50, query, archived },
+        request: { offset, limit: 50, query, archived, sourceGroupKey },
       }),
     );
     if (result) {
-      // 期间又换了筛选条件：这次结果已经过时，交给后发的请求。
-      if (localSessionFilter.current.query !== query || localSessionFilter.current.archived !== archived) return result;
-      if (!result.sessions.length && result.offset > 0) {
+      if (sequence !== localSessionRequest.current || !sameLocalSessionFilter(requestedFilter, localSessionFilter.current)) return null;
+      if (isSuccessStatus(result.status) && !result.sessions.length && result.offset > 0) {
         return refreshLocalSessions(silent, Math.max(0, result.offset - result.limit));
       }
       setLocalSessions(result);
       if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("会话管理"), result, { silentSuccess: true });
+    }
+    return result;
+  };
+
+  const listSourceGroupSessions = (request: ListSourceGroupSessionsRequest) =>
+    run(() => call<LocalSessionsResult>("list_source_group_sessions", { request }));
+
+  const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
+    const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
+    if (result && isSuccessStatus(result.status)) {
+      localSessionRequest.current += 1;
+      setLocalSessions(null);
+      const disabled = new Set(result.disabledPolicyGroupKeys ?? []);
+      const applySavedRules = (current: BackendSettings): BackendSettings => {
+        const saved = { ...current, sessionSourceRules: result.rules, revision: result.settingsRevision };
+        if (disabled.size) {
+          saved.sessionRetentionPolicies = (current.sessionRetentionPolicies ?? []).flatMap((policy) => {
+            if (!disabled.has(policy.groupKey)) return [policy];
+            // 后端会移除不再有匹配规则的策略，而不只是关闭它。
+            const [kind, field, value] = JSON.parse(policy.groupKey);
+            if (kind === "rule" && !result.rules.some((rule) => rule.field === field && rule.value === value)) return [];
+            const { approvedRulesDigest: _approval, ...retained } = policy;
+            return [{ ...retained, enabled: false }];
+          });
+        }
+        return saved;
+      };
+      setSettings((current) => current && { ...current, settings: applySavedRules(current.settings) });
+      setSettingsForm(applySavedRules);
+      showResultNotice(t("会话来源分组规则"), disabled.size ? {
+        ...result,
+        message: t("规则匹配条件已更改，受影响的自动清理策略已自动停用。请确认新的匹配范围后再手动启用。"),
+      } : result);
+    }
+    return result;
+  };
+
+  const saveSessionRetentionPolicy = async (policy: SessionRetentionPolicyInput, expectedRevision: string) => {
+    const result = await call<SaveSessionRetentionPolicyResult>("save_session_retention_policy", { request: { policy, expectedRevision } });
+    if (result.status === "ok" && result.settingsRevision && result.policies?.some((saved) => saved.groupKey === policy.groupKey)) {
+      const savedFields = { sessionRetentionPolicies: result.policies, revision: result.settingsRevision };
+      setSettings((current) => current && { ...current, settings: { ...current.settings, ...savedFields } });
+      setSettingsForm((current) => ({ ...current, ...savedFields }));
     }
     return result;
   };
@@ -1111,8 +1167,10 @@ export function App() {
     showNotice(t("撤销删除"), result.message, result.status === "undone" ? "ok" : "failed");
     await refreshLocalSessions(true, localSessions?.offset ?? 0);
   };
-  const undoDeleteAction = (token: string | null | undefined): NoticeAction | undefined =>
-    token ? { label: t("撤销"), run: () => void undoDeleteLocalSessions(token) } : undefined;
+  const undoDeleteAction = (token: string | null | undefined): NoticeAction | undefined => {
+    const normalized = token?.trim();
+    return normalized ? { label: t("撤销"), run: () => void undoDeleteLocalSessions(normalized) } : undefined;
+  };
 
   const refreshPendingDreamSkinCommunity = async () => {
     const result = await run(() => call<PendingDreamSkinCommunityResult>("load_pending_dream_skin_community"));
@@ -1229,8 +1287,9 @@ export function App() {
     const result = await run(() => requestDeleteLocalSession(session));
     const deleted = !!result && sessionDeleteSucceeded(result.status);
     if (result) {
-      showNotice(t("会话删除"), result.message, deleted ? "ok" : "failed", deleted ? undoDeleteAction(result.undo_token) : undefined);
-      await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("会话删除"), error ? `${result.message}\n${error}` : result.message, deleted && !error ? "ok" : "failed", undoDeleteAction(result.undo_token));
     }
     return deleted;
   };
@@ -1255,8 +1314,11 @@ export function App() {
     const result = await run(() => call<DeleteLocalSessionsResult>("delete_local_sessions", {
       request: { sessions: uniqueSessions.map((session) => ({ sessionId: session.id, title: session.title, dbPath: session.dbPath })) },
     }));
-    if (result) showNotice(t("批量删除会话"), result.message, result.status, result.succeeded ? undoDeleteAction(result.undoToken) : undefined);
-    await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    if (result) {
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("批量删除会话"), error ? `${result.message}\n${error}` : result.message, error ? "failed" : result.status, undoDeleteAction(result.undoToken));
+    }
     return true;
   };
 
@@ -1844,6 +1906,9 @@ export function App() {
           body: selected.releaseSummary ?? "",
           asset_name: selected.assetName,
           asset_url: selected.assetUrl,
+          asset_sha256: selected.assetSha256 ?? null,
+          checksums_url: selected.checksumsUrl ?? null,
+          prerelease: selected.prerelease === true,
         }
       : null;
 
@@ -2133,7 +2198,7 @@ export function App() {
         return;
       }
       setSettings(settings ?? result);
-      setSettingsForm(normalizeSettings(result.settings));
+      setSettingsForm({ ...normalizeSettings(result.settings), importPreviewRevision: result.settings.revision });
       showNotice(t("导入 Codex++ 配置"), result.message, "ok");
     } catch (error) {
       showNotice(t("导入 Codex++ 配置"), stringifyError(error), "failed");
@@ -4019,11 +4084,19 @@ export function App() {
           {route === "sessions" && sessionTab === "codex" ? (
             <ProjectSessionPage
               sessions={localSessions}
+              initialFilter={localSessionFilter.current}
               onRefresh={(offset, filter) => actions.refreshLocalSessions(false, offset ?? 0, filter)}
+              onFilterChange={updateLocalSessionFilter}
               onDelete={actions.deleteLocalSession}
               onDeleteMany={actions.deleteLocalSessions}
               onArchiveMany={actions.archiveLocalSessions}
               onListProjectSessions={actions.listProjectSessions}
+              onListSourceGroupSessions={listSourceGroupSessions}
+              sourceRules={settingsForm.sessionSourceRules ?? []}
+              retentionPolicies={settingsForm.sessionRetentionPolicies ?? []}
+              settingsRevision={settingsForm.revision}
+              onSaveSourceRules={saveSessionSourceRules}
+              onSaveRetentionPolicy={saveSessionRetentionPolicy}
               onPickFolder={async (title) => {
                 try {
                   const selected = await open({ directory: true, multiple: false, title });

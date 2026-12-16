@@ -1,8 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use anyhow::{Context, ensure};
+use rusqlite::{Connection, OpenFlags};
+
+use crate::session_retention_guard::{metadata_is_link, validate_local_directory};
 
 /// 读取已打开 SQLite 文件的稳定身份。
 /// 采集期间源文件可能被替换或轮转，路径和创建时间不足以区分，优先使用系统文件身份。
@@ -64,6 +68,126 @@ pub fn codex_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
     codex_session_db_paths_in_home(&sqlite_home)
 }
 
+/// 全量探测还包括用户副本和其他配置目录，只允许修改当前会话目录中的原生库。
+pub fn retention_writable_db_paths(home: &Path) -> anyhow::Result<[PathBuf; 3]> {
+    let root = fs::canonicalize(resolve_sqlite_home_home_or_default(home))?;
+    Ok([
+        legacy_state_db_path(&root),
+        root.join("sqlite/state_5.sqlite"),
+        root.join("sqlite/codex-dev.db"),
+    ])
+}
+
+/// 保留原有 UI 发现逻辑；自动维护使用此完整、失败即退出的只读探测。
+pub fn checked_session_db_paths_from_home(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    validate_local_directory(home)?;
+    let mut homes = vec![home.to_path_buf()];
+    if let Some(path) = std::env::var_os("CODEX_SQLITE_HOME") {
+        let path = path.to_str().context("invalid CODEX_SQLITE_HOME")?.trim();
+        if !path.is_empty() {
+            homes.push(PathBuf::from(path));
+        }
+    }
+    let config = home.join("config.toml");
+    if let Some(metadata) = checked_metadata(&config)? {
+        ensure!(metadata.is_file(), "Codex config.toml must be a regular file");
+        let config = fs::read_to_string(config)?;
+        let config = config
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| anyhow::anyhow!("cannot parse Codex config.toml for SQLite discovery"))?;
+        if let Some(item) = config.get("sqlite_home") {
+            homes.push(PathBuf::from(item.as_str().context("invalid sqlite_home")?));
+        }
+    }
+
+    let mut directories = std::collections::BTreeMap::new();
+    for home in homes {
+        validate_local_directory(&home)?;
+        let sqlite = home.join("sqlite");
+        if checked_metadata(&sqlite)?.is_some() {
+            validate_local_directory(&sqlite)?;
+            directories.entry(fs::canonicalize(&sqlite)?).or_insert(sqlite);
+        }
+        directories.entry(fs::canonicalize(&home)?).or_insert(home);
+    }
+
+    let mut paths = Vec::new();
+    let mut identities = std::collections::HashSet::new();
+    for directory in directories.into_values() {
+        for entry in fs::read_dir(&directory)
+            .with_context(|| format!("cannot enumerate SQLite directory {}", directory.display()))?
+        {
+            let path = entry?.path();
+            if !path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|extension| {
+                    ["db", "sqlite", "sqlite3"]
+                        .iter()
+                        .any(|expected| extension.eq_ignore_ascii_case(expected))
+                })
+            {
+                continue;
+            }
+            let metadata = checked_metadata(&path)?.context("SQLite candidate disappeared")?;
+            ensure!(
+                metadata.is_file() && metadata.len() > 0,
+                "invalid SQLite candidate: {}",
+                path.display()
+            );
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut name = path.file_name().expect("candidate file name").to_os_string();
+                name.push(suffix);
+                if let Some(metadata) = checked_metadata(&path.with_file_name(name))? {
+                    ensure!(metadata.is_file(), "invalid SQLite sidecar for {}", path.display());
+                }
+            }
+            let file = fs::File::open(&path)?;
+            ensure!(
+                identities.insert(opened_file_identity(&file)?),
+                "ambiguous SQLite aliases: {}",
+                path.display()
+            );
+            let has_session_table = || -> rusqlite::Result<bool> {
+                let db = Connection::open_with_flags(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                db.busy_timeout(std::time::Duration::ZERO)?;
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
+                     AND name IN ('threads', 'automation_runs', 'inbox_items'))",
+                    [],
+                    |row| row.get(0),
+                )
+            };
+            if has_session_table()
+                .with_context(|| format!("cannot probe SQLite schema {}", path.display()))?
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn checked_metadata(path: &Path) -> anyhow::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                !metadata_is_link(&metadata),
+                "linked SQLite path: {}",
+                path.display()
+            );
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
 pub(crate) fn codex_session_db_paths_in_home(home: &Path) -> Vec<PathBuf> {
     let mut paths = codex_sqlite_dir_session_dbs(home);
     let legacy = legacy_state_db_path(home);
@@ -118,6 +242,44 @@ fn legacy_state_db_path(home: &Path) -> PathBuf {
     home.join("state_5.sqlite")
 }
 
+/// 全选时不能把未能探测的数据库当成空库，否则会错误报告整组读取成功。
+pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use anyhow::Context;
+    let home = resolve_sqlite_home_home_or_default(home);
+    let mut paths = Vec::new();
+    match fs::read_dir(home.join("sqlite")) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if !is_sqlite_candidate(&path) || !path.metadata()?.is_file() {
+                    continue;
+                }
+                let has_sessions = Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                         AND name IN ('threads', 'automation_runs', 'inbox_items'))",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .with_context(|| format!("无法检查会话数据库 {}", path.display()))?;
+                if has_sessions {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    sort_sqlite_candidates(&mut paths);
+    paths.push(legacy_state_db_path(&home));
+    Ok(paths)
+}
+
 fn codex_sqlite_dir_session_dbs(home: &Path) -> Vec<PathBuf> {
     codex_sqlite_dir_dbs_with_tables(home, &["threads", "automation_runs", "inbox_items"])
 }
@@ -153,6 +315,11 @@ fn codex_sqlite_dir_dbs_with_tables(home: &Path, tables: &[&str]) -> Vec<PathBuf
         .filter(|path| is_sqlite_candidate(path))
         .filter(|path| has_any_table(path, tables))
         .collect::<Vec<_>>();
+    sort_sqlite_candidates(&mut candidates);
+    candidates
+}
+
+fn sort_sqlite_candidates(candidates: &mut [PathBuf]) {
     candidates.sort_by_key(|path| {
         (
             path.file_name()
@@ -161,7 +328,6 @@ fn codex_sqlite_dir_dbs_with_tables(home: &Path, tables: &[&str]) -> Vec<PathBuf
             path.file_name().map(|name| name.to_os_string()),
         )
     });
-    candidates
 }
 
 fn is_sqlite_candidate(path: &Path) -> bool {

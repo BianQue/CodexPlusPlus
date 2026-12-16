@@ -5,7 +5,7 @@ import type { BlockedInstall, CuratedPackage } from "./CuratedPackages";
 import type { ExtensionConfigField } from "./extension-config-form";
 import type { UsageCost } from "./gateway-model";
 import type { ExtensionHost } from "./extension-host-model";
-import type { LocalSessionFilter, SessionProjectCount } from "./management-model";
+import type { LocalSessionFilter, ManagedSession, SessionProjectCount, SessionSourceGroupSummary, SessionSourceRule } from "./management-model";
 import type { WhaleBalanceSettings } from "./whale-settings";
 import type { DictationSettings } from "./dictation-settings";
 import type { RelayModelRoute } from "./model-routes";
@@ -68,6 +68,9 @@ export type MultiLaunchInstancesResult = CommandResult<{
 /** 顶层的 `codexAppWhaleBalance*` 是大肥鱼（Agent 桌宠类型之一）的余额配置。 */
 export type BackendSettings = WhaleBalanceSettings & {
   revision?: string;
+  sessionSourceRules?: SessionSourceRule[];
+  sessionRetentionPolicies?: SessionRetentionPolicy[];
+  importPreviewRevision?: string;
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
   codexAppPath: string;
@@ -103,6 +106,10 @@ export type BackendSettings = WhaleBalanceSettings & {
   updateAutoDownload?: boolean;
   /** 更新提示里「跳过此版本」记下的版本（#1272）。 */
   updateSkippedVersion?: string;
+  /** 更新通道（#3461）：空串 / stable 只接收正式稳定版；beta 接收预发布尝鲜版。 */
+  updateChannel?: string;
+  /** 可选的安装包下载源前缀或 {url} 模板（#3567）；校验和始终对照 GitHub 官方 SHA256SUMS.txt。 */
+  updateDownloadMirror?: string;
   ccsDbPath: string;
   providerSyncSavedProviders: string[];
   providerSyncManualProviders: string[];
@@ -123,6 +130,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppProxyRequestStatus: boolean;
   codexAppPasteFix: boolean;
   codexAppPromptArgs: boolean;
+  codexAppSlashSkillsBar: boolean;
   codexAppForceChineseLocale: boolean;
   codexAppThreadIdBadge: boolean;
   codexAppConversationView: boolean;
@@ -162,7 +170,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   protocolProxyMapUnlistedModels: boolean;
   /** 本地协议代理单次请求体上限（MiB，32~512，默认 128）。与 Rust `helper_max_request_body_mib` 对应。 */
   helperMaxRequestBodyMib: number;
-  /** 流式请求等上游响应头的上限（秒，120~3600；null 表示用默认 120）。与 Rust `upstream_stream_header_timeout_secs` 对应。 */
+  /** 模型请求等上游响应头的上限（秒）：null 沿用内置默认（流式 120s / 非流式与压缩 600s）；0 关闭响应头超时；正数按 120~86400 夹取。覆盖流式与非流式模型请求，仍保留 5s 建连兜底。与 Rust `upstream_stream_header_timeout_secs` 对应。 */
   upstreamStreamHeaderTimeoutSecs: number | null;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;
@@ -294,6 +302,8 @@ export type RelayProfile = {
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
   imageCompress?: boolean;
   subagentCompat?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */
@@ -546,16 +556,7 @@ export type RelayFilesResult = CommandResult<{
   authContents: string;
 }>;
 
-export type LocalSession = {
-  id: string;
-  title: string;
-  cwd: string;
-  modelProvider: string;
-  archived: boolean;
-  updatedAtMs: number | null;
-  rolloutPath: string;
-  dbPath: string;
-};
+export type LocalSession = ManagedSession;
 
 export type LocalSessionsResult = CommandResult<{
   dbPath: string;
@@ -571,6 +572,67 @@ export type LocalSessionsResult = CommandResult<{
   /** 这一页对应的搜索词和归档筛选。 */
   query: string;
   archived: boolean | null;
+  sourceGroups: SessionSourceGroupSummary[];
+  sourceGroupKey: string | null;
+  sourceRulesRevision: string;
+}>;
+
+export type SaveSessionSourceRulesResult = CommandResult<{
+  rules: SessionSourceRule[];
+  sourceRulesRevision: string;
+  settingsRevision: string;
+  disabledPolicyGroupKeys: string[];
+}>;
+
+export type SessionRetentionPolicyInput = {
+  groupKey: string;
+  enabled: boolean;
+  olderThanDays: number | null;
+  keepLatestCount: number | null;
+  includeArchived: boolean;
+};
+
+export type SessionRetentionPolicy = SessionRetentionPolicyInput & {
+  approvedRulesDigest?: string;
+};
+
+export type SaveSessionRetentionPolicyResult = CommandResult<{
+  policies: SessionRetentionPolicy[];
+  settingsRevision: string;
+}>;
+
+type SweepSummary = {
+  status: "completed" | "deferred" | "partial" | "failed" | "disabled";
+  deferredReason?: string | null;
+  finishedAtMs: number;
+  deleted: number;
+  skipped: Record<string, number>;
+  failed: number;
+};
+
+type RetentionRecord = {
+  operationId: string;
+  threadId: string;
+  status: "pending" | "deleted" | "partial" | "restored";
+};
+
+export type SessionRetentionStatusResult = CommandResult<{
+  running: boolean;
+  stateError?: string | null;
+  lastSweep?: SweepSummary | null;
+  records: RetentionRecord[];
+  protectedCount: number;
+  deferredReason?: string | null;
+}>;
+
+type UndoStatus = "available" | "missing" | "corrupt" | "conflict" | "partial" | "alreadyRestored" | "unverified";
+
+export type SessionRetentionUndoResult = CommandResult<{
+  operationId: string;
+  threadId: string;
+  undoStatus: UndoStatus;
+  parts: { token: string; dbPath?: string | null; status: UndoStatus; reason?: string | null }[];
+  canUndo: boolean;
 }>;
 
 export type McpImportPreviewResult = CommandResult<{
@@ -831,6 +893,10 @@ export type UpdateResult = CommandResult<{
   releaseSummary?: string;
   assetName?: string | null;
   assetUrl?: string | null;
+  assetSha256?: string | null;
+  checksumsUrl?: string | null;
+  prerelease?: boolean;
+  channel?: string;
   updateAvailable?: boolean;
   /** 安装包已经在后台下好（「有可用更新时自动下载」），点「安装」直接安装。 */
   downloaded?: boolean;

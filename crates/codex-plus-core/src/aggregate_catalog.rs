@@ -1111,8 +1111,9 @@ pub fn catalog_summary(
     }))
 }
 
-/// 官方池成员补的 GPT-6.2 Fast 档位，只解析一次。内置资产解析失败只可能是改坏了 JSON，
-/// 按空表处理（不补档位），`gpt62_fast_tiers_reach_the_gateway_catalog` 会兜住。
+/// 官方池成员补的 GPT-6.2/6.3 Fast 档位，只解析一次。内置资产解析失败只可能是改坏了 JSON，
+/// 按空表处理（不补档位），`gpt62_fast_tiers_reach_the_gateway_catalog` 与
+/// `gpt63_astra_fast_tiers_reach_the_gateway_catalog` 会兜住。
 fn official_fast_defaults() -> &'static Map<String, Value> {
     static DEFAULTS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
@@ -1169,7 +1170,7 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
             let Some(defaults) = fast_defaults.get(&slug) else {
                 continue;
             };
-            if crate::model_suffix::requires_bundled_metadata_catalog(&slug) {
+            if crate::model_suffix::builtin_model_has_service_tiers(&slug) {
                 continue;
             }
             let fields = metadata.entry(slug).or_insert_with(|| json!({}));

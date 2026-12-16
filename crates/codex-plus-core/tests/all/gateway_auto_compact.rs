@@ -77,6 +77,8 @@ fn deepseek_input() -> ProviderInput {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         subagent_compat: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,

@@ -650,8 +650,10 @@ export function RelayScreen({
         stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
         imageCompress: draft.imageCompress,
         subagentCompat: draft.subagentCompat,
+        zstdRequestCompression: draft.zstdRequestCompression,
         disableToolSearch: draft.disableToolSearch,
         multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+        compactionModel: draft.compactionModel?.trim() || "",
       },
       { allowGenerateFiles: true },
     );

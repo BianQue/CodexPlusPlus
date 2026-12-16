@@ -3,12 +3,12 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 887
+      "lines": 889
     },
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3002
+      "lines": 3008
     },
     {
       "name": "01-registry.js",
@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4446
+      "lines": 4463
     },
     {
       "name": "20-menu.js",
@@ -58,7 +58,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3770
+      "lines": 3849
     },
     {
       "name": "41-extension-detail.js",
@@ -73,7 +73,7 @@
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3850
+      "lines": 3864
     },
     {
       "name": "43-provider-page.js",
@@ -93,7 +93,7 @@
     {
       "name": "45-weixin-connect-page.js",
       "description": "左侧图标栏「微信连接」页：在 Codex 里扫码登录、启停微信连接、改常用设置（经 /weixin-connect 走管理器登记的宿主路由，与管理器微信页共用命令）",
-      "lines": 705
+      "lines": 713
     },
     {
       "name": "46-service-settings.js",
@@ -113,7 +113,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2108
+      "lines": 2166
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -123,12 +123,12 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2105
+      "lines": 2114
     },
     {
       "name": "71-model-picker-groups.js",
       "description": "原生模型选择器供应商图标与折叠列表双视图、有效默认身份展示",
-      "lines": 2951
+      "lines": 2954
     },
     {
       "name": "80-session-share.js",
@@ -188,7 +188,7 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1195
+      "lines": 1217
     },
     {
       "name": "92-extension-host.js",
@@ -253,7 +253,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 451
+      "lines": 466
     },
     {
       "name": "96-paste-fix.js",
@@ -268,7 +268,7 @@
     {
       "name": "96-composer-helpers.js",
       "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
-      "lines": 231
+      "lines": 322
     },
     {
       "name": "96-dsh-client.js",

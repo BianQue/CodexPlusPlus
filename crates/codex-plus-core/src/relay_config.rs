@@ -2098,6 +2098,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         || profile.strips_responses_output_encrypted_content()
         || profile.compresses_large_images()
         || profile.subagent_compat
+        || profile.compresses_zstd_request_body()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -6805,6 +6806,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
         || profile.strips_responses_output_encrypted_content()
         || profile.compresses_large_images()
         || profile.subagent_compat
+        || profile.compresses_zstd_request_body()
         || has_managed_proxy_config
     {
         if !profile.upstream_base_url.trim().is_empty() {
@@ -7191,6 +7193,7 @@ fn complete_relay_profile_config_with_proxy_port(
         || profile.strips_responses_output_encrypted_content()
         || profile.compresses_large_images()
         || profile.subagent_compat
+        || profile.compresses_zstd_request_body()
     {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
