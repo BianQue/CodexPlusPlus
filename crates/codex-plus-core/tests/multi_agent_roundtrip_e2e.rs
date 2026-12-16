@@ -485,16 +485,34 @@ async fn probe_header_routes_requests(
     target: &Upstream,
     decoy: &Upstream,
 ) {
+    let log_ids = || {
+        codex_plus_core::request_log::read_request_logs(100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    };
+    let before_control = log_ids();
     // 对照：不带探针头，按 Codex 的绑定发给 decoy。
     let (status, text) = post_responses(port, &[], &agent_message_body()).await;
     assert_eq!(status, 200, "{text}");
     assert_eq!(decoy.take().len(), 1, "不带探针头时走绑定的默认模型");
     assert!(target.take().is_empty());
 
+    // 客户端读完响应时，网关可能还没有写完对照请求的日志。
+    let live_log_ids = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ids = log_ids();
+            if ids != before_control {
+                break ids;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("对照请求应在发送探针前写入请求日志");
+    assert_eq!(live_log_ids.len(), before_control.len() + 1);
     let live_activity = codex_plus_core::gateway::activity::snapshot();
-    let log_ids = || codex_plus_core::request_log::read_request_logs(100).unwrap()
-        .into_iter().map(|entry| entry.id).collect::<Vec<_>>();
-    let live_log_ids = log_ids();
     // 原生：钉到 target-on。它的设置里开着「子代理兼容」，探针按原生模式强制关掉，agent_message 原样透传。
     let native = probe("target-on", ProbeMode::Native);
     let _native_registration = register_probe(&native, Duration::from_secs(15)).unwrap();
