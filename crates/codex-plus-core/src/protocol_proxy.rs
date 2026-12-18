@@ -16357,7 +16357,7 @@ pub(crate) mod response_compatibility_tests {
 
     #[test]
     fn normalize_chat_messages_adds_content_to_assistant_tool_calls() {
-        let mut messages = vec![
+        let messages = vec![
             json!({
                 "role": "assistant",
                 "tool_calls": [{ "id": "call", "type": "function", "function": { "name": "web_search" } }]
@@ -16365,10 +16365,11 @@ pub(crate) mod response_compatibility_tests {
             json!({ "role": "assistant", "content": Value::Null }),
             json!({ "role": "assistant", "content": "existing" }),
         ];
+        let mut messages: Vec<ChatRequestMessage> = messages.into_iter().map(Into::into).collect();
         normalize_chat_messages(&mut messages);
-        assert_eq!(messages[0]["content"], "");
-        assert_eq!(messages[1]["content"], "");
-        assert_eq!(messages[2]["content"], "existing");
+        assert_eq!(messages[0].body["content"], "");
+        assert_eq!(messages[1].body["content"], "");
+        assert_eq!(messages[2].body["content"], "existing");
     }
 
     #[test]
