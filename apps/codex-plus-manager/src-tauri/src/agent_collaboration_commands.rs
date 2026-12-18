@@ -15,6 +15,14 @@ pub async fn agent_collaboration_request(
     action: String,
     payload: Option<Value>,
 ) -> Result<Value, String> {
+    if action == "discuss" {
+        let turn = serde_json::from_value(payload.unwrap_or(Value::Null))
+            .map_err(|_| "讨论参数格式无效".to_string())?;
+        return codex_plus_core::agent_collaboration::discussion::speak(turn)
+            .await
+            .map(Value::String)
+            .map_err(|error| error.to_string());
+    }
     let store = Store::default();
     if action == "mcp_config" {
         return mcp_configuration(
@@ -57,6 +65,23 @@ pub async fn agent_collaboration_request(
                     let request: TaskRequest =
                         serde_json::from_value(payload).context("任务参数格式无效")?;
                     Some(store.submit(request)?.id)
+                }
+                "approve" => {
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .context("缺少任务 ID")?;
+                    Some(store.approve(id)?.id)
+                }
+                "reject" => {
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .context("缺少任务 ID")?;
+                    store.reject(id)?;
+                    None
                 }
                 "cancel" => {
                     let id = payload
@@ -209,7 +234,7 @@ pub(crate) fn disconnect_codex(
 }
 
 /// 两段提交：先写 Codex++ 托管上下文，再写 Codex live 配置；live 失败时只回滚本次写入的上下文。
-fn commit_managed_change(
+pub(crate) fn commit_managed_change(
     spec: &codex_plus_core::managed_mcp::ManagedMcp,
     settings_store: &SettingsStore,
     verb: &str,

@@ -39,7 +39,13 @@ pub enum CompactionKind {
 /// 能改发到压缩模型的压缩请求是哪一种；不是压缩请求、或是第一版不支持的形态（旧版
 /// `/responses/compact` 端点）时为 None。
 pub fn compaction_kind(request: &Value, request_path: &str) -> Option<CompactionKind> {
-    if crate::protocol_proxy::is_responses_compact_proxy_path(request_path) {
+    // 记忆请求已按阶段固定目标，历史输入里的压缩触发项不能让它再次改派。
+    if request
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+        || crate::protocol_proxy::is_responses_compact_proxy_path(request_path)
+    {
         return None;
     }
     if crate::protocol_proxy::request_has_compaction_trigger(request) {
@@ -268,7 +274,7 @@ pub async fn open(
     let (model, reason) = match decision {
         Decision::NotApplicable => {
             return Ok((
-                pipeline::open(settings, main_plan, request).await?,
+                Box::pin(pipeline::open(settings, main_plan, request)).await?,
                 Vec::new(),
             ));
         }
@@ -286,7 +292,7 @@ pub async fn open(
                 client: request.client,
                 queue_timeout: request.queue_timeout,
             };
-            let detail = match pipeline::open(settings, &route.plan, attempt).await {
+            let detail = match Box::pin(pipeline::open(settings, &route.plan, attempt)).await {
                 Ok(outcome) if outcome.upstream.is_success() => {
                     log(agent, &route.model, None, None);
                     return Ok((
@@ -314,7 +320,7 @@ pub async fn open(
     if reason != Fallback::Failed {
         log(agent, &model, Some(reason), None);
     }
-    let outcome = pipeline::open(settings, main_plan, request).await?;
+    let outcome = Box::pin(pipeline::open(settings, main_plan, request)).await?;
     Ok((outcome, vec![fallback_reason(reason, &model)]))
 }
 

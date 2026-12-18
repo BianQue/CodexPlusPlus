@@ -20,6 +20,10 @@ export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; su
 
 export type DefaultModelSelection = { providerId: string; upstreamModel: string; providerSource: string; providerRemoved?: boolean };
 
+export type MemoryTarget =
+  | ({ kind: "provider"; reselect?: boolean } & DefaultModelSelection)
+  | { kind: "group" | "auto" };
+
 export type AgentBinding = {
   enabled: boolean;
   model: string;
@@ -35,6 +39,12 @@ export type AgentBinding = {
   compactionModel?: string;
   /** 改发到压缩模型时用的推理强度；空或没有是沿用原请求。 */
   compactionReasoningEffort?: string;
+  /** 记忆提取模型（#3718，Codex 用）：写入 `[memories].extract_model = "cpx-memory/extract"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryExtractModel?: string;
+  memoryExtractTarget?: MemoryTarget;
+  /** 记忆整合模型（#3718，Codex 用）：写入 `[memories].consolidation_model = "cpx-memory/consolidation"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryConsolidationModel?: string;
+  memoryConsolidationTarget?: MemoryTarget;
   contextWindow?: number | null;
   claudeEnableEffort: boolean;
   /** 这个 Agent 不用的池内供应商（「挑选」里取消勾选的）。 */
@@ -71,11 +81,29 @@ export type GatewaySettings = {
   hideOwnModels?: string[];
   /** 子智能体按 Codex 实际请求的模型发送，不继承父回合身份（默认关）。 */
   subagentModelFollowRequest?: boolean;
+  /** 按子请求的模型发送时，优先沿用明确的父供应商（默认关）。 */
+  subagentPreferParentProvider?: boolean;
   /** 敏感数据脱敏与还原配置（#3181）。 */
   redaction?: {
     enabled?: boolean;
     builtinPatterns?: boolean;
     rules?: Array<{ id: string; name: string; pattern: string; isRegex?: boolean; enabled?: boolean }>;
+  };
+  /** 多智能体 Coordinator/Worker/Reviewer 角色模型组，默认关闭。 */
+  multiAgentRouting?: {
+    enabled: boolean;
+    routeCodexCliTasks: boolean;
+    coordinatorGroup: string;
+    workerGroup: string;
+    reviewerGroup: string;
+  };
+  /** 请求报文抓包与重放开关（默认关闭）。 */
+  bodyCapture?: boolean;
+  /** 动态路由（规则路由与可选意图分类）。 */
+  dynamicRouting?: {
+    enabled?: boolean;
+    rules?: unknown[];
+    intent?: unknown;
   };
 };
 
@@ -157,6 +185,7 @@ export type GatewayPoolEntry = {
   /** new-api 访问令牌（打码，#2793）：只用来查账户余额；没配置为空。令牌原文不出后端。 */
   newapiAccess?: NewApiAccessView | null;
   /** 自定义请求头（#3075）：敏感头只有打码后的 `masked`；订阅账号等不开放编辑的为空。旧版后端没有。 */
+  responsesFiles?: boolean;
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
@@ -566,6 +595,10 @@ export type BindingDraft = {
   titleModel: string;
   compactionModel: string;
   compactionReasoningEffort: string;
+  memoryExtractModel: string;
+  memoryExtractTarget?: MemoryTarget;
+  memoryConsolidationModel: string;
+  memoryConsolidationTarget?: MemoryTarget;
   contextWindow: string;
   claudeEnableEffort: boolean;
   poolExclude: string[];
@@ -599,6 +632,10 @@ export function draftFromBinding(binding: AgentBinding | undefined): BindingDraf
     titleModel: source.titleModel ?? "",
     compactionModel: source.compactionModel ?? "",
     compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+    memoryExtractModel: source.memoryExtractModel ?? "",
+    memoryExtractTarget: source.memoryExtractTarget,
+    memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+    memoryConsolidationTarget: source.memoryConsolidationTarget,
     contextWindow: source.contextWindow ? String(source.contextWindow) : "",
     claudeEnableEffort: source.claudeEnableEffort,
     poolExclude: [...(source.poolExclude ?? [])],
@@ -738,6 +775,10 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
     titleModel: draft.titleModel.trim(),
     compactionModel: draft.compactionModel.trim(),
     compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+    memoryExtractModel: draft.memoryExtractModel.trim(),
+    memoryExtractTarget: draft.memoryExtractTarget,
+    memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+    memoryConsolidationTarget: draft.memoryConsolidationTarget,
     contextWindow: window && Number.isFinite(window) ? window : null,
     claudeEnableEffort: draft.claudeEnableEffort,
     poolExclude: [...draft.poolExclude],
@@ -861,6 +902,30 @@ export function modelRoutable(payload: GatewayPayload | null, model: string, exc
   if (disabledGroup(payload, model)) return false;
   const lower = model.trim().toLowerCase();
   return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+}
+
+/** 从实际点选的条目记录身份，不能用当前池里的模型名反推供应商。 */
+export function memoryTargetFromPicker(item: PickerItem, previous?: MemoryTarget): MemoryTarget {
+  if (item.defaultModelSelection) {
+    const reselect = previous?.kind === "provider" && previous.providerRemoved;
+    return { kind: "provider", ...item.defaultModelSelection, ...(reselect ? { reselect: true } : {}) };
+  }
+  return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+}
+
+/** 与记忆请求的严格路由一致，失效的固定目标即使短名被复用也不能恢复。 */
+export function strictTargetAvailable(payload: GatewayPayload | null, model: string, exclude: string[], target?: MemoryTarget): boolean {
+  const slug = modelSlugFromRowName(model.trim());
+  if (!slug || !payload) return true;
+  if (target?.kind === "provider") {
+    const upstream = modelSlugFromRowName(target.upstreamModel);
+    return !target.providerRemoved && slug === `${target.providerId}/${upstream}` &&
+      servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+  }
+  if (target?.kind === "group") {
+    return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+  }
+  return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
 }
 
 /** 表单校验：返回错误文案（中文原文，界面再翻译），没问题返回 null。 */
@@ -1816,15 +1881,13 @@ export type UsageSummary = {
   costs: UsageCost[];
 };
 export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
-export type UsageRange = "today" | "7d" | "30d" | "all";
+export type UsageRange = "today" | "yesterday" | "7d" | "30d" | "all";
 
-/** 统计范围从哪一刻开始（本地时间当天零点往前推）；「全部」没有起点。 */
-export function usageRangeStart(range: UsageRange, now: Date = new Date()): number | undefined {
-  const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-  if (!days) return undefined;
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  start.setDate(start.getDate() - (days - 1));
-  return start.getTime();
+/** 本地日历范围，含起点、不含终点。昨天可能有 23 或 25 小时。 */
+export function usageRangeBounds(range: UsageRange, now: Date = new Date()) {
+  const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+  const midnight = (offset: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+  return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
 }
 
 /** 请求页的供应商筛选：`unknown` 为真表示「未知」（没有供应商归属的请求），和 null（全部供应商）是两种状态。 */

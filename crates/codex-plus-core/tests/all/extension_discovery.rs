@@ -8,7 +8,7 @@ use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SHA_V1: &str = "1111111111111111111111111111111111111111";
@@ -284,6 +284,33 @@ fn extract_rejects_unsafe_or_mismatched_packages() {
 }
 
 #[tokio::test]
+async fn remote_readme_is_bounded_unauthenticated_and_pinned_when_requested() {
+    use codex_plus_core::extension_discovery::repository_readme;
+    let server = MockServer::start().await;
+    let mut endpoints = endpoints(&server);
+    endpoints.token = Some("unused-test-token".into());
+    Mock::given(method("GET"))
+        .and(path("/repos/alice/notes/readme"))
+        .and(header("accept", "application/vnd.github.raw+json"))
+        .and(query_param("ref", SHA_V1))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(600 * 1024)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let readme = repository_readme(&endpoints, "alice/notes", Some(SHA_V1)).await.unwrap();
+    assert_eq!(readme["truncated"], true);
+    assert_eq!(readme["markdown"].as_str().unwrap().len(), 512 * 1024);
+    assert_eq!(readme["baseUrl"], format!("{}/alice/notes/{SHA_V1}/", endpoints.raw));
+    let empty = repository_readme(&endpoints, "alice/missing", None).await.unwrap();
+    assert_eq!(empty["markdown"], "");
+    assert!(repository_readme(&endpoints, "alice/../notes", None).await.is_err());
+    assert!(repository_readme(&endpoints, "alice/notes", Some("main")).await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| !request.headers.contains_key("authorization")));
+}
+
+#[tokio::test]
 async fn listing_is_cached_and_falls_back_when_github_fails() {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;
@@ -370,7 +397,7 @@ async fn installs_release_asset_pinned_to_tag_commit() {
     Mock::given(method("GET"))
         .and(path("/assets/word-count.zip"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(asset))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let store = CommunityStore::new(root.path());
@@ -409,6 +436,36 @@ async fn installs_release_asset_pinned_to_tag_commit() {
     let listed = store.list(&endpoints, &manager, false).await;
     assert_eq!(listed["entries"][0]["installed"]["version"], "1.0.0");
     assert_eq!(listed["entries"][0]["installed"]["sha"], SHA_V1);
+    let inventory = manager.inventory().unwrap();
+    let package = &inventory["scripts"][0]["package"];
+    assert_eq!(package["repo"], "alice/codexpp-word-count");
+    assert_eq!(package["channel"], "community");
+
+    let file = manager.user_dir().join("word-count/codexpp.json");
+    release_manifest["version"] = json!("1.5.0");
+    std::fs::write(&file, release_manifest.to_string()).unwrap();
+    let modified = store.list(&endpoints, &manager, false).await;
+    assert_eq!(modified["entries"][0]["installed"]["version"], "1.5.0");
+    assert_eq!(modified["entries"][0]["installed"]["channel"], "local");
+    let prepared = store.prepare(&endpoints, &manager, "alice/codexpp-word-count").await.unwrap();
+    assert_eq!(prepared["conflict"]["source"], "local");
+    assert!(store.install(&manager, prepared["token"].as_str().unwrap(), false, false).is_err());
+
+    release_manifest["repository"] = json!("https://github.com/bob/fork.git");
+    std::fs::write(&file, release_manifest.to_string()).unwrap();
+    let listing = store.list(&endpoints, &manager, false).await;
+    assert!(listing["entries"][0]["installed"].is_null(), "同 id 不同仓库不能操作本地副本");
+    let market = codex_plus_core::script_market::parse_market_manifest(json!({"packages": [
+        {"id": "word-count", "repo": "alice/codexpp-word-count", "sha": SHA_V1},
+        {"id": "word-count", "repo": "Bob/Fork", "sha": SHA_HEAD}
+    ]})).unwrap();
+    let (packages, _) = codex_plus_core::script_market::market_packages_payload(&manager, &market);
+    assert_eq!(packages[0]["installed"], false);
+    assert_eq!(packages[1]["localSource"], true);
+    assert_eq!(packages[1]["installedVersion"], "1.5.0");
+    assert_eq!(packages[1]["updateAvailable"], false);
+    manager.delete_user_script_with_trash("user:word-count", &root.path().join("trash")).unwrap();
+    assert!(!store.load_state().installs.contains_key("word-count"));
 }
 
 #[tokio::test]
@@ -563,6 +620,45 @@ async fn live_install_from_real_github() {
 
 
 #[tokio::test]
+async fn reinstall_rechecks_same_version_files_after_confirmation_preview() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/codeload/alice/notes/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes", &manifest("notes", "1.0.0"))))
+        .mount(&server).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let pinned = PinnedPackage {
+        repo: "alice/notes".into(), id: "notes".into(), tag: None, sha: SHA_V1.into(), channel: "curated".into(),
+    };
+    let prepare = || store.prepare_pinned(&endpoints, &manager, &pinned);
+    let first = prepare().await.unwrap();
+    store.install(&manager, first["token"].as_str().unwrap(), false, false).unwrap();
+    let second = prepare().await.unwrap();
+    assert!(second["conflict"].is_null());
+    let file = manager.user_dir().join("notes/main.js");
+    let original = std::fs::read(&file).unwrap();
+    let edited = vec![b' '; original.len()];
+    std::fs::write(&file, &edited).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+    let records = || codex_plus_core::extension_discovery::installed_records(&store, &manager);
+    assert_eq!(records()["notes"].channel, "local");
+    assert_eq!(store.load_state().installs["notes"].channel, "curated");
+    assert!(store.install(&manager, second["token"].as_str().unwrap(), true, false).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    std::fs::write(&file, original).unwrap();
+    assert!(prepare().await.unwrap()["conflict"].is_null());
+    assert_eq!(records()["notes"].channel, "curated");
+    let state_path = root.path().join("extension_community.json");
+    let mut state = store.load_state();
+    state.installs.get_mut("notes").unwrap().package_digest = None;
+    std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+}
+
+#[tokio::test]
 async fn curated_packages_install_pinned_and_lock_out_community_replacements() {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;
@@ -639,6 +735,38 @@ async fn community_listing_honours_blocked_and_curated_repos_and_flags_impostors
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &blocked).await).is_empty());
     let curated = CuratedFilter { curated_repos: vec!["alice/codexpp-word-count".into()], ..CuratedFilter::default() };
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &curated).await).is_empty());
+}
+
+#[tokio::test]
+async fn recent_publication_overlays_stale_market_entries_only_for_the_same_repo() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_listing(&server, 2).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let first = store.list(&endpoints, &manager, false).await;
+    let at = first["fetchedAt"].as_u64().unwrap();
+    let publish = |repo: &str, version: &str, time: u64| {
+        std::fs::write(root.path().join("extension_publish.json"), json!({
+            "word-count": {"repo":repo, "version":version, "publishedAt":time, "name":"New",
+                "preview":"", "screenshots":["https://raw.githubusercontent.com/alice/codexpp-word-count/v1.2.0/demo.png"]}
+        }).to_string()).unwrap();
+    };
+    let repo = "Alice/codexpp-word-count";
+    for (source, version, time) in [("bob/fork", "2.0.0", at), (repo, "1.0.0", at), (repo, "2.0.0", at - 601)] {
+        publish(source, version, time);
+        assert_eq!(store.list(&endpoints, &manager, false).await["entries"], first["entries"]);
+    }
+    publish(repo, "1.2.0", at);
+    for force in [false, true] {
+        let list = store.list(&endpoints, &manager, force).await;
+        let item = &list["entries"][0];
+        assert_eq!(item["version"], "1.2.0");
+        assert_eq!(item["name"], "New");
+        assert_eq!(item["preview"], item["screenshots"][0]);
+        assert!(item["installed"].is_null());
+    }
 }
 
 #[test]
@@ -725,6 +853,7 @@ fn remix_local_clones_independent_draft_with_prompt() {
     let store = CommunityStore::new(dir.path());
     let result = store.remix_local(&mgr, "demo-pet", Some("把桌宠换成我家橘猫")).unwrap();
     assert_eq!(result["id"], "demo-pet-remix");
+    assert_eq!(result["sourceRepo"], "alice/codexpp-demo-pet");
     assert_eq!(result["name"], "干饭桌宠（二创）");
     assert!(result["prompt"].as_str().unwrap().contains("codexpp_extension_read(id: \"demo-pet-remix\", select: true)"));
     assert!(result["prompt"].as_str().unwrap().contains("把桌宠换成我家橘猫"));
@@ -733,5 +862,6 @@ fn remix_local_clones_independent_draft_with_prompt() {
     assert_eq!(cloned_manifest["id"], "demo-pet-remix");
     assert_eq!(cloned_manifest["version"], "0.1.0");
     assert!(cloned_manifest.get("repository").is_none());
+    assert_eq!(cloned_manifest["remixedFrom"]["repo"], "alice/codexpp-demo-pet");
     assert!(mgr.user_dir().join("demo-pet-remix/assets/pet.png").is_file());
 }

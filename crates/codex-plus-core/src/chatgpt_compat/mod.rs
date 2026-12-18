@@ -195,6 +195,14 @@ pub enum ReplySource {
 
 /// 决定一个请求怎么应答。
 pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
+    reply_for_with_store(method, path, account_settings::store)
+}
+
+fn reply_for_with_store(
+    method: &str,
+    path: &str,
+    store: impl FnOnce() -> account_settings::AccountSettingsStore,
+) -> (ReplySource, Reply) {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.ends_with("/oauth/token") {
         return (ReplySource::Token, token_reply());
@@ -209,7 +217,7 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
             },
         );
     }
-    // 强调色跟着账号走：改的时候存下来、原样回写（见 [`account_settings`]）。
+    // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
         let settings_user = recordings()
             .get(&format!("GET {SETTINGS_USER_PATH}"))
@@ -218,7 +226,7 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
         let (status, body) = account_settings::account_user_setting_reply(
             path,
             settings_user,
-            &account_settings::store(),
+            &store(),
         );
         return (
             ReplySource::Synthetic,
@@ -233,6 +241,14 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
         .get(&format!("{method} {path_only}"))
         .map(|recording| (path_only, recording))
         .or_else(|| {
+            // 新版定时任务表用 POST 分页，和旧版 GET 共用列表结构。页面直接
+            // flatMap(page => page.items)，返回 {} 会产生 [undefined]（#3769）。
+            // 只复用查询响应，不能将保存、删除或本机存储登记误当成列表。
+            if method == "POST" && path_only == "/backend-api/automations/query" {
+                return recordings()
+                    .get("GET /backend-api/automations")
+                    .map(|recording| ("/backend-api/automations", recording));
+            }
             // Codex / ChatGPT 26.1201 新增 `/backend-api/accounts/check/v4-promotion-eligibility`
             // 等版本路径并读取 `.accounts[accountId]`（#3618）：未单独录制时复用账号检查录制体。
             const ACCOUNTS_CHECK_CANONICAL: &str = "/backend-api/accounts/check/v4-2023-04-27";
@@ -249,8 +265,8 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
     if let Some((canonical_path, recording)) = matched_recording {
         let mut body = personalize(canonical_path, recording.body);
         if canonical_path == SETTINGS_USER_PATH {
-            // 录制里的强调色是录制那个账号的（black），换成本机记的，没改过是 default。
-            body = account_settings::with_saved_theme(&body, &account_settings::store().chat_theme());
+            // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
+            body = account_settings::with_saved_settings(&body, &store());
         }
         return (
             ReplySource::Recorded,
@@ -1080,6 +1096,31 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_tasks_query_matches_recorded_list_without_intercepting_writes() {
+        let (source, list) = reply_for("GET", "/backend-api/automations?filter=local&limit=100");
+        assert_eq!(source, ReplySource::Recorded);
+        let expected = json!({"items": [], "cursor": null});
+        assert_eq!(serde_json::from_str::<Value>(&list.body).unwrap(), expected);
+        for path in ["/backend-api/automations/query", "/backend-api/automations/query?scope=all"] {
+            let (_, page) = reply_for("POST", path);
+            assert_eq!(page.status, 200);
+            assert_eq!(serde_json::from_str::<Value>(&page.body).unwrap(), expected, "{path}");
+        }
+        for path in [
+            "/backend-api/automations/save",
+            "/backend-api/automations/remove",
+            "/backend-api/automations/set_status",
+            "/backend-api/automations/local_storage_enrollment",
+            "/backend-api/other/automations/query",
+        ] {
+            let (_, reply) = reply_for("POST", path);
+            assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap(), json!({}), "{path}");
+        }
+        let (_, suggested) = reply_for("GET", "/backend-api/suggested_automations");
+        assert!(serde_json::from_str::<Value>(&suggested.body).unwrap().is_array());
+    }
+
+    #[test]
     fn unknown_get_list_returns_empty_items() {
         let (source, reply) = reply_for("GET", "/backend-api/somewhere/items?x=1");
         assert_eq!(source, ReplySource::Synthetic);
@@ -1208,6 +1249,18 @@ mod tests {
             .await
             .unwrap();
         assert!(token["access_token"].as_str().unwrap().contains('.'));
+        let page: Value = client
+            .post(format!("{base}/backend-api/automations/query"))
+            .json(&json!({"scope": "all", "status": "all", "cursor": null}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page, json!({"items": [], "cursor": null}));
         let missing = client.get(format!("{base}/.well-known/openid-configuration")).send().await.unwrap();
         assert_eq!(missing.status().as_u16(), 404);
         // 1.3MB 的 statsig 录制要完整读回来。
@@ -1495,5 +1548,46 @@ mod tests {
             "accounts/check 变体路径必须返回 accounts 对象（#3618）"
         );
         set_profile(Profile::default());
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_reasoning_effort_visibility_to_settings_user() {
+        // 只给这次路由传入临时存储，避免影响并行测试读取的进程状态目录。
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let (patch_source, patch_reply) = reply_for_with_store(
+            "PATCH",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Atrue%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Atrue%2C%22persistent%22%3Atrue%7D",
+            &store,
+        );
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            })
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            }),
+            "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
+        );
     }
 }

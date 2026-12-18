@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -24,8 +25,8 @@ use crate::gateway::key_pool;
 use crate::gateway::restore::{self as stash, ChangedKey, FileStash, KeyPath};
 use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
-    AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
-    GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, ProviderPrice,
+    AgentBinding, AutoGroupSettings, DefaultModelSelection, GROUP_MODEL_PREFIX, GatewayGroup,
+    GatewayProvider, GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, MemoryTarget, ProviderPrice,
     ProviderPriceArchive, new_client_token,
 };
 use crate::settings::{
@@ -268,6 +269,23 @@ fn agent_gateway_model_list(
         {
             models.push(alias);
         }
+        // 全局聚合记忆提取 / 整合托管模型（#3718）：标成隐藏条目写进目录，沿用目标模型窗口与能力。
+        for (configured, slug) in [
+            (
+                &binding.memory_extract_model,
+                crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+            ),
+            (
+                &binding.memory_consolidation_model,
+                crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+            ),
+        ] {
+            if !configured.trim().is_empty()
+                && !models.iter().any(|model| model.eq_ignore_ascii_case(slug))
+            {
+                models.push(slug.to_string());
+            }
+        }
         models
     } else {
         route::binding_exposed_models(gateway, binding)
@@ -279,18 +297,24 @@ fn agent_gateway_model_list(
         // Codex 模型用本机官方缓存的窗口（#3161：内置兼容资料是给中转的，会把 500000 压成 272000）；
         // 再没有就不带，交给 Agent 自带的模型资料。
         .map(|model| {
-            let declared_window = std::iter::once(&binding.model)
-                .chain([
-                    &binding.claude_roles.opus,
-                    &binding.claude_roles.sonnet,
-                    &binding.claude_roles.haiku,
-                    &binding.claude_roles.subagent,
-                ])
-                .chain(binding.extra_models.iter())
-                .find_map(|raw| {
-                    let (slug, window) = crate::model_suffix::parse_model_suffix(raw);
-                    window.filter(|_| slug.eq_ignore_ascii_case(model))
-                });
+            let (lookup_model, target_suffix_window) = route::codex_memory_target_model(binding, model)
+                .filter(|target| !target.is_empty())
+                .map(crate::model_suffix::parse_model_suffix)
+                .unwrap_or_else(|| (model.clone(), None));
+            let declared_window = target_suffix_window.or_else(|| {
+                std::iter::once(&binding.model)
+                    .chain([
+                        &binding.claude_roles.opus,
+                        &binding.claude_roles.sonnet,
+                        &binding.claude_roles.haiku,
+                        &binding.claude_roles.subagent,
+                    ])
+                    .chain(binding.extra_models.iter())
+                    .find_map(|raw| {
+                        let (slug, window) = crate::model_suffix::parse_model_suffix(raw);
+                        window.filter(|_| slug.eq_ignore_ascii_case(&lookup_model))
+                    })
+            });
             match route::model_entry_window(gateway, binding, model)
                 .or(declared_window)
                 .or(binding.context_window)
@@ -487,6 +511,7 @@ pub fn codex_gateway_profile_on(
             crate::gateway::images::targets(gateway, &ToolId::Codex, None).is_ok(),
         )?;
     }
+    profile.config_contents = with_gateway_memory_models(&profile.config_contents, binding)?;
     Ok(profile)
 }
 
@@ -574,6 +599,41 @@ fn with_local_api_identity(contents: &str, image_generation: bool) -> anyhow::Re
     Ok(doc.to_string())
 }
 
+/// 在 Codex 托管供应商配置里写入全局聚合记忆模型的 `[memories]` 托管 slug（#3718）。
+/// 仅对已单独配置的阶段写入 `cpx-memory/extract` / `cpx-memory/consolidation`，未配置的阶段不写，
+/// 由 `relay_config` 保留用户手写配置并仅清理失效的托管 slug。
+fn with_gateway_memory_models(contents: &str, binding: &AgentBinding) -> anyhow::Result<String> {
+    let manage_extract = !binding.memory_extract_model.trim().is_empty();
+    let manage_consolidation = !binding.memory_consolidation_model.trim().is_empty();
+    if !manage_extract && !manage_consolidation {
+        return Ok(contents.to_string());
+    }
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .context("托管供应商配置不是合法 TOML")?;
+    if doc.get("memories").and_then(toml_edit::Item::as_table_like).is_none() {
+        doc["memories"] = toml_edit::table();
+    }
+    if let Some(memories) = doc
+        .get_mut("memories")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        if manage_extract {
+            memories.insert(
+                "extract_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+            );
+        }
+        if manage_consolidation {
+            memories.insert(
+                "consolidation_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL),
+            );
+        }
+    }
+    Ok(doc.to_string())
+}
+
 /// 「模型名后带供应商」关掉时用的看不见的标记：各家那份追加 N 个零宽空格（N 是这家在池里的位置），
 /// 自动那份追加一个零宽非连接符。看起来和模型名一样，分组脚本按原文比对时又互不相同。
 const PROVIDER_MARK: &str = "\u{200B}";
@@ -607,6 +667,31 @@ fn codex_model_metadata(
         std::collections::HashSet::new();
     let mut metadata = Map::new();
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
+        if crate::aggregate_catalog::is_aggregate_memory_model(&model) {
+            // 全局聚合记忆托管模型（#3718）：沿用目标模型的能力元数据，标记为隐藏，不进 Codex 选择器。
+            let members = route::codex_memory_target_members(gateway, binding, &model);
+            let mut fields = members
+                .first()
+                .and_then(|(relay, upstream)| {
+                    let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
+                    member_catalog_entry(gateway, &mut member_catalogs, &relays, index, upstream)
+                })
+                .map(|entry| catalog_ui_fields(&entry))
+                .unwrap_or_default();
+            if members
+                .iter()
+                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
+            {
+                fields.insert("supports_search_tool".into(), json!(false));
+            }
+            fields.insert("display_name".into(), json!(model.clone()));
+            fields.insert("visibility".into(), json!("hide"));
+            fields.insert("codex_plus_group_id".into(), Value::Null);
+            fields.remove("codex_plus_group");
+            fields.remove("codex_plus_favorite");
+            metadata.insert(model, Value::Object(fields));
+            continue;
+        }
         if let Some(id) = model
             .get(..GROUP_MODEL_PREFIX.len())
             .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))
@@ -801,6 +886,24 @@ fn codex_model_metadata(
             continue;
         };
         let mut fields = catalog_ui_fields(&entry);
+        let auto_members = if shared_bare {
+            route::codex_model_members(gateway, binding, &model)
+        } else {
+            Vec::new()
+        };
+        // Astra 的 audio() 由 Code Mode 提供。混合路由不能强制第三方中转只接收 exec。
+        if upstream.eq_ignore_ascii_case("gpt-6.3-astra")
+            && crate::official_login::member_uses_official_login_transport(relay)
+            && auto_members.iter().all(|(member, slug)| {
+                slug.eq_ignore_ascii_case(&upstream)
+                    && crate::official_login::member_uses_official_login_transport(member)
+            })
+        {
+            fields.insert(
+                "tool_mode".into(),
+                entry.get("tool_mode").cloned().unwrap_or_else(|| json!("code_mode_only")),
+            );
+        }
         // 没有元数据的模型，成员目录的显示名就是原始 ID：换成规范写法（gpt-6.1-sol → GPT-6.1-Sol）。
         let display = fields
             .get("display_name")
@@ -824,7 +927,6 @@ fn codex_model_metadata(
                 fields.insert("codex_plus_group".into(), json!("自动组"));
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
                 // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集，子代理协议收敛防 409。
-                let auto_members = route::codex_model_members(gateway, binding, &model);
                 let distinct_providers = auto_members
                     .iter()
                     .map(|(member, _)| member.id.as_str())
@@ -867,7 +969,7 @@ fn codex_model_metadata(
                         .any(|known| known.eq_ignore_ascii_case(&model))
                 })
                 .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
-                || route::codex_model_members(gateway, binding, &model)
+                || auto_members
                     .iter()
                     .any(|(candidate, _)| {
                         crate::relay_config::upstream_rejects_tool_search(candidate)
@@ -2302,6 +2404,51 @@ pub fn enable_binding_deferred(
     enable_binding_inner(ctx, agent, binding)
 }
 
+/// 只在保存时兼容旧选择器传入的字符串。已落盘的目标不按变化后的供应商池重新解释。
+fn memory_target_for_save(
+    gateway: &GatewaySettings,
+    model: &str,
+    target: Option<MemoryTarget>,
+    previous: Option<(&str, Option<&MemoryTarget>)>,
+) -> Option<MemoryTarget> {
+    let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+    if slug.is_empty() {
+        return None;
+    }
+    let retained = previous.filter(|(old, _)| crate::model_suffix::parse_model_suffix(old.trim()).0 == slug);
+    if let Some(mut target) = target {
+        if let MemoryTarget::Provider { selection, reselect } = &mut target {
+            if !*reselect && let Some((_, Some(old @ MemoryTarget::Provider { selection, .. }))) = retained
+                && selection.provider_removed
+            {
+                return Some(old.clone());
+            }
+            *reselect = false;
+            selection.upstream_model = selection.upstream_model_name();
+        }
+        return Some(target);
+    }
+    if let Some((_, retained)) = retained {
+        return retained.cloned();
+    }
+    if slug.starts_with(GROUP_MODEL_PREFIX) {
+        return Some(MemoryTarget::Group);
+    }
+    let Some((id, upstream)) = slug.split_once('/') else {
+        return Some(MemoryTarget::Auto);
+    };
+    let provider = gateway.provider(id)?;
+    Some(MemoryTarget::Provider {
+        selection: DefaultModelSelection {
+            provider_id: id.to_owned(),
+            upstream_model: upstream.to_owned(),
+            provider_source: provider.source.clone(),
+            provider_removed: false,
+        },
+        reselect: false,
+    })
+}
+
 fn enable_binding_inner(
     ctx: &ApplyContext,
     agent: &ToolId,
@@ -2314,6 +2461,18 @@ fn enable_binding_inner(
         validate_codex_model(&ctx.settings.load()?, &gateway.for_agent(agent), &binding)?;
     }
     let previous = gateway.binding(agent).cloned();
+    binding.memory_extract_target = memory_target_for_save(
+        &gateway,
+        &binding.memory_extract_model,
+        binding.memory_extract_target.take(),
+        previous.as_ref().map(|old| (old.memory_extract_model.as_str(), old.memory_extract_target.as_ref())),
+    );
+    binding.memory_consolidation_target = memory_target_for_save(
+        &gateway,
+        &binding.memory_consolidation_model,
+        binding.memory_consolidation_target.take(),
+        previous.as_ref().map(|old| (old.memory_consolidation_model.as_str(), old.memory_consolidation_target.as_ref())),
+    );
     binding.token = previous
         .as_ref()
         .map(|previous| previous.token.clone())
@@ -3493,6 +3652,27 @@ impl Drop for RefreshFinish<'_> {
     }
 }
 
+/// 退出或更新前恢复过直连时，允许正在进行的凭据刷新先完成。
+pub fn reapply_enabled_after_restore(ctx: &ApplyContext) -> anyhow::Result<usize> {
+    retry_reapply_on_auth_refresh(|| reapply_enabled(ctx), 30, Duration::from_secs(1))
+}
+
+fn retry_reapply_on_auth_refresh(
+    mut reapply: impl FnMut() -> anyhow::Result<usize>,
+    max_retries: usize,
+    delay: Duration,
+) -> anyhow::Result<usize> {
+    for _ in 0..max_retries {
+        match reapply() {
+            Err(error) if error.is::<crate::official_login::NativeAuthRefreshInProgress>() => {
+                std::thread::sleep(delay);
+            }
+            result => return result,
+        }
+    }
+    reapply()
+}
+
 /// 启动时把开着的绑定重新写进 Agent 配置（退出 / 更新前恢复过直连，或端口变了），并清掉「已恢复」标记。
 ///
 /// 某个 Agent 写失败时继续写其它的，最后返回第一个错误；有失败时「已恢复」标记留着，下次启动再试。
@@ -4399,8 +4579,9 @@ fn update_provider_in(
     // 原来的 User-Agent、Anthropic 鉴权方式这些高级设置保留（请求头见上面）。
     relay.user_agent = provider.relay.user_agent.clone();
     relay.anthropic_auth_header = provider.relay.anthropic_auth_header.clone();
-    // 按模型的思考等级等模型资料也保留（在共享供应商详情里单独编辑）。
+    // 按模型的思考等级等模型资料与每模型协议覆盖也保留（#3712）。
     relay.model_metadata = provider.relay.model_metadata.clone();
+    relay.model_protocols = provider.relay.model_protocols.clone();
     // 没传「移除托管生图工具」时沿用原来的选择。
     if input.strip_image_generation_tool.is_none() {
         relay.strip_image_generation_tool = provider.relay.strip_image_generation_tool;
@@ -5039,6 +5220,14 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
             route::member_outlives_provider(remaining, id, &slug)
         };
         for binding in gateway.bindings.values_mut() {
+            // 保留托管 slug，继续明确报错，不能清空后回落到 Codex 默认模型。
+            for target in [&mut binding.memory_extract_target, &mut binding.memory_consolidation_target] {
+                if let Some(MemoryTarget::Provider { selection, .. }) = target
+                    && selection.provider_id == id
+                {
+                    selection.provider_removed = true;
+                }
+            }
             binding.pool_exclude.retain(|excluded| excluded != id);
             binding.extra_models.retain(|model| outlives(model));
             binding.model_selections.retain(|selection| !selection.provider_id.eq_ignore_ascii_case(id));
@@ -5602,6 +5791,51 @@ pub fn resolved_default_model(gateway: &GatewaySettings, binding: &AgentBinding)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restored_gateway_retries_temporary_auth_refresh_conflict() {
+        let mut attempts = 0;
+        let restored = super::retry_reapply_on_auth_refresh(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(anyhow::Error::new(
+                        crate::official_login::NativeAuthRefreshInProgress,
+                    )
+                    .context("重新接入 codex 失败"));
+                }
+                Ok(1)
+            },
+            2,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(restored.unwrap(), 1);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn restored_gateway_limits_retries_to_auth_refresh_conflicts() {
+        for (refreshing, expected_attempts) in [(true, 3), (false, 1)] {
+            let mut attempts = 0;
+            let result = super::retry_reapply_on_auth_refresh(
+                || {
+                    attempts += 1;
+                    if refreshing {
+                        Err(crate::official_login::NativeAuthRefreshInProgress.into())
+                    } else {
+                        Err(anyhow::anyhow!("配置无法写入"))
+                    }
+                },
+                2,
+                std::time::Duration::ZERO,
+            );
+            assert_eq!(
+                result.unwrap_err().is::<crate::official_login::NativeAuthRefreshInProgress>(),
+                refreshing
+            );
+            assert_eq!(attempts, expected_attempts);
+        }
+    }
+
     use super::*;
     use crate::settings::{
         AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, RelaySessionProvider,
@@ -5875,6 +6109,8 @@ mod tests {
 
         let metadata = catalog(&gateway);
         assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"][0]["id"], "priority");
+        assert_eq!(metadata["gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(metadata["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
         assert_eq!(
             metadata["gpt-6.3-astra"]["additional_speed_tiers"],
             json!(["fast"])
@@ -5890,6 +6126,23 @@ mod tests {
         relay.relay_mode = RelayMode::PureApi;
         relay.model_metadata.clear();
         assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["service_tiers"], json!([]));
+        assert!(catalog(&gateway)["gpt-6.3-astra"].get("tool_mode").is_none());
+
+        gateway.providers[0].relay.relay_mode = RelayMode::Official;
+        let mut second = gateway.providers[0].clone();
+        second.relay.id = "second".into();
+        gateway.providers.push(second);
+        assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+
+        gateway.providers[1].relay.relay_mode = RelayMode::PureApi;
+        gateway.providers[1].relay.model_metadata =
+            r#"{"gpt-6.3-astra":{"input_modalities":["text","image"]}}"#.into();
+        let mixed = catalog(&gateway);
+        assert_eq!(mixed["official/gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+        assert_eq!(mixed["official/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(mixed["gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert!(mixed["gpt-6.3-astra"].get("tool_mode").is_none());
     }
 
     #[test]

@@ -7,9 +7,11 @@ import { appConfirm } from "./app-dialog";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./whale-settings";
 import { defaultDictationSettings, normalizeDictationSettings } from "./dictation-settings";
+import { defaultWebSearchSettings, normalizeWebSearchSettings, type WebSearchSettingsIssue } from "./web-search-settings";
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
 import { normalizeUpstreamHeaderTimeoutSecs } from "./upstream-header-timeout";
+import { normalizeRetryTimeoutSettings } from "./retry-timeout-settings";
 import { t, tf } from "@/i18n";
 import { allGroups, globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 import { getGatewayState } from "./gateway-store";
@@ -72,6 +74,7 @@ export const defaultSettings: BackendSettings = {
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   dictation: defaultDictationSettings(),
+  webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
   threadModelFollowSwitchEnabled: false,
@@ -123,6 +126,7 @@ export const defaultSettings: BackendSettings = {
   // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。
   protocolProxyAutoRetry: false,
   protocolProxyAutoRetryMaxAttempts: 5,
+  protocolProxyAutoRetryAttemptsVersion: 1,
   protocolProxyAutoRetryIntervalSeconds: 2,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",
@@ -130,6 +134,8 @@ export const defaultSettings: BackendSettings = {
   protocolProxyMapUnlistedModels: false,
   helperMaxRequestBodyMib: 128,
   upstreamStreamHeaderTimeoutSecs: null,
+  upstreamConnectTimeoutSecs: 5,
+  upstreamStreamIdleTimeoutSecs: 300,
   codexAppCapacityAutoRetry: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
@@ -267,6 +273,8 @@ export function gatewayProviderDeleteImpact(
       || refsModel(binding.titleModel, exclude)
       || refsModel(binding.compactionModel, exclude)
       || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.memoryExtractModel, exclude)
+      || refsModel(binding.memoryConsolidationModel, exclude)
       || refsModel(binding.claudeRoles?.opus, exclude)
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
@@ -479,14 +487,7 @@ export function StatusBadge({ status = "unknown", label }: { status?: string; la
   return <CxBadge tone={tone}>{label ?? statusLabel(status)}</CxBadge>;
 }
 
-/** 开关图形。包着它的 `<label>` 行只有点这个图形才切换，点文字不切换（switch-only.ts 统一处理）。 */
-export function ToggleVisual() {
-  return (
-    <span aria-hidden="true" className="toggle-switch-visual">
-      <span className="toggle-switch-thumb" />
-    </span>
-  );
-}
+export { ToggleVisual } from "./ToggleVisual";
 
 export function formatProgressPercent(value: number): string {
   if (!Number.isFinite(value)) return "0.00";
@@ -825,12 +826,13 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),
     dictation: normalizeDictationSettings(settings.dictation),
+    webSearch: normalizeWebSearchSettings(settings.webSearch),
     relayProfilesEnabled: settings.relayProfilesEnabled !== false,
     // 「请求避震」默认关闭：只有显式开启才生效，旧设置里存过 true 的照旧开着。
     protocolProxyAutoRetry: settings.protocolProxyAutoRetry === true,
     // 默认关闭（opt-in），只有显式开启才生效。
     protocolProxyMapUnlistedModels: settings.protocolProxyMapUnlistedModels === true,
-    protocolProxyAutoRetryMaxAttempts: clampNumber(settings.protocolProxyAutoRetryMaxAttempts ?? 5, 0, 20),
+    ...normalizeRetryTimeoutSettings(settings),
     protocolProxyAutoRetryMode:
       settings.protocolProxyAutoRetryMode === "buffered"
         ? "buffered"
@@ -838,7 +840,6 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
           ? "streaming-legacy"
           : "streaming",
     protocolProxyAutoRetryCommitDelayMs: clampNumber(settings.protocolProxyAutoRetryCommitDelayMs ?? 1000, 0, 10000),
-    protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
     protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
     // 未设置（null / 缺失）沿用后端默认（流式 120 / 非流式 600）；0 表示关闭超时；正数按 120~86400 夹取。
@@ -858,6 +859,12 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     relayProfiles: profiles,
     activeRelayId,
   });
+}
+
+export function webSearchSettingsValidationMessage(issue: WebSearchSettingsIssue | null): string | null {
+  if (issue === "apiKey") return t("启用 Web 搜索时需要填写 API Key 或环境变量名称。");
+  if (issue === "apiKeyEnv") return t("Web 搜索 API Key 环境变量名称只能包含字母、数字和下划线，且不能以数字开头。");
+  return null;
 }
 
 function normalizeStepwiseProtocol(value: StepwiseProtocol | undefined): StepwiseProtocol {

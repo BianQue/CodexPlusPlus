@@ -39,7 +39,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
 遇到问题请通过 [GitHub Issues](https://github.com/BigPizzaV3/CodexPlusPlus/issues) 提交，附上系统、Codex++ 版本、复现步骤与已脱敏的日志。欢迎分享拓展、主题和使用经验。
 
 <p align="center">
-  <a href="https://qm.qq.com/q/5h3pxpxg7S">QQ 交流 4 群 · 1127858981</a> &nbsp; · &nbsp;
+  <a href="https://qm.qq.com/q/FFDPFRneA">QQ 交流 5 群 · 1140387985</a>（前四群已满） &nbsp; · &nbsp;
   <a href="https://t.me/CodexPlusPlus">Telegram 频道</a> &nbsp; · &nbsp;
   <a href="https://linux.do">LINUX DO</a>
 </p>
@@ -526,6 +526,7 @@ Codex++ 依赖官方桌面应用的页面结构、CDP 和本地数据格式；�
 cd apps/codex-plus-manager
 npm ci
 npm run check
+npm test
 npm run vite:build
 
 # Rust 检查（回到仓库根目录）

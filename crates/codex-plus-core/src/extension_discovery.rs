@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::user_scripts::{
-    EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, UserScriptManager, extension_package_key,
+    EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, EXTENSION_README_MAX_BYTES, UserScriptManager, extension_package_key,
     validate_extension_id,
 };
 
@@ -611,6 +611,42 @@ async fn read_limited(mut response: reqwest::Response, limit: usize) -> anyhow::
     Ok(bytes)
 }
 
+/// 详情页按需读公开仓库的 README。仅接受仓库名和可选的精选提交，不代用户携带令牌。
+pub async fn repository_readme(endpoints: &Endpoints, repo: &str, sha: Option<&str>) -> anyhow::Result<Value> {
+    validate_repo(repo)?;
+    let mut request = endpoints.client()?
+        .get(format!("{}/repos/{repo}/readme", endpoints.api))
+        .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
+        .timeout(MANIFEST_TIMEOUT);
+    if let Some(sha) = sha {
+        if sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+            bail!("README 的提交 sha 无效");
+        }
+        request = request.query(&[("ref", sha)]);
+    }
+    let mut response = request.send().await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(json!({ "status": "ok", "markdown": "", "file": "", "assets": {}, "truncated": false }));
+    }
+    response.error_for_status_ref()?;
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = EXTENSION_README_MAX_BYTES - bytes.len();
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(json!({
+        "status": "ok", "file": "README", "markdown": String::from_utf8_lossy(&bytes),
+        "assets": {}, "truncated": truncated,
+        "baseUrl": format!("{}/{repo}/{}/", endpoints.raw, sha.unwrap_or("HEAD")),
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // 本地状态：开关、安装来源、列表缓存
 // ---------------------------------------------------------------------------
@@ -634,10 +670,60 @@ pub struct InstallRecord {
     /// 安装渠道：`community`（社区栏，未审核）、`curated`（精选清单，锁定到审核过的提交）、`official`（官方）。
     #[serde(default = "community_channel")]
     pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_digest: Option<String>,
+}
+
+impl InstallRecord {
+    pub(crate) fn matches(&self, repo: &str, version: &str) -> bool {
+        self.channel != CHANNEL_LOCAL && self.repo.eq_ignore_ascii_case(repo) && self.version == version
+    }
 }
 
 fn community_channel() -> String {
     CHANNEL_COMMUNITY.to_string()
+}
+
+/// 列表只重读发生变化的文件；覆盖前必须核对实际内容，不依赖修改时间。
+fn package_digest(root: &Path, cached: bool) -> anyhow::Result<String> {
+    use std::sync::{LazyLock, Mutex};
+    type CachedFile = (u64, std::time::SystemTime, [u8; 32]);
+    static FILES: LazyLock<Mutex<BTreeMap<PathBuf, CachedFile>>> = LazyLock::new(Default::default);
+    if !std::fs::symlink_metadata(root)?.is_dir() {
+        bail!("拓展包不是普通目录");
+    }
+    let mut errors = Vec::new();
+    let files = crate::extension_publish::package_files(root, &mut errors);
+    if !errors.is_empty() {
+        bail!("{}", errors.join("；"));
+    }
+    if files.len() > PACKAGE_MAX_FILES {
+        bail!("拓展已超过安装包文件数量限制");
+    }
+    let mut digest = Sha256::new();
+    let mut remaining = PACKAGE_MAX_BYTES;
+    for (relative, size) in files {
+        remaining = remaining.checked_sub(size).context("拓展已超过安装包大小限制")?;
+        let path = root.join(&relative);
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let saved = FILES.lock().unwrap().get(&path).copied();
+        let hash = match saved {
+            Some((len, stamp, hash)) if cached && len == size && stamp == modified => hash,
+            _ => {
+                let hash = Sha256::digest(std::fs::read(&path)?).into();
+                let mut cache = FILES.lock().unwrap();
+                if cache.len() >= PACKAGE_MAX_FILES * 4 {
+                    cache.clear();
+                }
+                cache.insert(path, (size, modified, hash));
+                hash
+            }
+        };
+        digest.update(relative.as_bytes());
+        digest.update([0]);
+        digest.update(hash);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub const CHANNEL_COMMUNITY: &str = "community";
@@ -736,9 +822,31 @@ impl CommunityStore {
             .unwrap_or_default()
     }
 
+    pub(crate) fn source_repo(&self, id: &str, manifest: &Value) -> Option<String> {
+        manifest["repository"].as_str().and_then(manifest_repository).map(str::to_owned)
+            .or_else(|| self.load_state().installs.get(id).map(|record| record.repo.clone()))
+    }
+
     fn save_state(&self, state: &CommunityState) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.config_dir)?;
         crate::settings::atomic_write(&self.config_dir.join(STATE_FILE), serde_json::to_string_pretty(state)?.as_bytes())
+    }
+
+    // 只改变展示用副本。保留原安装渠道，不能因此解除官方/精选包的替换保护。
+    fn observed_state(&self, manager: &UserScriptManager) -> CommunityState {
+        let mut state = self.load_state();
+        for (id, record) in &mut state.installs {
+            if let Some(expected) = &record.package_digest {
+                let root = manager.user_dir().join(id);
+                if validate_extension_id(id).is_err() || !package_digest(&root, true).is_ok_and(|actual| actual == *expected) {
+                    record.channel = CHANNEL_LOCAL.into();
+                    record.sha.clear();
+                    record.tag = None;
+                    record.from_default_branch = false;
+                }
+            }
+        }
+        state
     }
 
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
@@ -747,10 +855,55 @@ impl CommunityStore {
         self.save_state(&state)
     }
 
+    pub(crate) fn forget_install(&self, id: &str) -> anyhow::Result<()> {
+        let mut state = self.load_state();
+        if state.installs.remove(id).is_some() {
+            self.save_state(&state)?;
+        }
+        Ok(())
+    }
+
     fn load_cache(&self) -> Option<DiscoveryCache> {
-        std::fs::read(self.config_dir.join(CACHE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        let bytes = std::fs::read(self.config_dir.join(CACHE_FILE)).ok()?;
+        let mut cache = serde_json::from_slice(&bytes).ok()?;
+        self.apply_publications(&mut cache);
+        Some(cache)
+    }
+
+    // 发布记录来自已成功的 release，不用尚未发布的工作副本替换市场信息。
+    fn apply_publications(&self, cache: &mut DiscoveryCache) {
+        let published = crate::extension_publish::load_publish_state(&self.config_dir);
+        for entry in &mut cache.entries {
+            let Some(record) = published.get(&entry.id) else { continue };
+            let Some(version) = record["version"].as_str() else { continue };
+            let Some(at) = record["publishedAt"].as_u64() else { continue };
+            if !record["repo"].as_str().is_some_and(|repo| repo.eq_ignore_ascii_case(&entry.repo))
+                || cache.fetched_at.saturating_sub(at) > CACHE_TTL_SECS {
+                continue;
+            }
+            // 较晚完成的刷新可能仍读到旧索引；不降级远端更高的版本或猜测预发布顺序。
+            if version != entry.version {
+                let stable = |v: &str| parse_version_tag(&format!("v{v}")).filter(|v| v.3.is_none());
+                let (Some(local), Some(remote)) = (stable(version), stable(&entry.version)) else { continue };
+                if local <= remote {
+                    continue;
+                }
+            }
+            entry.version = version.to_owned();
+            if let Some(name) = record["name"].as_str().filter(|name| !name.is_empty()) {
+                entry.name = name.to_owned();
+            }
+            if let Some(images) = record["screenshots"].as_array() {
+                entry.screenshots = images.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
+            if let Some(preview) = record["preview"].as_str() {
+                entry.preview = if preview.is_empty() {
+                    entry.screenshots.first().cloned().unwrap_or_default()
+                } else {
+                    preview.to_owned()
+                };
+            }
+        }
     }
 
     fn save_cache(&self, cache: &DiscoveryCache) -> anyhow::Result<()> {
@@ -784,7 +937,7 @@ impl CommunityStore {
         force: bool,
         filter: &CuratedFilter,
     ) -> Value {
-        let state = self.load_state();
+        let state = self.observed_state(manager);
         if !state.enabled {
             return json!({
                 "enabled": false, "entries": [], "fetchedAt": 0, "stale": false, "problems": [],
@@ -801,8 +954,11 @@ impl CommunityStore {
         } else {
             match search(endpoints).await {
                 Ok((entries, problems)) => {
-                    let cache = DiscoveryCache { fetched_at: now, entries, problems };
-                    let _ = self.save_cache(&cache);
+                    let mut cache = DiscoveryCache { fetched_at: now, entries, problems };
+                    self.apply_publications(&mut cache);
+                    if let Err(error) = self.save_cache(&cache) {
+                        cache.problems.push(format!("无法保存社区拓展缓存：{error:#}"));
+                    }
                     (cache, false, String::new())
                 }
                 Err(error) => match cached {
@@ -969,7 +1125,7 @@ impl CommunityStore {
         // 已装的官方 / 精选版本不能被社区版本替换（防止同 id 的仿冒包顶掉审核过的版本）。
         if channel == CHANNEL_COMMUNITY {
             if let Some(existing) = state.installs.get(&id).filter(|record| record.channel != CHANNEL_COMMUNITY) {
-                if existing.repo != repo {
+                if !existing.repo.eq_ignore_ascii_case(&repo) {
                     bail!("本机已装 {} 的{}版本 {id}，社区里的同 id 拓展不能替换它", existing.repo, channel_label(&existing.channel));
                 }
             }
@@ -979,6 +1135,7 @@ impl CommunityStore {
         }
         let key = extension_package_key(&id);
         let target = manager.user_dir().join(&id);
+        let digest = package_digest(&staging.join("user").join(&id), false)?;
         // 先写开关再放文件：没有开关记录的拓展默认是启用的。
         manager.set_script_enabled(&key, enable)?;
         std::fs::create_dir_all(manager.user_dir())?;
@@ -1008,6 +1165,7 @@ impl CommunityStore {
             from_asset: meta.get("fromAsset").and_then(Value::as_bool).unwrap_or(false),
             installed_at: now_secs(),
             channel,
+            package_digest: Some(digest),
         };
         state.installs.insert(id.clone(), record.clone());
         self.save_state(&state)?;
@@ -1049,7 +1207,11 @@ impl CommunityStore {
 
     /// 社区缓存里的条目（仓库信息与默认分支清单）。
     pub fn cached_entry(&self, repo: &str) -> Option<CommunityEntry> {
-        self.load_cache()?.entries.into_iter().find(|entry| entry.repo.eq_ignore_ascii_case(repo))
+        self.cached_entries().into_iter().find(|entry| entry.repo.eq_ignore_ascii_case(repo))
+    }
+
+    pub(crate) fn cached_entries(&self) -> Vec<CommunityEntry> {
+        self.load_cache().map(|cache| cache.entries).unwrap_or_default()
     }
 
     pub fn discard(&self, token: &str) {
@@ -1072,11 +1234,11 @@ impl CommunityStore {
         if !manifest_path.is_file() {
             bail!("本机没有找到拓展包 {source_id}");
         }
-        let source_repo = self
-            .load_state()
-            .installs
-            .get(source_id)
-            .map(|record| record.repo.clone());
+        let manifest: Value = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+        if manifest["id"] != source_id {
+            bail!("拓展目录 {source_id} 与清单 id 不一致");
+        }
+        let source_repo = self.source_repo(source_id, &manifest);
         create_remix_from_dir(manager, &source_dir, source_id, source_repo.as_deref(), idea)
     }
 
@@ -1092,21 +1254,18 @@ impl CommunityStore {
         validate_repo(repo)?;
         // 若本机已安装同仓库拓展，直接本地克隆，速度更快。
         let state = self.load_state();
-        if let Some((installed_id, _)) = state
+        if let Some((installed_id, record)) = state
             .installs
             .iter()
             .find(|(_, record)| record.repo.eq_ignore_ascii_case(repo))
         {
             let source_dir = manager.user_dir().join(installed_id);
-            if source_dir.join(EXTENSION_MANIFEST_FILE).is_file() {
+            if matching_install(manager, installed_id, repo, Some(record)).is_some() {
                 return create_remix_from_dir(manager, &source_dir, installed_id, Some(repo), idea);
             }
         }
         let client = endpoints.client()?;
-        let entry = match self
-            .load_cache()
-            .and_then(|cache| cache.entries.into_iter().find(|entry| entry.repo.eq_ignore_ascii_case(repo)))
-        {
+        let entry = match self.cached_entry(repo) {
             Some(entry) => entry,
             None => fetch_entry(&client, endpoints, repo).await?,
         };
@@ -1148,33 +1307,49 @@ impl CommunityStore {
 }
 
 fn installed_status(state: &CommunityState, manager: &UserScriptManager, id: &str, repo: &str) -> Value {
-    let present = manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE).is_file();
-    match state.installs.get(id) {
-        Some(record) if record.repo == repo && present => json!({
+    match matching_install(manager, id, repo, state.installs.get(id)) {
+        Some((_, Some(record))) => json!({
             "version": record.version,
             "tag": record.tag,
             "sha": record.sha,
             "fromDefaultBranch": record.from_default_branch,
             "channel": record.channel,
         }),
-        // 本机就是源码（自己写的、从这里发布上去的）：没有安装记录，但清单的 repository 指向这个仓库。
-        _ => match local_source_version(manager, id, repo) {
-            Some(version) => json!({ "version": version, "tag": null, "sha": "", "fromDefaultBranch": false, "channel": CHANNEL_LOCAL }),
-            None => Value::Null,
-        },
+        Some((version, None)) => json!({ "version": version, "tag": null, "sha": "", "fromDefaultBranch": false, "channel": CHANNEL_LOCAL }),
+        None => Value::Null,
     }
+}
+
+pub(crate) fn manifest_repository(value: &str) -> Option<&str> {
+    let repo = value.trim().trim_start_matches("https://github.com/").trim_end_matches('/').trim_end_matches(".git");
+    validate_repo(repo).ok().map(|()| repo)
+}
+
+/// 本地清单可能已改版或重新发布。只在仓库和版本仍一致时复用安装时的提交及渠道。
+pub(crate) fn matching_install<'a>(
+    manager: &UserScriptManager,
+    id: &str,
+    repo: &str,
+    record: Option<&'a InstallRecord>,
+) -> Option<(String, Option<&'a InstallRecord>)> {
+    let bytes = std::fs::read(manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE)).ok()?;
+    let manifest: Value = serde_json::from_slice(&bytes).ok()?;
+    if manifest["id"] != id {
+        return None;
+    }
+    let source = manifest["repository"].as_str().and_then(manifest_repository)
+        .or_else(|| record.map(|r| r.repo.as_str()))?;
+    if !source.eq_ignore_ascii_case(repo) {
+        return None;
+    }
+    let version = manifest["version"].as_str().unwrap_or_default();
+    let record = record.filter(|r| r.matches(repo, version));
+    Some((version.to_owned(), record))
 }
 
 /// 本机同 id 的拓展包是这个仓库的源码（清单 `repository` 指向它，比如一键发布写回的）时，返回本地版本号。
 pub fn local_source_version(manager: &UserScriptManager, id: &str, repo: &str) -> Option<String> {
-    let text = std::fs::read_to_string(manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE)).ok()?;
-    let manifest: Value = serde_json::from_str(&text).ok()?;
-    let declared = manifest.get("repository").and_then(Value::as_str)?.trim();
-    let declared = declared.trim_start_matches("https://github.com/").trim_end_matches(".git").trim_end_matches('/');
-    if !declared.eq_ignore_ascii_case(repo) {
-        return None;
-    }
-    Some(manifest.get("version").and_then(Value::as_str).unwrap_or_default().to_string())
+    matching_install(manager, id, repo, None).map(|(version, _)| version)
 }
 
 /// 本机同 id 的拓展是否来自别处（手写、对话生成或另一个仓库）。是的话返回它的来源说明。
@@ -1191,8 +1366,21 @@ fn local_conflict(state: &CommunityState, manager: &UserScriptManager, id: &str,
     if std::fs::symlink_metadata(manager.user_dir().join(id)).is_err() {
         return Value::Null;
     }
+    // 旧记录没有可验证的安装基准，不能把用户当前的工作副本认作原版。
+    if let Some(record) = state.installs.get(id).filter(|r| r.repo.eq_ignore_ascii_case(repo)) {
+        if !record.package_digest.as_ref().is_some_and(|expected| {
+            package_digest(&manager.user_dir().join(id), false).is_ok_and(|actual| actual == *expected)
+        }) {
+            return json!({ "source": "local" });
+        }
+    }
     match state.installs.get(id) {
-        Some(record) if record.repo == repo => Value::Null,
+        Some(record) if record.repo.eq_ignore_ascii_case(repo) => {
+            match matching_install(manager, id, repo, Some(record)) {
+                Some((_, Some(_))) => Value::Null,
+                _ => json!({ "source": "local" }),
+            }
+        }
         Some(record) => json!({ "source": "github", "repo": record.repo, "channel": record.channel }),
         None => json!({ "source": "local" }),
     }
@@ -1220,7 +1408,7 @@ pub struct PinnedPackage {
 /// 本机从 GitHub 安装过的拓展：id → 记录。精选面板用它算「已安装 / 有更新」。
 pub fn installed_records(store: &CommunityStore, manager: &UserScriptManager) -> BTreeMap<String, InstallRecord> {
     store
-        .load_state()
+        .observed_state(manager)
         .installs
         .into_iter()
         .filter(|(id, _)| manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE).is_file())
@@ -1646,7 +1834,7 @@ fn create_remix_from_dir(
     crate::settings::atomic_write(&manifest_path, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
     // 二创草稿默认保持关闭，避免和原拓展同时注入冲突，等 AI 改造完后再启用。
     let key = extension_package_key(&new_id);
-    let _ = manager.set_script_enabled(&key, false);
+    manager.set_script_enabled(&key, false)?;
     let prompt = build_remix_prompt(&new_id, &new_name, &source_name, source_repo, idea);
     Ok(json!({
         "id": new_id,

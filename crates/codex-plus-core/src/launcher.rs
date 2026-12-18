@@ -3102,6 +3102,7 @@ impl ProxyRequestLog {
             started: std::time::Instant::now(),
             entry: crate::request_log::RequestLogEntry {
                 route: None,
+                purpose: request.and_then(crate::request_log::request_purpose),
                 context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
@@ -3337,6 +3338,10 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+mod proxy_stream;
+mod web_search_stream;
+pub(crate) use proxy_stream::forward_upstream_stream;
+
 pub(crate) async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
     request_body: &str,
@@ -3351,10 +3356,11 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
-    let future = handle_protocol_proxy_connection_inner(
+    // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
+    let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
         method, path, remote_addr_text, opener, hops_through_gateway, probe,
-    );
+    ));
     if hops_through_gateway {
         crate::extension_gateway::with_codex_response_plan(future).await
     } else {
@@ -3560,53 +3566,8 @@ async fn handle_protocol_proxy_connection_inner(
         return Ok(());
     }
     if upstream.is_stream {
-        if let Some(body) = upstream.buffered_body.take() {
-            // buffered 模式：整段 SSE 已由协议代理收齐并重试完成，这里一次性转发。
-            let mut transformer =
-                crate::protocol_proxy::ResponsesSseTransformer::for_request(request_json.as_ref())
-                    .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
-                    .stripping_backend_events(foreign_client);
-            let mut out = transformer.push_bytes(&body);
-            out.extend(transformer.flush_pending());
-            let final_usage = transformer.final_response_usage();
-            request_log.entry.usage = transformer.take_usage();
-            let detail = transformer.take_failure_detail();
-            let failure = transformer.finish();
-            if let Some(reason) = failure.as_deref() {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "helper.protocol_proxy_stream_failed",
-                    serde_json::json!({
-                        "method": method,
-                        "path": path,
-                        "status": "200 OK",
-                        "stream_outcome": "failed",
-                        "wireApi": upstream.wire_api,
-                        "buffered": true,
-                        "error": reason,
-                        "detail": detail.as_deref(),
-                        "remote_addr": remote_addr_text
-                    }),
-                );
-                request_log.record_stream(Some(reason), None, detail);
-            }
-            write_http_stream_headers_with_usage(stream, "200 OK", "text/event-stream; charset=utf-8", usage_headers).await?;
-            stream.write_all(&out).await?;
-            stream.shutdown().await?;
-            if failure.is_none() {
-                request_log.record_stream(None, None, None);
-                request_log.record_final_response(final_usage);
-                log_helper_response(
-                    "helper.protocol_proxy_stream_ok",
-                    method,
-                    path,
-                    "200 OK",
-                    remote_addr_text,
-                );
-            }
-            return Ok(());
-        }
         write_http_stream_headers_with_usage(stream, "200 OK", "text/event-stream; charset=utf-8", usage_headers).await?;
-        if upstream.compaction {
+        if upstream.buffered_body.is_none() && upstream.compaction {
             // v2 远程压缩：无论上游协议都重组为恰好一个 compaction 输出项，
             // 压缩无增量展示诉求，收齐上游文本后一次性下发。
             // SSE 事件可能跨网络 chunk 拆开，converter 内部按事件边界缓冲。
@@ -3630,7 +3591,15 @@ async fn handle_protocol_proxy_connection_inner(
             let mut gemini_bridge = is_gemini_upstream
                 .then(crate::gemini_bridge::GeminiSseToChatSse::default);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            while let Some(chunk) = bytes_stream.next().await {
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 match chunk {
                     Ok(bytes) => {
                         let payload = if let Some(bridge) = anthropic_bridge.as_mut() {
@@ -3644,8 +3613,9 @@ async fn handle_protocol_proxy_connection_inner(
                             converter.push_upstream_bytes(&payload);
                         }
                     }
-                    Err(error) => {
-                        converter.fail(format!("Stream error: {error}"), None);
+                    Err(reason) => {
+                        stream_error = Some(reason.clone());
+                        converter.fail(reason, Some("stream_error".to_string()));
                         break;
                     }
                 }
@@ -3664,9 +3634,18 @@ async fn handle_protocol_proxy_connection_inner(
                     converter.fail("Gemini 压缩流缺少正常 STOP 结束标记".to_string(), Some("compaction_incomplete".to_string()));
                 }
             }
+            // bridge.finish() may report a generic missing-terminal-event failure. Keep the
+            // actionable transport/idle-timeout/cancellation reason as the final outcome.
+            if let Some(reason) = stream_error.as_ref() {
+                converter.fail(reason.clone(), Some("stream_error".to_string()));
+            }
             let outcome = converter.finish_with_outcome();
             if !outcome.succeeded {
-                request_log.record_stream(Some("compaction stream failed"), None, None);
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("compaction stream failed")),
+                    None,
+                    None,
+                );
             }
             stream.write_all(&outcome.payload).await?;
             log_helper_response(
@@ -3682,7 +3661,8 @@ async fn handle_protocol_proxy_connection_inner(
             }
             return Ok(());
         }
-        if upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
+        if upstream.buffered_body.is_none()
+            && upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
             && upstream.exec_adapted
         {
             let mut converter =
@@ -3691,19 +3671,34 @@ async fn handle_protocol_proxy_connection_inner(
             let mut phase = (crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client)
                 .then(crate::protocol_proxy::ResponsesSseTransformer::phase_fill_only);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
             // exec 兼容链路同样过拓展的网关响应流中间件。
             let mut extension_filter =
                 crate::extension_gateway::ResponseFilter::start(path, request_json.as_ref()).await;
-            while let Some(chunk) = bytes_stream.next().await {
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 let converted = match chunk {
                     Ok(bytes) => match converter.push_bytes(&bytes) {
                         Ok(converted) => converted,
                         Err(_) => converter.fail(),
                     },
-                    Err(_) => converter.fail(),
+                    Err(reason) => {
+                        stream_error = Some(reason);
+                        converter.fail()
+                    }
                 };
                 if converter.is_complete() && !converter.succeeded() {
-                    request_log.record_stream(Some("exec stream failed"), None, None);
+                    request_log.record_stream(
+                        Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                        None,
+                        None,
+                    );
                 }
                 let converted = match phase.as_mut() {
                     Some(phase) => phase.push_bytes(&converted),
@@ -3714,14 +3709,18 @@ async fn handle_protocol_proxy_connection_inner(
                     None => converted,
                 };
                 stream.write_all(&converted).await?;
-                if converter.is_complete() {
+                if converter.is_complete() || stream_error.is_some() {
                     break;
                 }
             }
             let mut tail = converter.finish()?;
             let exec_succeeded = converter.succeeded();
             if !exec_succeeded && request_log.entry.stream_outcome.is_none() {
-                request_log.record_stream(Some("exec stream failed"), None, None);
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                    None,
+                    None,
+                );
             }
             if let Some(phase) = phase.as_mut() {
                 tail = phase.push_bytes(&tail);
@@ -3741,28 +3740,10 @@ async fn handle_protocol_proxy_connection_inner(
             }
             return Ok(());
         }
-        let stream_prefix = std::mem::take(&mut upstream.stream_prefix);
-        // 拓展的网关响应流中间件：在 Codex++ 自己的转换之后、写给 Codex 之前改写事件。
-        let mut sink = ExtensionResponseSink::new(stream, path, request_json.as_ref()).await;
-        let response_unmodified = sink.filter.is_none();
-        let mut final_usage = None;
-        let (failure, failure_detail, first_output_at_ms) =
-            forward_protocol_proxy_stream_for_client_with_live_request(
-                &mut sink,
-                &stream_prefix,
-                upstream.take_response()?,
-                upstream.wire_api,
-                request_json.as_ref(),
-                session_headers.thread_id,
-                foreign_client,
-                Some(live_request_id.as_str()),
-                &mut final_usage,
-                &mut request_log,
-            )
-            .await?;
-        if let Some(first_output_at_ms) = first_output_at_ms {
-            request_log.mark_first_token_at(first_output_at_ms);
-        }
+        let (failure, failure_detail) = proxy_stream::deliver_http_stream(
+            stream, &mut upstream, path, request_json.as_ref(), session_headers,
+            foreign_client, &mut request_log,
+        ).await?;
         if let Some(reason) = failure.as_deref() {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "helper.protocol_proxy_stream_failed",
@@ -3778,14 +3759,7 @@ async fn handle_protocol_proxy_connection_inner(
                     "remote_addr": remote_addr_text
                 }),
             );
-        }
-        sink.finish().await?;
-        stream.shutdown().await?;
-        if failure.is_none() {
-            request_log.record_stream(None, None, None);
-            if response_unmodified {
-                request_log.record_final_response(final_usage);
-            }
+        } else {
             log_helper_response(
                 "helper.protocol_proxy_stream_ok",
                 method,
@@ -3806,6 +3780,9 @@ async fn handle_protocol_proxy_connection_inner(
             return Err(error);
         }
     };
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+    }
     request_log.record_usage_json(&upstream_body);
     if upstream.compaction {
         // v2 远程压缩非流式路径：同样重组为单个 compaction 输出项。
@@ -3865,6 +3842,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
             .as_ref().and_then(crate::request_log::final_response_usage);
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+        }
         write_http_response_with_usage(
             stream,
             "200 OK",
@@ -3894,6 +3874,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_json.as_ref(),
     )?;
     let body = serde_json::to_vec(&response_json)?;
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+    }
     request_log.entry.usage = request_log.entry.usage.take().or(usage);
     let final_usage = (upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions)
         .then(|| crate::request_log::converted_final_response_usage(&response_json, request_log.entry.usage.clone()))
@@ -5757,8 +5740,22 @@ async fn handle_chat_completions_proxy_connection(
     if upstream.is_stream && is_success {
         write_http_stream_headers(stream, &status, &content_type).await?;
         let mut bytes_stream = upstream.take_response()?.bytes_stream();
-        while let Some(chunk) = bytes_stream.next().await {
-            stream.write_all(&chunk?).await?;
+        let idle_timeout = upstream_stream_idle_timeout();
+        while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle_timeout).await {
+            match chunk {
+                Ok(bytes) => stream.write_all(&bytes).await?,
+                Err(reason) => {
+                    log_helper_proxy_failure(
+                        "helper.chat_completions_proxy_stream_failed",
+                        method,
+                        path,
+                        &reason,
+                        remote_addr_text,
+                    );
+                    stream.shutdown().await?;
+                    return Ok(());
+                }
+            }
         }
         log_helper_response(
             "helper.chat_completions_proxy_stream_ok",
@@ -5873,6 +5870,21 @@ impl SseSink for tokio::net::TcpStream {
     }
 }
 
+/// 仅在主动开启抓包时记录经过中间件后实际发送的响应。
+struct DownstreamCaptureSink<'a> {
+    inner: &'a mut tokio::net::TcpStream,
+    live_request_id: &'a str,
+}
+
+impl SseSink for DownstreamCaptureSink<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if !bytes.is_empty() && crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::append_downstream_response(self.live_request_id, Some(200), bytes);
+        }
+        self.inner.write_all(bytes).await
+    }
+}
+
 /// 在任意 SseSink 外面套上拓展的网关响应流中间件；没有中间件时直通。
 pub(crate) struct ExtensionResponseSink<'a, S> {
     pub(crate) inner: &'a mut S,
@@ -5918,7 +5930,22 @@ impl<S: SseSink> SseSink for ExtensionResponseSink<'_, S> {
 
 // 上游流空闲超时：这么久一个字节都没收到就放弃这次转发。挂住的上游流会让网关请求
 // 处理函数永远不结束，InFlight 标记和本地限速名额一起泄漏（#3265）。
-pub(crate) const UPSTREAM_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
+    let settings = crate::settings::SettingsStore::default()
+        .load()
+        .unwrap_or_default();
+    upstream_stream_idle_timeout_for_settings(&settings)
+}
+
+fn upstream_stream_idle_timeout_for_settings(
+    settings: &crate::settings::BackendSettings,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        crate::settings::clamp_upstream_stream_idle_timeout_secs(
+            settings.upstream_stream_idle_timeout_secs,
+        ),
+    )
+}
 
 /// 读上游流的下一段：正常返回 `Some(Ok(bytes))`，EOF 返回 `None`；
 /// 读取出错或超过 `idle` 没有任何数据时返回 `Some(Err(原因))`（空闲超时按断流处理）。
@@ -5945,18 +5972,34 @@ pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
 where
     S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
 {
-    tokio::select! {
-        chunk = chunks.next() => {
-            chunk.map(|result| result.map_err(|error| error.without_url().to_string()))
-        }
-        _ = crate::request_log::wait_cancelled(live_request_id) => {
-            Some(Err("请求已在请求日志中手动取消".to_string()))
-        }
-        _ = tokio::time::sleep(idle) => {
-            Some(Err(format!(
-                "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
-                idle.as_secs()
-            )))
+    match (UpstreamWait { live_request_id, idle }).run(chunks.next()).await {
+        Ok(chunk) => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        Err(error) => Some(Err(error.to_string())),
+    }
+}
+
+/// 每次真正收到上游数据后才开始下一次等待。保活只写下游，不重置空闲期限。
+#[derive(Clone, Copy)]
+pub(crate) struct UpstreamWait<'a> {
+    live_request_id: Option<&'a str>,
+    idle: std::time::Duration,
+}
+
+impl<'a> UpstreamWait<'a> {
+    pub(crate) fn new(live_request_id: Option<&'a str>, settings: &crate::settings::BackendSettings) -> Self {
+        Self { live_request_id, idle: upstream_stream_idle_timeout_for_settings(settings) }
+    }
+
+    pub(crate) async fn run<T>(&self, future: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
+        tokio::select! {
+            biased;
+            _ = crate::request_log::wait_cancelled(self.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消")
+            }
+            result = future => Ok(result),
+            _ = tokio::time::sleep(self.idle) => {
+                anyhow::bail!("上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发", self.idle.as_secs())
+            }
         }
     }
 }
@@ -5978,27 +6021,6 @@ pub(crate) async fn forward_protocol_proxy_stream<S: SseSink>(
 )> {
     forward_protocol_proxy_stream_for_client(
         stream, prefix, response, wire_api, request, thread_id, false,
-    )
-    .await
-}
-
-pub(crate) async fn forward_protocol_proxy_stream_with_live_request<S: SseSink>(
-    stream: &mut S,
-    prefix: &[u8],
-    response: reqwest::Response,
-    wire_api: crate::protocol_proxy::UpstreamWireApi,
-    request: Option<&Value>,
-    thread_id: Option<&str>,
-    live_request_id: Option<&str>,
-    request_log: &mut ProxyRequestLog,
-) -> anyhow::Result<(
-    Option<String>,
-    Option<String>,
-    Option<u64>,
-)> {
-    forward_protocol_proxy_stream_for_client_with_live_request(
-        stream, prefix, response, wire_api, request, thread_id, false, live_request_id,
-        &mut None, request_log,
     )
     .await
 }
@@ -6048,6 +6070,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     Option<u64>,
 )> {
     *final_response_usage = None;
+    let idle_timeout = upstream_stream_idle_timeout();
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -6056,6 +6079,11 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             .stripping_backend_events(foreign_client);
         // 代理预读过的开头必须先原样补写，否则 Codex 会丢掉 response.created 等事件。
         if !prefix.is_empty() {
+            if crate::gateway::capture::is_enabled()
+                && let Some(id) = live_request_id
+            {
+                crate::gateway::capture::append_upstream_response(id, Some(200), prefix);
+            }
             let out = transformer.push_bytes(prefix);
             if let Some(usage) = transformer.take_usage() {
                 request_log.entry.usage = Some(usage);
@@ -6069,7 +6097,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             stream.send(&out).await?;
         }
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6125,7 +6153,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::anthropic_bridge::AnthropicSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6187,7 +6215,13 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::gemini_bridge::GeminiSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(chunk) = chunks.next().await {
+        while let Some(chunk) = next_upstream_chunk_cancellable(
+            &mut chunks,
+            idle_timeout,
+            live_request_id,
+        )
+        .await
+        {
             match chunk {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6209,8 +6243,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         ));
                     }
                 }
-                Err(error) => {
-                    let reason = error.without_url().to_string();
+                Err(reason) => {
                     let failed = converter.fail(
                         "上游响应流读取失败".to_string(),
                         Some("stream_error".to_string()),
@@ -6246,7 +6279,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let mut converter = request
         .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
         .unwrap_or_default();
-    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
         match next {
             Ok(bytes) => {
                 observe_protocol_proxy_output(
@@ -6304,6 +6337,8 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     Ok((None, None, first_output_at_ms))
 }
 
+
+
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
 // 在写给下游之前发布，避免下游背压或长流让实时状态一直停在等待。
 fn observe_protocol_proxy_output(
@@ -6311,6 +6346,11 @@ fn observe_protocol_proxy_output(
     first_output_at_ms: &mut Option<u64>,
     live_request_id: Option<&str>,
 ) {
+    if !bytes.is_empty() && crate::gateway::capture::is_enabled()
+        && let Some(id) = live_request_id
+    {
+        crate::gateway::capture::append_upstream_response(id, Some(200), bytes);
+    }
     if !bytes.is_empty() && first_output_at_ms.is_none() {
         *first_output_at_ms = Some(current_time_ms());
         if let Some(id) = live_request_id {
@@ -7790,6 +7830,24 @@ impl PackagedBrowserBinding {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_exit_code_hex(code: u32) -> String {
+    format!("0x{code:08X}")
+}
+
+#[cfg(windows)]
+fn log_windows_codex_exit(debug_port: u16, process_id: Option<u32>, source: &str, code: Option<u32>) {
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "launcher.windows_codex_process_exited",
+        serde_json::json!({
+            "debug_port": debug_port,
+            "process_id": process_id,
+            "source": source,
+            "exit_code_hex": code.map(windows_exit_code_hex),
+        }),
+    );
+}
+
 #[cfg(windows)]
 async fn wait_for_windows_packaged_exit(
     executable: &Path,
@@ -7800,6 +7858,7 @@ async fn wait_for_windows_packaged_exit(
 ) -> anyhow::Result<()> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
     let mut tracked = identity.process;
+    let mut exit_logged = false;
     let mut browser = PackagedBrowserBinding {
         initial_id: identity.browser_id,
         replaced: false,
@@ -7872,7 +7931,18 @@ async fn wait_for_windows_packaged_exit(
             }
         }
         let process_alive = if let Some(process) = &tracked {
-            Some(process.is_alive()?)
+            let alive = process.is_alive()?;
+            // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
+            if !alive && !exit_logged {
+                log_windows_codex_exit(
+                    debug_port,
+                    Some(process.process_id),
+                    "packaged_listener",
+                    process.exit_code().ok().flatten(),
+                );
+                exit_logged = true;
+            }
+            Some(alive)
         } else if browser.replaced {
             Some(false)
         } else {
@@ -8141,11 +8211,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     // 与 `apps/codex-plus-launcher` 对齐：core 侧重注入也挂上用户脚本启动器，
     // 避免页面重注入后缺失 `__codexPlusUserScriptsBootstrap` 导致热重载报错（#3559）。
     scripts.push(crate::user_scripts::BOOTSTRAP_SCRIPT.to_string());
-    let ctx = crate::routes::BridgeContext::core(Arc::new(crate::routes::CoreRuntimeService::new(
-        debug_port,
-        StatusStore::default(),
-    )))
-    .with_helper_port(helper_port);
+    let runtime = crate::routes::CoreRuntimeService::new(debug_port, StatusStore::default())
+        .with_user_scripts(crate::user_scripts::default_user_script_manager())
+        .with_websocket_url(websocket_url);
+    let ctx = crate::routes::BridgeContext::core(Arc::new(runtime)).with_helper_port(helper_port);
     crate::bridge::install_bridge(
         websocket_url,
         crate::bridge::BRIDGE_BINDING_NAME,
@@ -8992,6 +9061,7 @@ mod tests {
         };
         trace.bind_upstream_model(&serde_json::json!({"model":"after-middleware"}));
         let mut upstream = crate::protocol_proxy::UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             is_stream: true,
             content_type: "text/event-stream".to_string(),
@@ -9221,6 +9291,13 @@ mod tests {
             ));
         }
         assert_eq!(grace.missed_probes, 0);
+    }
+
+    #[test]
+    fn windows_exit_code_matches_event_viewer_even_for_signed_child_status() {
+        let child_status = 0xc000_0409_u32 as i32;
+        assert_eq!(windows_exit_code_hex(child_status as u32), "0xC0000409");
+        assert_eq!(windows_exit_code_hex(0), "0x00000000");
     }
 
     #[test]
@@ -11030,11 +11107,42 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_stream_tests {
-    use super::{forward_protocol_proxy_stream, non_stream_body_to_responses};
+    use super::{
+        forward_protocol_proxy_stream,
+        non_stream_body_to_responses, upstream_stream_idle_timeout_for_settings,
+    };
     use crate::protocol_proxy::UpstreamWireApi;
     use serde_json::Value;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn upstream_stream_idle_timeout_uses_normalized_settings_boundaries() {
+        let defaults = crate::settings::BackendSettings::default();
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&defaults),
+            Duration::from_secs(300)
+        );
+
+        let mut settings = defaults.clone();
+        settings.upstream_stream_idle_timeout_secs = 1;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(30)
+        );
+        settings.upstream_stream_idle_timeout_secs = 36_000;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(3_600)
+        );
+    }
+
+    #[path = "common.rs"]
+    mod common;
+    #[path = "helpers.rs"]
+    mod helpers;
+    #[path = "web_search.rs"]
+    mod web_search;
 
     async fn forward_fixture(
         body: &str,
@@ -11149,6 +11257,27 @@ mod proxy_stream_tests {
         assert_eq!(usage.cached_tokens, 100);
         assert!(usage.cached_tokens_known);
         assert_eq!(usage.reasoning_tokens, 8);
+    }
+
+    #[tokio::test]
+    async fn upstream_chunk_reader_enforces_idle_timeout_without_changing_eof_behavior() {
+        let mut pending = futures_util::stream::pending::<Result<Vec<u8>, reqwest::Error>>();
+        let error = super::next_upstream_chunk(&mut pending, Duration::from_millis(10))
+            .await
+            .expect("idle timeout is a stream failure, not EOF")
+            .expect_err("pending stream must time out");
+        assert!(error.contains("空闲超时"), "{error}");
+
+        let mut ready = futures_util::stream::iter([Ok::<_, reqwest::Error>(b"chunk".to_vec())]);
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            Some(Ok(b"chunk".to_vec()))
+        );
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            None,
+            "a normally completed stream still reports EOF"
+        );
     }
 
     #[tokio::test]

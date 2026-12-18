@@ -186,6 +186,7 @@
       codexModelCatalogRuntime.catalog = codexModelCatalog;
       codexModelCatalogRuntime.catalogIdentity = "";
       window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.({ sourceChanged: true });
+      refreshCodexLocalProviderQueries();
     }
     codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = 0;
     codexModelCatalogRuntime.retryAt = 0;
@@ -193,8 +194,41 @@
     void loadCodexModelCatalog(true);
   }
 
+  // 原生查询缓存可能还没初始化。缓存失效是可选刷新，不能使已经成功的供应商读取变成失败。
+  function codexModelQueryClient() {
+    try {
+      return typeof findCodexQueryClient === "function" ? findCodexQueryClient() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 26.1212 的供应商名称和默认模型分别来自独立查询，重取 models/list 不会刷新它们。
+  // 先标记底层配置过期，再让活跃视图重读；不重载页面、不改会话选择，也不触碰 SSH。
+  function refreshCodexLocalProviderQueries() {
+    const client = codexModelQueryClient();
+    if (typeof client?.invalidateQueries !== "function") return;
+    const queries = client.getQueryCache?.()?.getAll?.() || [];
+    for (const first of [true, false]) {
+      for (const { queryKey } of queries) {
+        if (!Array.isArray(queryKey)) continue;
+        const [scope, action, host] = queryKey;
+        const config = scope === "config" && host === "local";
+        const match = first ? config && action === "read-response"
+          : (config && (action === "user" || action === "effective"))
+            || (scope === "user-saved-config" && action === "local")
+            // 桌面版身份查询没有 host 段，键为 read / CLI 版本 / 登录类型 / 账号。
+            || (scope === "gateway-oauth" && action === "read" && /^\d+\.\d+\./.test(host));
+        if (!match) continue;
+        try {
+          Promise.resolve(client.invalidateQueries({ queryKey, exact: true })).catch(() => {});
+        } catch {}
+      }
+    }
+  }
+
   function refreshCodexNativeModelQueries() {
-    const client = typeof findCodexQueryClient === "function" ? findCodexQueryClient() : null;
+    const client = codexModelQueryClient();
     if (typeof client?.invalidateQueries !== "function") return;
     for (const query of client.getQueryCache?.()?.getAll?.() || []) {
       const key = query.queryKey;
@@ -630,13 +664,24 @@
   }
 
   function prepareModelCollection(collection, allowed, hostId, agentDefault = "") {
-    const basePolicy = modelFilterPolicy(allowed) || (hostId === "local" && codexPlusModelNames().length
-      ? `local:${JSON.stringify([codexPlusModelNames(), codexModelCatalog.modelMetadata])}` : "");
+    // 同一供应商的模型名不变时，移除 inputModalities 等覆写也要从原始描述符恢复，
+    // 否则旧的纯文本能力会一直留在原生查询缓存里（#3723）。
+    const filter = modelFilterPolicy(allowed);
+    const metadata = codexModelCatalog.modelMetadata || codexModelCatalog.model_metadata;
+    const basePolicy = filter || (hostId === "local" && codexPlusModelNames().length
+      ? `local:${JSON.stringify(codexPlusModelNames())}` : "");
+    // 一次目录读取只序列化一次，避免每次扫描、每个集合反复遍历大型目录。
+    if (codexModelCatalogRuntime.metadata !== metadata) {
+      codexModelCatalogRuntime.metadata = metadata;
+      codexModelCatalogRuntime.metadataKey = JSON.stringify(metadata);
+    }
+    const metadataKey = codexModelCatalogRuntime.metadataKey;
     const policy = agentDefault ? `${basePolicy}:${agentDefault}` : basePolicy;
     const previous = codexPlusModelCollectionSnapshots.get(collection);
     let current = [...collection];
     let changed = false;
-    if (previous && previous.policy !== policy && sameModelCollection(current, previous.patched)) {
+    const policyChanged = previous && (previous.policy !== policy || previous.metadataKey !== metadataKey);
+    if (policyChanged && sameModelCollection(current, previous.patched)) {
       if (!sameModelCollection(current, previous.original)) {
         if (Array.isArray(collection)) collection.splice(0, collection.length, ...previous.original);
         else { collection.clear(); previous.original.forEach((item) => collection.add(item)); }
@@ -645,8 +690,8 @@
       }
     }
     if (!policy) codexPlusModelCollectionSnapshots.delete(collection);
-    else if (!previous || previous.policy !== policy || !sameModelCollection(current, previous.patched)) {
-      codexPlusModelCollectionSnapshots.set(collection, { policy, original: current, patched: null });
+    else if (!previous || policyChanged || !sameModelCollection(current, previous.patched)) {
+      codexPlusModelCollectionSnapshots.set(collection, { policy, metadataKey, original: current, patched: null });
     }
     return changed;
   }
@@ -1312,6 +1357,12 @@
 
   const codexColdResumeContexts = new WeakMap();
 
+  function codexThreadContextConfig(config, context) {
+    // 原生只在加载线程时读取卸载延迟。最后一个订阅退出且线程空闲后即可卸载，
+    // 否则下次改窗口要等默认的 60 秒；热 resume 时再传此项已无效。
+    return { thread_unload_delay_secs: 0, ...config, ...context.config };
+  }
+
   async function prepareCodexThreadContextStart(method, params, hostId, originalSendRequest = null) {
     if (hostId !== "local" || !codexPerModelContextEnabled()) return params;
     if (method === "send-cli-request-for-host" && params?.method) {
@@ -1330,7 +1381,7 @@
       // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
       if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       const context = await codexThreadRuntimeContext(params);
-      return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+      return context ? { ...params, config: codexThreadContextConfig(params.config, context) } : params;
     }
     // #3555：重启后用户点开旧会话，原生先发不带 config 的冷 thread/resume 把线程加载成 idle；
     // 若未在冷打开时一并写入上下文配置，随后的首轮发送（尤其在未观测到 tokenUsage 或有会话覆盖时）
@@ -1338,7 +1389,7 @@
     if (method === "thread/resume" && typeof originalSendRequest === "function"
         && !params?.excludeTurns && !params?.config?.model_context_window) {
       const { threadId } = codexThreadModelRequestState(method, params);
-      if (!threadId || window.__codexPlusThreadContexts?.has(threadId)) return params;
+      if (!threadId) return params;
       try {
         const read = await originalSendRequest(
           "thread/read",
@@ -1346,13 +1397,15 @@
           codexManagedSessionRecoveryOptions(),
         );
         if (read?.thread?.status?.type !== "notLoaded") return params;
+        // 切走后原生线程可能已经卸载，旧签名不能代表本次打开的配置。
+        window.__codexPlusThreadContexts?.delete(threadId);
         const modelHint = String(params?.model || read?.thread?.model || "").trim();
         const context = await codexThreadRuntimeContext(
           modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId },
           true,
         );
         if (!context) return params;
-        const nextParams = { ...params, config: { ...params.config, ...context.config } };
+        const nextParams = { ...params, config: codexThreadContextConfig(params.config, context) };
         codexColdResumeContexts.set(nextParams, {
           threadId,
           model: context.model,
@@ -1499,7 +1552,7 @@
         // 线程尚未加载：直接带 context.config 冷 resume，避免先无参加载再 thread/unsubscribe 等待 60 秒空闲卸载。
         resumeParams = codexThreadReloadParams(threadId, read.thread, { ...params, model: context.model });
         if (read.thread?.modelProvider) resumeParams.modelProvider = read.thread.modelProvider;
-        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams.config = codexThreadContextConfig(resumeParams.config, context);
         resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
         resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
         contexts.delete(threadId);
@@ -1513,7 +1566,7 @@
         }
         resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
         resumeParams.modelProvider = current.modelProvider;
-        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams.config = codexThreadContextConfig(resumeParams.config, context);
         resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
         resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
         contexts.delete(threadId);

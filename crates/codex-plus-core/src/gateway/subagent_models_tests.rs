@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway::store::{
-    AgentBinding, GatewayGroup, GatewayProvider, GroupMember, GroupMode, GroupSticky,
+    AgentBinding, AgentRole, GatewayGroup, GatewayProvider, GroupMember, GroupMode, GroupSticky,
+    MultiAgentRouting,
 };
 use crate::settings::{RelayMode, RelayProfile};
 use serde_json::json;
@@ -127,6 +128,41 @@ impl Fixture {
             )
             .unwrap();
     }
+
+    fn add_native_spawn_role(&self, child: &str, parent: &str, role: &str) {
+        let database = Connection::open(self.sqlite.join("state_5.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    agent_role TEXT NOT NULL
+                );
+                CREATE TABLE thread_spawn_edges (
+                    parent_thread_id TEXT NOT NULL,
+                    child_thread_id TEXT NOT NULL PRIMARY KEY,
+                    status TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO threads(id, source, agent_role) VALUES (?1, ?2, ?3)",
+                params![
+                    child,
+                    json!({"subagent":{"thread_spawn":{"parent_thread_id":parent}}}).to_string(),
+                    role
+                ],
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO thread_spawn_edges(parent_thread_id, child_thread_id, status)
+                 VALUES (?1, ?2, 'open')",
+                [parent, child],
+            )
+            .unwrap();
+    }
 }
 
 fn provider(id: &str) -> GatewayProvider {
@@ -171,6 +207,34 @@ fn gateway() -> GatewaySettings {
             ..Default::default()
         },
     );
+    gateway
+}
+
+fn role_gateway() -> GatewaySettings {
+    let mut gateway = gateway();
+    gateway.groups = [
+        ("coordinator-group", "inherit-a/gpt-6.1-sol"),
+        ("worker-group", "inherit-b/gpt-6.1-terra"),
+        ("reviewer-group", "inherit-a/gpt-6.1-terra"),
+    ]
+    .into_iter()
+    .map(|(id, model)| GatewayGroup {
+        id: id.into(),
+        name: id.into(),
+        members: vec![GroupMember {
+            model: model.into(),
+            weight: 1,
+        }],
+        ..Default::default()
+    })
+    .collect();
+    gateway.multi_agent_routing = MultiAgentRouting {
+        enabled: true,
+        route_codex_cli_tasks: false,
+        coordinator_group: "coordinator-group".into(),
+        worker_group: "worker-group".into(),
+        reviewer_group: "reviewer-group".into(),
+    };
     gateway
 }
 
@@ -271,6 +335,94 @@ fn follow_request_leaves_child_model_and_spawn_tools_untouched() {
 }
 
 #[test]
+fn follow_request_can_prefer_the_parent_provider_without_inheriting_its_model() {
+    let fixture = Fixture::new();
+    let mut gateway = gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    gateway.auto_models = true;
+    for provider in &mut gateway.providers {
+        provider.relay.model_list = "gpt-6.3-astra\ngpt-6.2-sol".into();
+    }
+    let parent = "inherit-b/gpt-6.3-astra";
+    fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+    let child = |gateway: &GatewaySettings, model: &str| {
+        fixture.apply(gateway, "child", "turn", Some(("parent", "turn")), model).unwrap()
+    };
+    let request = child(&gateway, "gpt-6.2-sol");
+    let model = request["model"].as_str().unwrap();
+    assert_eq!(model, "inherit-b/gpt-6.2-sol");
+    let plan = route::resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap();
+    assert!(!plan.candidates.is_empty());
+    for candidate in &plan.candidates {
+        assert_eq!(candidate.relay.id, "inherit-b");
+        assert_eq!(candidate.upstream_model, "gpt-6.2-sol");
+    }
+    // 同一子回合再次指定模型，不得沿用之前登记的模型；显式供应商和组也不改写。
+    for model in ["inherit-a/gpt-6.2-sol", "group/inherit-group"] {
+        assert_eq!(child(&gateway, model)["model"], model);
+    }
+    assert_eq!(child(&gateway, "gpt-6.3-astra")["model"], parent);
+    assert_eq!(child(&gateway, "gpt-6.2-sol")["model"], "inherit-b/gpt-6.2-sol");
+    gateway.subagent_model_follow_request = false;
+    fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+    assert_eq!(child(&gateway, "gpt-6.2-sol")["model"], parent);
+}
+
+#[test]
+fn parent_preference_respects_pool_rules_and_requires_a_confirmed_provider() {
+    let fixture = Fixture::new();
+    let mut gateway = gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    let model = "gpt-6.1-sol";
+    let child = |gateway: &GatewaySettings| {
+        fixture.apply(gateway, "child", "turn", Some(("parent", "turn")), model).unwrap()
+    };
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.bindings.get_mut("codex").unwrap().model = "inherit-b/gpt-6.1-terra".into();
+    for parent in ["", "group/inherit-group", "gpt-6.1-terra"] {
+        fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+        assert_eq!(child(&gateway)["model"], model);
+    }
+    fixture.apply(&gateway, "parent", "turn", None, "inherit-b/gpt-6.1-terra").unwrap();
+    gateway.auto_models = true;
+    gateway.auto_groups.entry(model.into()).or_default().member_order = vec!["inherit-a".into()];
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.auto_groups.clear();
+    gateway.bindings.get_mut("codex").unwrap().pool_exclude.push("inherit-b".into());
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.bindings.get_mut("codex").unwrap().pool_exclude.clear();
+    gateway.providers[1].relay.model = "gpt-6.1-terra".into();
+    gateway.providers[1].relay.model_list = "gpt-6.1-terra".into();
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.providers[1] = provider("inherit-b");
+    gateway.providers[0].relay.model_list.push_str("\ninherit-b/gpt-6.1-sol");
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.providers[0] = provider("inherit-a");
+    assert_eq!(child(&gateway)["model"], "inherit-b/gpt-6.1-sol");
+    mark_registry_unreliable(&fixture.registry).unwrap();
+    assert_eq!(child(&gateway)["model"], model);
+}
+
+#[test]
+fn parent_preference_does_not_override_role_groups_or_allow_a_second_reroute() {
+    let fixture = Fixture::new();
+    let mut gateway = role_gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    fixture.apply(&gateway, "parent", "turn", None, "inherit-b/gpt-6.1-terra").unwrap();
+    fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
+    let child = fixture.apply(&gateway, "child", "turn", Some(("parent", "turn")), "gpt-6.1-sol").unwrap();
+    assert_eq!(child["model"], "group/reviewer-group");
+    let headers = [("x-openai-subagent".into(), "collab_spawn".into())];
+    let session = ProxySessionHeaders { client_identity: &headers, ..Default::default() };
+    assert!(pinned_child(&gateway, &ToolId::Codex, session, "group/reviewer-group"));
+    assert!(pinned_child(&gateway, &ToolId::Codex, session, "inherit-b/gpt-6.1-sol"));
+    assert!(!pinned_child(&gateway, &ToolId::Codex, session, "gpt-6.1-sol"));
+}
+
+#[test]
 fn aggregate_identity_preserves_group_and_tracks_manual_selection() {
     let fixture = Fixture::new();
     let mut gateway = gateway();
@@ -363,6 +515,237 @@ fn persisted_native_spawn_metadata_overrides_a_preselected_supplier() {
             .unwrap();
         assert_eq!(child["model"], "group/inherit-group");
     }
+}
+
+#[test]
+fn role_routing_uses_codex_groups_for_save_cli_and_native_spawn() {
+    let fixture = Fixture::new();
+    let mut gateway = role_gateway();
+    let mut shared = gateway.groups[0].clone();
+    shared.id = "shared".into();
+    let mut review = gateway.groups[2].clone();
+    review.id = "codex-review".into();
+    gateway.groups = vec![shared];
+    gateway.agent_groups.insert("codex".into(), vec![review]);
+    let routing = MultiAgentRouting {
+        enabled: true,
+        route_codex_cli_tasks: true,
+        coordinator_group: "codex-review".into(),
+        worker_group: "codex-review".into(),
+        reviewer_group: "codex-review".into(),
+    };
+    routing.validate_for_codex(&gateway).unwrap();
+    gateway.multi_agent_routing = routing;
+    assert_eq!(gateway.groups[0].id, "shared");
+    assert_eq!(gateway.codex_cli_role_model("codex-review").unwrap(), "group/codex-review");
+    assert!(gateway.codex_cli_role_model("shared").is_err());
+    fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
+    let apply_child = |gateway: &GatewaySettings| {
+        fixture.apply_explicit(gateway, "child", "turn", Some(("parent", "turn")), "group/shared")
+    };
+    assert_eq!(apply_child(&gateway).unwrap()["model"], "group/codex-review");
+
+    gateway.multi_agent_routing.route_codex_cli_tasks = false;
+    assert!(gateway.codex_cli_role_model("codex-review").is_err());
+    gateway.multi_agent_routing.reviewer_group = "shared".into();
+    assert!(gateway.multi_agent_routing.validate_for_codex(&gateway).is_err());
+    assert!(apply_child(&gateway).is_err());
+    gateway.multi_agent_routing.enabled = false;
+    gateway.multi_agent_routing.route_codex_cli_tasks = true;
+    assert!(gateway.multi_agent_routing.validate_for_codex(&gateway).is_err());
+    gateway.agent_groups.get_mut("codex").unwrap().clear();
+    assert!(gateway.codex_cli_role_model("shared").is_err());
+    gateway.agent_groups.remove("codex");
+    assert_eq!(gateway.codex_cli_role_model("shared").unwrap(), "group/shared");
+}
+
+#[test]
+fn native_spawn_role_routes_to_its_gateway_group() {
+    let fixture = Fixture::new();
+    let mut gateway = role_gateway();
+    gateway.agent_groups.insert(
+        "codex".into(),
+        vec![
+            GatewayGroup {
+                id: "codex-coordinator-group".into(),
+                name: "Codex Coordinator".into(),
+                members: vec![GroupMember {
+                    model: "inherit-b/gpt-6.1-sol".into(),
+                    weight: 1,
+                }],
+                ..Default::default()
+            },
+            GatewayGroup {
+                id: "codex-review-group".into(),
+                name: "Codex Review".into(),
+                members: vec![GroupMember {
+                    model: "inherit-a/gpt-6.1-terra".into(),
+                    weight: 1,
+                }],
+                ..Default::default()
+            },
+        ],
+    );
+    gateway.multi_agent_routing.coordinator_group = "codex-coordinator-group".into();
+    gateway.multi_agent_routing.reviewer_group = "codex-review-group".into();
+    fixture
+        .apply(&gateway, "parent", "turn", None, "group/codex-coordinator-group")
+        .unwrap();
+    fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
+    let child = fixture
+        .apply_explicit(
+            &gateway,
+            "child",
+            "turn",
+            Some(("parent", "turn")),
+            "group/codex-coordinator-group",
+        )
+        .unwrap();
+    assert_eq!(child["model"], "group/codex-review-group");
+    assert_eq!(
+        AgentRole::parse("codex_plus_reviewer"),
+        Some(AgentRole::Reviewer)
+    );
+}
+
+#[test]
+fn role_config_sync_preserves_user_agents_and_removes_only_managed_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("codex-plus-state");
+    std::fs::create_dir_all(&home).unwrap();
+    let config_before =
+        "model = 'keep-model'\n\n[agents.user_agent]\ndescription = 'User owned'\n";
+    std::fs::write(home.join("config.toml"), config_before).unwrap();
+    let mut routing = role_gateway().multi_agent_routing;
+
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    let worker_file = home.join("agents").join("codex_plus_worker.toml");
+    let worker: toml_edit::DocumentMut = std::fs::read_to_string(&worker_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(worker["name"].as_str(), Some("codex_plus_worker"));
+    assert_eq!(worker["model"].as_str(), Some("group/worker-group"));
+    assert!(
+        worker["developer_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("execution worker")
+    );
+
+    routing.worker_group = "new-worker-group".into();
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    let updated_worker: toml_edit::DocumentMut = std::fs::read_to_string(&worker_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        updated_worker["model"].as_str(),
+        Some("group/new-worker-group")
+    );
+
+    routing.enabled = false;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        config_before
+    );
+    assert!(!worker_file.exists(), "停用只移除本功能创建的角色文件");
+    assert!(!state.join(ROLE_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn role_config_sync_never_adopts_an_identical_preexisting_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let agents = home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let name = "codex_plus_worker.toml";
+    let original = role_config_text(AgentRole::Worker, "worker-group");
+    std::fs::write(agents.join(name), &original).unwrap();
+    let mut routing = role_gateway().multi_agent_routing;
+    for _ in 0..2 {
+        sync_agent_role_configs(&home, &state, &routing).unwrap();
+        let manifest: ManagedRoleConfigs =
+            serde_json::from_slice(&std::fs::read(state.join(ROLE_MANIFEST_FILE)).unwrap()).unwrap();
+        assert!(!manifest.files.contains_key(name));
+        assert_eq!(manifest.files.len(), 2);
+    }
+    routing.worker_group = "changed".into();
+    assert!(sync_agent_role_configs(&home, &state, &routing).is_err());
+    routing.enabled = false;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    assert_eq!(std::fs::read_to_string(agents.join(name)).unwrap(), original);
+    assert!(!agents.join("codex_plus_reviewer.toml").exists());
+    assert!(!agents.join("codex_plus_coordinator.toml").exists());
+}
+
+#[test]
+fn role_config_sync_rejects_user_name_collisions_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("codex-plus-state");
+    let role_dir = home.join("agents");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    let before = "name = 'codex_plus_reviewer'\ndescription = 'User owned'\n";
+    std::fs::write(role_dir.join("codex_plus_reviewer.toml"), before).unwrap();
+    assert!(
+        sync_agent_role_configs(&home, &state, &role_gateway().multi_agent_routing).is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(role_dir.join("codex_plus_reviewer.toml")).unwrap(),
+        before
+    );
+    assert!(!role_dir.join("codex_plus_coordinator.toml").exists());
+    assert!(!state.join(ROLE_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn role_config_sync_refuses_to_remove_a_user_edited_managed_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("codex-plus-state");
+    let routing = role_gateway().multi_agent_routing;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+
+    let worker_file = home.join("agents").join("codex_plus_worker.toml");
+    let edited = format!(
+        "{}\n# user addition\n",
+        std::fs::read_to_string(&worker_file).unwrap()
+    );
+    std::fs::write(&worker_file, &edited).unwrap();
+    let disabled = MultiAgentRouting::default();
+    assert!(sync_agent_role_configs(&home, &state, &disabled).is_err());
+    assert_eq!(std::fs::read_to_string(&worker_file).unwrap(), edited);
+    assert!(state.join(ROLE_MANIFEST_FILE).is_file());
+}
+
+#[test]
+fn role_config_sync_keeps_preexisting_matching_user_file_after_disable() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("codex-plus-state");
+    let role_dir = home.join("agents");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    let reviewer = role_dir.join("codex_plus_reviewer.toml");
+    let original = role_config_text(AgentRole::Reviewer, "reviewer-group");
+    std::fs::write(&reviewer, &original).unwrap();
+
+    let routing = role_gateway().multi_agent_routing;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    sync_agent_role_configs(&home, &state, &MultiAgentRouting::default()).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&reviewer).unwrap(), original);
+    assert!(
+        !role_dir.join("codex_plus_coordinator.toml").exists(),
+        "本次启用创建的协调者配置应在停用时清理"
+    );
+    assert!(
+        !role_dir.join("codex_plus_worker.toml").exists(),
+        "本次启用创建的执行者配置应在停用时清理"
+    );
 }
 
 #[test]
@@ -1283,16 +1666,49 @@ fn unavailable_parent_provider_does_not_fall_back_to_another_supplier() {
 fn spawn_tool_guidance_preserves_complete_identity_without_duplicate_policy() {
     let mut tools = json!([
         {"type":"namespace","name":"multi_agent_v1","tools":[
-            {"type":"function","name":"spawn_agent","description":"Spawn a sub-agent."}]},
+            {"type":"function","name":"spawn_agent","description":"Spawn a sub-agent.",
+             "parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}}]},
+        {"type":"namespace","name":"multi_agent_v2","tools":[
+            {"type":"function","name":"spawn_agent","description":"Spawn a sub-agent.",
+             "parameters":{"type":"object","properties":{"task_name":{"type":"string"},"message":{"type":"string"}},"required":["task_name","message"],"additionalProperties":false}}]},
         {"type":"namespace","name":"unrelated","tools":[
             {"type":"function","name":"spawn_agent","description":"Unrelated tool."}]}
     ]);
-    patch_spawn_tools(&mut tools, "group/inherit-group", false);
-    patch_spawn_tools(&mut tools, "group/inherit-group", false);
+    patch_spawn_tools(&mut tools, Some("group/inherit-group"), false, true);
+    patch_spawn_tools(&mut tools, Some("group/inherit-group"), false, true);
     let description = tools[0]["tools"][0]["description"].as_str().unwrap();
     assert_eq!(description.matches(POLICY_MARKER).count(), 1);
     assert!(description.contains("group/inherit-group"));
-    assert_eq!(tools[1]["tools"][0]["description"], "Unrelated tool.");
+    assert!(description.contains("agent_type=codex_plus_coordinator"));
+    assert!(description.contains("agent_type=codex_plus_worker"));
+    assert!(description.contains("agent_type=codex_plus_reviewer"));
+    assert_eq!(
+        tools[0]["tools"][0]["parameters"]["properties"]["agent_type"]["type"],
+        "string"
+    );
+    assert_eq!(
+        tools[1]["tools"][0]["parameters"]["properties"]["agent_type"]["type"],
+        "string"
+    );
+    assert_eq!(tools[2]["tools"][0]["description"], "Unrelated tool.");
+
+    let mut inherited_only = json!([{
+        "type":"namespace","name":"multi_agent_v1","tools":[{
+            "type":"function","name":"spawn_agent","description":"Spawn a sub-agent.",
+            "parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}
+        }]
+    }]);
+    patch_spawn_tools(
+        &mut inherited_only,
+        Some("group/inherit-group"),
+        false,
+        false,
+    );
+    assert!(
+        inherited_only[0]["tools"][0]["parameters"]["properties"]
+            .get("agent_type")
+            .is_none()
+    );
 }
 
 #[test]

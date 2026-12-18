@@ -8,6 +8,7 @@ import type { ExtensionHost } from "./extension-host-model";
 import type { LocalSessionFilter, ManagedSession, SessionProjectCount, SessionSourceGroupSummary, SessionSourceRule } from "./management-model";
 import type { WhaleBalanceSettings } from "./whale-settings";
 import type { DictationSettings } from "./dictation-settings";
+import type { WebSearchSettings } from "./web-search-settings";
 import type { RelayModelRoute } from "./model-routes";
 import type { RelayApiKey } from "./provider-api-keys";
 import type { FrontendRecoveryReport } from "./history-recovery-report";
@@ -83,6 +84,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
   dictation: DictationSettings;
+  webSearch: WebSearchSettings;
   providerSyncEnabled: boolean;
   /** 「启动前修复会话索引」与 providerSyncEnabled 分开（#2846）：只补投影、不改会话归属。 */
   sessionIndexRepairEnabled?: boolean;
@@ -160,6 +162,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
   protocolProxyAutoRetry: boolean;
   protocolProxyAutoRetryMaxAttempts: number;
+  /** 重试次数 0 的语义版本；缺省仅用于导入旧配置的迁移判断。 */
+  protocolProxyAutoRetryAttemptsVersion?: number;
   protocolProxyAutoRetryIntervalSeconds: number;
   /** 命中这些上游 HTTP 状态码时由代理退避重发；空数组表示不重试。与 Rust `protocol_proxy_auto_retry_status_codes` 对应。 */
   protocolProxyAutoRetryStatusCodes: number[];
@@ -170,8 +174,12 @@ export type BackendSettings = WhaleBalanceSettings & {
   protocolProxyMapUnlistedModels: boolean;
   /** 本地协议代理单次请求体上限（MiB，32~512，默认 128）。与 Rust `helper_max_request_body_mib` 对应。 */
   helperMaxRequestBodyMib: number;
-  /** 模型请求等上游响应头的上限（秒）：null 沿用内置默认（流式 120s / 非流式与压缩 600s）；0 关闭响应头超时；正数按 120~86400 夹取。覆盖流式与非流式模型请求，仍保留 5s 建连兜底。与 Rust `upstream_stream_header_timeout_secs` 对应。 */
+  /** 模型请求等上游响应头的上限（秒）：null 沿用内置默认（流式 120s / 非流式与压缩 600s）；0 关闭响应头超时；正数按 120~86400 夹取。建连阶段由 upstreamConnectTimeoutSecs 单独控制（默认 5s，0 关闭）。 */
   upstreamStreamHeaderTimeoutSecs: number | null;
+  /** 协议代理和网关模型请求 TCP/TLS 建连超时（秒），不影响模型列表、余额等辅助请求；0 表示不单独限制连接阶段。 */
+  upstreamConnectTimeoutSecs: number;
+  /** 流式响应相邻数据块之间的空闲超时（秒，30~3600）。 */
+  upstreamStreamIdleTimeoutSecs: number;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;
   codexAppStepwiseEnabled: boolean;
@@ -424,6 +432,8 @@ export type UserScriptInventory = {
     kind?: "script" | "package";
     package?: {
       id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
+      author?: string; repo?: string; preview?: string; screenshots?: string[]; readme?: boolean;
+      channel?: "community" | "curated" | "official" | "local";
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;
@@ -473,6 +483,9 @@ type RequestLogAttemptDetail = {
 };
 
 export type RequestLogEntry = {
+  purpose?: "memoryExtract" | "memoryConsolidation" | "threadTitle" | "memory_extract" | "memory_consolidation" | "title" | null;
+  route?: import("./gateway-model").RouteRecordView | null;
+  locallyRejected?: boolean;
   id: string;
   /** 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的记录为空。 */
   agent?: string | null;
@@ -512,6 +525,8 @@ export type RequestLogEntry = {
   cacheHitRatio?: number | null;
   /** 按供应商里填的价格估算的费用（后端读日志时补上；没填价格时没有）。 */
   cost?: UsageCost | null;
+  /** 本条请求是否在内存抓包缓存里有完整报文（用于检视与重放）。 */
+  hasCapture?: boolean;
 };
 
 export type SettingsResult = CommandResult<SettingsPayload>;
@@ -716,6 +731,12 @@ export type ProviderImportRequest = {
   authContents: string;
   /** 空为直连模式供应商；"pool" 为网关共享供应商。 */
   target?: string;
+  /** 可选默认模型。 */
+  model?: string;
+  /** 可选模型列表。 */
+  modelList?: string;
+  /** 可选代理地址。 */
+  proxy?: string;
 };
 
 export type EnvConflict = {
@@ -1010,7 +1031,7 @@ export type Actions = {
   refreshLiveContextEntries: () => Promise<LiveContextEntriesResult | null>;
   syncLiveContextEntries: (settings: BackendSettings, silent?: boolean) => Promise<LiveContextEntriesResult | null>;
   refreshAds: () => Promise<void>;
-  refreshScriptMarket: (silent?: boolean, preserveRuntime?: boolean, force?: boolean) => Promise<void>;
+  refreshScriptMarket: (silent?: boolean, force?: boolean) => Promise<void>;
   refreshUserScriptInventory: () => Promise<SettingsResult | null>;
   reloadUserScripts: () => Promise<void>;
   installMarketScript: (id: string) => Promise<void>;
@@ -1046,7 +1067,8 @@ export type Actions = {
   switchPureApiMode: () => Promise<void>;
   refreshLogs: () => Promise<void>;
   clearLogs: () => Promise<void>;
-  refreshDiagnostics: () => Promise<void>;
+  revealDiagnosticLog: () => Promise<void>;
+  refreshDiagnostics: (mode?: "normal" | "windowsCrashes" | "layout") => Promise<void>;
   showMessage: (title: string, message: string, status?: Status) => Promise<void>;
   copyLogs: () => Promise<void>;
   copyDiagnostics: () => Promise<void>;

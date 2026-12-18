@@ -6,29 +6,38 @@ mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
+mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
+mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
 mod gateway_commands;
+mod gateway_extras_commands;
 mod global_dictation;
 pub mod install;
 mod lightweight;
+mod layout_snapshot;
 mod multi_agent_evidence_commands;
 mod multi_agent_roundtrip_commands;
+mod prompt_presets_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod remote_control_worker;
+mod request_inspect_commands;
+mod resource_import_commands;
 mod runtime_health;
 mod session_retention;
 mod skill_backup_usage;
 mod tray_panel;
 mod shutdown_watchdog;
+#[cfg(any(windows, test))]
+mod windows_crash_summary;
 pub mod weixin_connect_bridge;
 pub mod dream_skin_bridge;
 
@@ -223,17 +232,21 @@ pub fn run_computer_use_cli(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Codex 拓展页的「社区 / 我发布的 / dsh 插件」分栏、Codex 里的「微信连接」页与「皮肤」分区：实现在管理器里，
-/// 经 helper 桥接分发给页面。helper 跑在本进程里，登记一次即可。
-fn register_codex_bridge_routes() {
+/// 普通实例和多开 worker 各自运行 helper，都需要拓展列表、封面与发布入口。
+fn register_extension_market_routes() {
     use codex_plus_core::routes::{HostRouteHandler, register_host_route};
     let community: HostRouteHandler = std::sync::Arc::new(|payload| Box::pin(extension_community_commands::bridge_request(payload)));
     let published: HostRouteHandler = std::sync::Arc::new(|payload| Box::pin(extension_publish_commands::bridge_request(payload)));
+    register_host_route("/extension-market/community", community);
+    register_host_route("/extension-market/published", published);
+}
+
+fn register_codex_bridge_routes() {
+    use codex_plus_core::routes::{HostRouteHandler, register_host_route};
+    register_extension_market_routes();
     let dsh: HostRouteHandler = std::sync::Arc::new(|payload| Box::pin(dsh_plugin_commands::bridge_request(payload)));
     // 扫码会话和运行中的微信连接都在本进程内存里，与管理器微信页共用同一组命令函数。
     let weixin: HostRouteHandler = std::sync::Arc::new(|payload| Box::pin(weixin_connect_bridge::bridge_request(payload)));
-    register_host_route("/extension-market/community", community);
-    register_host_route("/extension-market/published", published);
     register_host_route("/extension-market/dsh", dsh);
     register_host_route(codex_plus_core::connect::page::BRIDGE_ROUTE, weixin);
     // 皮肤只在 Codex 里有界面：主题库、市场、激活、恢复都调管理器原来的命令函数。
@@ -341,6 +354,13 @@ pub fn run() {
     let app_result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            // 必须先于自动启动 Codex 和供应商配置恢复，否则新会话仍会拉起旧版拓展工具。
+            if let Err(error) = extension_creator_commands::sync_on_startup() {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "extension_creator.path_sync_failed",
+                    serde_json::json!({ "message": error.to_string() }),
+                );
+            }
             let url = if show_update {
                 "/index.html?showUpdate=1"
             } else {
@@ -361,6 +381,12 @@ pub fn run() {
                     gateway_commands::notify_settings_changed();
                 },
             );
+            let scripts_app = app.handle().clone();
+            codex_plus_core::user_scripts::on_user_scripts_changed(move |published_changed| {
+                if let Err(error) = scripts_app.emit("codex-plus-user-scripts-changed", published_changed) {
+                    eprintln!("通知管理器刷新拓展状态失败：{error}");
+                }
+            });
             // Codex 页面里的「供应商」页经 bridge 调这里的保存 / 切换（core `provider_page`）。
             codex_plus_core::provider_page::set_provider_page_host(commands::provider_page_host());
             // Codex 设置页里的「全局听写热键」经 bridge 调这里保存并重新注册（热键回调在管理器进程里）。
@@ -502,6 +528,12 @@ pub fn run() {
             agent_launch_commands::open_agent_terminal,
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
+            cloud_sync_commands::cloud_sync_request,
+            dynamic_route_commands::dynamic_route_request,
+            gateway_extras_commands::gateway_extras_request,
+            prompt_presets_commands::prompt_presets_request,
+            request_inspect_commands::request_inspect_request,
+            resource_import_commands::resource_import_request,
             gateway_commands::load_gateway,
             multi_agent_evidence_commands::preview_multi_agent_evidence,
             multi_agent_evidence_commands::export_multi_agent_evidence,
@@ -530,6 +562,7 @@ pub fn run() {
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
             gateway_commands::save_gateway_options,
+            gateway_commands::save_gateway_multi_agent_routing,
             gateway_commands::load_gateway_port,
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,
@@ -564,6 +597,7 @@ pub fn run() {
             gateway_commands::load_gateway_quota_history,
             gateway_commands::load_gateway_quota_value,
             gateway_commands::sync_gateway_provider_prices,
+            gateway_commands::set_gateway_responses_files,
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
@@ -614,6 +648,7 @@ pub fn run() {
             commands::weixin_connect_qr_status,
             commands::weixin_connect_catalog,
             commands::weixin_connect_projects,
+            commands::weixin_connect_check_import_directory,
             commands::weixin_connect_reset_session,
             commands::weixin_connect_status,
             commands::weixin_connect_start,
@@ -841,7 +876,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_resource_import_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -893,6 +928,35 @@ pub fn handle_extension_install_url(url: &str) -> bool {
                 serde_json::json!({
                     "error": error.to_string()
                 }),
+            );
+            false
+        }
+    }
+}
+
+/// 网页资源一键导入链接（MCP / Skill / 提示词：`codexplusplus://v1/import/{mcp,skill,prompt}?…`）：
+/// 存为待确认导入，界面读到后弹出确认框，绝不静默写入。
+pub fn handle_resource_import_url(url: &str) -> bool {
+    if !codex_plus_core::resource_import_link::is_resource_import_url(url) {
+        return false;
+    }
+    match codex_plus_core::resource_import_link::save_pending_resource_import_from_url(url) {
+        Ok(request) => {
+            let kind = match &request {
+                codex_plus_core::resource_import_link::ResourceImportRequest::Mcp(_) => "mcp",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Skill(_) => "skill",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Prompt(_) => "prompt",
+            };
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.pending",
+                serde_json::json!({ "kind": kind }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.failed",
+                serde_json::json!({ "error": error.to_string() }),
             );
             false
         }

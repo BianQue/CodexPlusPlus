@@ -16,6 +16,9 @@ import {
   GROUP_MODEL_PREFIX,
   bindingFromDraft,
   disabledGroup,
+  strictTargetAvailable,
+  memoryTargetFromPicker,
+  type MemoryTarget,
   draftFromBinding,
   modelDisplay,
   ownPickerSection,
@@ -572,6 +575,7 @@ function AgentDetail({
   /** 去对应 Agent 的供应商页管理（弹窗里是关掉弹窗再去）。 */
   onManage: (agent?: string) => void;
 }) {
+  const { openImageSettings } = useContext(GatewayNavContext);
   // 「Agent 接入」页里 Claude Desktop 的绑定 id 是 `claude-desktop`；`claude` 是 Claude Code（命令行），
   // 两行都要能展开档位，但只有前者有本地启动器。
   const isClaude = agent.agent === "claude" || agent.agent === "claude-desktop";
@@ -771,6 +775,50 @@ function AgentDetail({
               payload={payload}
               value={draft.autoReviewModel}
             />
+          </SetLine>
+        ) : null}
+        {/* Codex 记忆提取与整合（#3718）：分别托管 config.toml 的 [memories].extract_model / consolidation_model 并严格路由，不静默回退。 */}
+        {agent.agent === "codex" ? (
+          <SetLine
+            hint={t("记忆提取用；不指定时保持 Codex 默认")}
+            title={t("记忆提取模型")}
+            tooltip={t("指定后自动管理 config.toml 中 [memories] 的 extract_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.memoryExtractTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryExtractModel: model, memoryExtractTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.memoryExtractModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" ? (
+          <SetLine
+            hint={t("记忆整合用；不指定时保持 Codex 默认")}
+            title={t("记忆整合模型")}
+            tooltip={t("指定后自动管理 config.toml 中 [memories] 的 consolidation_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.memoryConsolidationTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryConsolidationModel: model, memoryConsolidationTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.memoryConsolidationModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" && openImageSettings ? (
+          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
+            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
           </SetLine>
         ) : null}
         <SetLine hint={t("池里没有的模型名怎么处理")} title={t("未知模型名")}>
@@ -1575,22 +1623,39 @@ function TierPicker({
   onManageProviders,
   emptyLabel,
   inactiveBlocksRequest = false,
+  pinProvider = false,
+  memoryTarget,
 }: {
   label: string;
   value: string;
   payload: GatewayPayload | null;
   exclude: string[];
-  onPick: (model: string) => void;
+  onPick: (model: string, target?: MemoryTarget) => void;
+  memoryTarget?: MemoryTarget;
   onManageProviders?: () => void;
   /** 没选时显示的文字；默认「同默认模型」。 */
   emptyLabel?: string;
   inactiveBlocksRequest?: boolean;
+  /** 选供应商下的模型时始终固定为 `<供应商 id>/<模型>`，并在按钮上显示供应商名。 */
+  pinProvider?: boolean;
 }) {
   const empty = emptyLabel ?? t("同默认模型");
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const display = value ? modelDisplay(payload, value, exclude) : null;
-  const inactive = disabledGroup(payload, value);
+  const selection = memoryTarget?.kind === "provider" ? memoryTarget : undefined;
+  const display = value ? modelDisplay(payload, value, exclude, selection) : null;
+  const inactive = disabledGroup(payload, value, selection);
+  const unavailable = Boolean(pinProvider && value && !inactive && !strictTargetAvailable(payload, value, exclude, memoryTarget));
+  const buttonText = display
+    ? pinProvider && !display.group && !display.auto && display.sub
+      ? `${display.title} · ${display.sub}`
+      : display.title
+    : empty;
+  const buttonTitle = inactive
+    ? tf(inactiveBlocksRequest ? "模型组「{0}」已停用，请选择其他模型" : "模型组「{0}」已停用，当前使用默认模型", [inactive.name])
+    : unavailable
+      ? t("所选供应商或模型当前不可用，请求将直接报错，请重新选择")
+      : undefined;
   const head = (
     <button className="gw-mp-action" data-active={!value} onClick={() => { setOpen(false); onPick(""); }} title={t("跟随这一行选的模型")} type="button">
       <span className="gw-tier-default">=</span>
@@ -1600,10 +1665,10 @@ function TierPicker({
   );
   return (
     <>
-      <button aria-expanded={open} className="gw-tier-button" onClick={() => setOpen(!open)} ref={buttonRef} title={inactive ? tf(inactiveBlocksRequest ? "模型组「{0}」已停用，请选择其他模型" : "模型组「{0}」已停用，当前使用默认模型", [inactive.name]) : undefined} type="button">
+      <button aria-expanded={open} className="gw-tier-button" onClick={() => setOpen(!open)} ref={buttonRef} title={buttonTitle} type="button">
         {label ? <em>{label}</em> : null}
         {display ? <ModelViewGlyph view={display} /> : null}
-        <span>{display ? display.title : empty}{inactive ? ` · ${t("已停用")}` : ""}</span>
+        <span>{buttonText}{inactive ? ` · ${t("已停用")}` : unavailable ? ` · ${t("已不可用")}` : ""}</span>
         {display ? <AutoTag view={display} /> : null}
         <ChevronDown className="h-3.5 w-3.5" />
       </button>
@@ -1614,9 +1679,11 @@ function TierPicker({
           onManageProviders={onManageProviders ? () => { setOpen(false); onManageProviders(); } : undefined}
           onPick={(item) => {
             setOpen(false);
-            onPick(item.model);
+            if (pinProvider) onPick(item.providerModel ?? item.model, memoryTargetFromPicker(item, memoryTarget));
+            else onPick(item.model);
           }}
           payload={payload}
+          selectedModelSelection={selection}
           selectedModel={value}
         />
       </Floating>

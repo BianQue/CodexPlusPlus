@@ -792,6 +792,21 @@ impl DefaultModelSelection {
     }
 }
 
+/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MemoryTarget {
+    Provider {
+        #[serde(flatten)]
+        selection: DefaultModelSelection,
+        /// 仅由选择器显式重选时传入，旧页面回写草稿不能解除删除标记。
+        #[serde(default, skip_serializing)]
+        reselect: bool,
+    },
+    Group,
+    Auto,
+}
+
 /// 一个 Agent 的网关绑定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -838,6 +853,20 @@ pub struct AgentBinding {
     /// 改发到压缩模型时单独用的推理强度（如 low）；空串表示沿用原请求的推理强度。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compaction_reasoning_effort: String,
+    /// 记忆提取模型（#3718，目前只有 Codex 用）：启用后在 config.toml 的 `[memories]` 写入
+    /// 托管 slug `cpx-memory/extract`，网关按该字段精确路由（`<供应商 id>/<模型>`、裸模型名或
+    /// `group/<组 id>`）；目标不可用时返回明确错误，不静默回退到其他供应商或默认模型。
+    /// 空串表示未指定，维持 Codex 现有默认行为。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_extract_target: Option<MemoryTarget>,
+    /// 记忆整合模型（#3718，目前只有 Codex 用）：启用后在 config.toml 的 `[memories]` 写入
+    /// 托管 slug `cpx-memory/consolidation`，语义同 `memory_extract_model`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_consolidation_target: Option<MemoryTarget>,
     /// 写给 Agent 的上下文窗口（Claude Code 的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -875,6 +904,10 @@ impl Default for AgentBinding {
             title_model: String::new(),
             compaction_model: String::new(),
             compaction_reasoning_effort: String::new(),
+            memory_extract_model: String::new(),
+            memory_extract_target: None,
+            memory_consolidation_model: String::new(),
+            memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
             pool_exclude: Vec::new(),
@@ -958,6 +991,67 @@ impl Default for KeyPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Coordinator,
+    Worker,
+    Reviewer,
+}
+
+impl AgentRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "coordinator" | "codex_plus_coordinator" => Some(Self::Coordinator),
+            "worker" | "codex_plus_worker" => Some(Self::Worker),
+            "reviewer" | "codex_plus_reviewer" => Some(Self::Reviewer),
+            _ => None,
+        }
+    }
+
+    pub fn agent_type(self) -> &'static str {
+        match self {
+            Self::Coordinator => "codex_plus_coordinator",
+            Self::Worker => "codex_plus_worker",
+            Self::Reviewer => "codex_plus_reviewer",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiAgentRouting {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// 只把经 Codex++ 委派的 Codex CLI 子任务按角色模型组启动。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_codex_cli_tasks: bool,
+    #[serde(default)]
+    pub coordinator_group: String,
+    #[serde(default)]
+    pub worker_group: String,
+    #[serde(default)]
+    pub reviewer_group: String,
+}
+
+impl MultiAgentRouting {
+    pub fn group_for(&self, role: AgentRole) -> &str {
+        match role {
+            AgentRole::Coordinator => &self.coordinator_group,
+            AgentRole::Worker => &self.worker_group,
+            AgentRole::Reviewer => &self.reviewer_group,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySettings {
@@ -1035,6 +1129,9 @@ pub struct GatewaySettings {
     /// `off` 是关闭，其余是 `<供应商 id>/<模型>`。不放在 [`AgentBinding`] 里：界面保存绑定时整份替换。
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "BTreeMap::is_empty")]
     pub image_models: BTreeMap<String, String>,
+    /// Codex 原生生图没有 MCP 条目，单独保存开关，停用时仍保留指定模型。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_image_disabled: bool,
     /// 生图结果只给链接时原样转发、不下载成图片数据的 Agent（默认都转，见 [`Self::inline_image_urls_for`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_keep_urls: Vec<String>,
@@ -1052,12 +1149,39 @@ pub struct GatewaySettings {
     /// 描述里加继承指引）；打开后按请求里的模型发送，不改写也不注入指引。
     #[serde(default, skip_serializing_if = "is_false")]
     pub subagent_model_follow_request: bool,
+    /// 仅在按请求模型发送时，裸模型优先选明确指定的父回合供应商（#3743）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subagent_prefer_parent_provider: bool,
     /// 敏感数据脱敏与还原配置（#3181）：默认关闭。
     #[serde(
         default,
         skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
     )]
     pub redaction: crate::gateway::redaction::RedactionSettings,
+    /// 原生子智能体与显式使用 Codex++ Gateway 的 Codex CLI 协作角色路由；默认关闭。
+    #[serde(default, skip_serializing_if = "is_default_multi_agent_routing")]
+    pub multi_agent_routing: MultiAgentRouting,
+    /// 请求报文抓包与重放开关（默认关闭，仅存内存环形缓冲区，重启清空）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_capture: bool,
+    /// 动态路由（规则路由与可选意图分类）：默认关闭。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::dynamic_route::DynamicRoutingSettings::is_default"
+    )]
+    pub dynamic_routing: crate::gateway::dynamic_route::DynamicRoutingSettings,
+    /// 工具输出省 Token 压缩（保守白名单，默认关闭）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::tool_compress::ToolOutputCompressionSettings::is_default"
+    )]
+    pub tool_output_compression: crate::gateway::tool_compress::ToolOutputCompressionSettings,
+    /// OpenTelemetry OTLP/HTTP JSON 指标与追踪导出（默认关闭）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::otlp::OtlpSettings::is_default"
+    )]
+    pub otlp: crate::gateway::otlp::OtlpSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1106,11 +1230,18 @@ impl Default for GatewaySettings {
             auto_groups: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
+            codex_image_disabled: false,
             image_keep_urls: Vec::new(),
             image_config: crate::gateway::images::ImageGenerationConfig::default(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
+            subagent_prefer_parent_provider: false,
             redaction: crate::gateway::redaction::RedactionSettings::default(),
+            multi_agent_routing: MultiAgentRouting::default(),
+            body_capture: false,
+            dynamic_routing: crate::gateway::dynamic_route::DynamicRoutingSettings::default(),
+            tool_output_compression: crate::gateway::tool_compress::ToolOutputCompressionSettings::default(),
+            otlp: crate::gateway::otlp::OtlpSettings::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
@@ -1126,6 +1257,10 @@ pub fn group_owner(agent: &str) -> &str {
         "claude-desktop-local" => "claude-desktop",
         other => other,
     }
+}
+
+fn is_default_multi_agent_routing(value: &MultiAgentRouting) -> bool {
+    value == &MultiAgentRouting::default()
 }
 
 impl GatewaySettings {
@@ -1254,6 +1389,9 @@ impl GatewaySettings {
 
     /// 某个 Agent 的生图模型设置（空串是自动）。
     pub fn image_model_for(&self, agent: &ToolId) -> &str {
+        if *agent == ToolId::Codex && self.codex_image_disabled {
+            return super::images::IMAGE_OFF;
+        }
         self.image_models
             .get(agent.as_str())
             .map(String::as_str)
@@ -1492,6 +1630,10 @@ impl GatewayStore {
     /// 文件还不存在时不为此新建（没用过本地服务的不多出一个文件），引用照样现算。
     pub fn load(&self) -> anyhow::Result<GatewaySettings> {
         let (settings, report) = read_store(&self.path)?;
+        if self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
+        }
         if report.changed
             && self.path.is_file()
             && let Some(guard) = self.try_lock()
@@ -1501,6 +1643,10 @@ impl GatewayStore {
                 write_store(&self.path, &fresh)?;
                 forget_removed(&report);
             }
+            if self.path == Self::default_path() {
+                crate::gateway::capture::set_enabled(fresh.body_capture);
+                crate::gateway::otlp::configure(&fresh.otlp);
+            }
             drop(guard);
             return Ok(fresh);
         }
@@ -1509,7 +1655,12 @@ impl GatewayStore {
 
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let _guard = self.lock();
-        write_store(&self.path, settings)
+        let res = write_store(&self.path, settings);
+        if res.is_ok() && self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
+        }
+        res
     }
 
     /// 带锁的读-改-写：同一进程里对同一个文件的 `update` 依次进行，后台任务（检查模型、
@@ -1548,6 +1699,10 @@ impl GatewayStore {
         if settings != before || report.changed {
             write_store(&self.path, &settings)?;
             forget_removed(&report);
+        }
+        if self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
         }
         Ok((settings, value))
     }
@@ -1940,6 +2095,18 @@ mod tests {
     }
 
     #[test]
+    fn codex_image_switch_preserves_target_and_does_not_disable_other_agents() {
+        let mut settings = GatewaySettings::default();
+        settings.image_models.insert("codex".into(), "a/model".into());
+        settings.codex_image_disabled = true;
+        let mut saved: GatewaySettings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(saved.image_model_for(&ToolId::Codex), "off");
+        assert_eq!(saved.image_model_for(&ToolId::Grok), "");
+        saved.codex_image_disabled = false;
+        assert_eq!(saved.image_model_for(&ToolId::Codex), "a/model");
+    }
+
+    #[test]
     fn array_shaped_top_level_image_models_does_not_break_parse() {
         // 历史上出现过顶层 imageModels 被写成数组（值是模型名列表）的坏文件：
         // 读侧期望 BTreeMap<String,String>，serde 报 "invalid type: sequence,
@@ -2193,7 +2360,13 @@ mod tests {
             "默认值不落键：{text}"
         );
         std::fs::write(&store.path, r#"{"subagentModelFollowRequest":true}"#).unwrap();
-        assert!(store.load().unwrap().subagent_model_follow_request);
+        assert!(!text.contains("subagentPreferParentProvider"));
+        let mut gateway = store.load().unwrap();
+        assert!(gateway.subagent_model_follow_request);
+        assert!(!gateway.subagent_prefer_parent_provider);
+        gateway.subagent_prefer_parent_provider = true;
+        store.save(&gateway).unwrap();
+        assert!(store.load().unwrap().subagent_prefer_parent_provider);
     }
 
     /// #3150：旧文件的组没有 imageInputModel，读成跟随默认；没设时不落键，设了能原样读回。

@@ -82,6 +82,7 @@ import {
   normalizeTokenCountInput,
   modelMetadataKey,
   modelFastSupportMode,
+  synchronizeModelMetadataImageSupport,
   modelMultiAgentMode,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataFastSupport,
@@ -644,6 +645,7 @@ export function RelayProfileDetail({
   const limitsError = hasGatewayExtras && (Number.isNaN(limitRpmValue) || Number.isNaN(limitConcurrencyValue))
     ? t("上限要填正整数，留空表示不限")
     : "";
+  const [pendingModelEdit, setPendingModelEdit] = useState(false);
   const [pendingUpstreamModels, setPendingUpstreamModels] = useState<string[] | null>(null);
   const effectiveModelWindowRows = useMemo(() => {
     if (!pendingUpstreamModels) return modelWindowRows;
@@ -655,7 +657,8 @@ export function RelayProfileDetail({
       .map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" as const }));
     return mergeModelWindowRows(kept, addedRows);
   }, [modelWindowRows, pendingUpstreamModels]);
-  const blockingIssue = validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
+  const blockingIssue = (pendingModelEdit && t("模型配置尚未保存，请先保存或取消该模型的修改。"))
+    || validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
   const currentDraft = useMemo(() => relayDraftWithModelRows(draft, effectiveModelWindowRows), [draft, effectiveModelWindowRows]);
   const draftWithModelRows = () => currentDraft;
   // 「有未保存修改」：整份草稿（名称、地址、Key、协议、请求头、文件、网关价格 / 限速 / 代理……）和打开时的基线比，
@@ -664,7 +667,7 @@ export function RelayProfileDetail({
   const currentDraftJson = useMemo(() => JSON.stringify(currentDraft), [currentDraft]);
   if (baselineDraftRef.current === null) baselineDraftRef.current = currentDraftJson;
   const profileDraftChanged = currentDraftJson !== baselineDraftRef.current || proxyChanged || promptPrefixChanged;
-  const hasUnsavedChanges = profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
+  const hasUnsavedChanges = pendingModelEdit || profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
   const hasUnsavedModelChanges = useMemo(() => JSON.stringify({
     modelList: currentDraft.modelList,
     modelWindows: currentDraft.modelWindows,
@@ -893,7 +896,13 @@ export function RelayProfileDetail({
                       data-active={active}
                       data-issue={tab.issue ? "true" : undefined}
                       key={tab.id}
-                      onClick={() => setActiveTab(tab.id)}
+                      onClick={() => {
+                        if (pendingModelEdit && !active) {
+                          void actions.showMessage(t("保存供应商"), t("模型配置尚未保存，请先保存或取消该模型的修改。"), "failed");
+                          return;
+                        }
+                        setActiveTab(tab.id);
+                      }}
                       role="tab"
                       type="button"
                     >
@@ -957,6 +966,7 @@ export function RelayProfileDetail({
                   actions={actions}
                   modelWindowRows={modelWindowRows}
                   setModelWindowRows={setModelWindowRows}
+                  onPendingModelEditChange={setPendingModelEdit}
                   onPendingUpstreamModelsChange={setPendingUpstreamModels}
                   gatewayProviderId={poolEntry?.id}
                   gatewayProviderBaseUrl={poolEntry?.baseUrl}
@@ -1152,6 +1162,7 @@ function RelayProfileEditor({
   actions,
   modelWindowRows,
   setModelWindowRows,
+  onPendingModelEditChange,
   onPendingUpstreamModelsChange,
   gatewayProviderId,
   gatewayProviderBaseUrl,
@@ -1176,6 +1187,7 @@ function RelayProfileEditor({
   actions: Actions;
   modelWindowRows: SortableModelWindowRow[];
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
+  onPendingModelEditChange?: (pending: boolean) => void;
   onPendingUpstreamModelsChange?: (models: string[] | null) => void;
   /** 这家供应商在共享池里的标识：模型「验证档位」用它读已保存的配置；未保存时为空。 */
   gatewayProviderId?: string;
@@ -1256,6 +1268,16 @@ function RelayProfileEditor({
   const activeImportSlug = activeImportDraft
     ? modelWindowRows[activeImportDraft.index]?.model.trim() ?? activeImportDraft.originalSlug
     : "";
+  const pendingModelEdit = Boolean(activeImportDraft && activeImportDraft.document !== activeImportDraft.originalDocument);
+  useEffect(() => {
+    onPendingModelEditChange?.(pendingModelEdit);
+    return () => onPendingModelEditChange?.(false);
+  }, [pendingModelEdit, onPendingModelEditChange]);
+  const blockPendingModelEdit = () => {
+    if (!pendingModelEdit) return false;
+    void actions.showMessage(t("保存供应商"), t("模型配置尚未保存，请先保存或取消该模型的修改。"), "failed");
+    return true;
+  };
   const metadataImportTarget = activeImportDraft;
   const metadataImportDocument = activeImportDraft?.document ?? "";
   const metadataImportPreview = activeImportDraft?.preview ?? null;
@@ -1315,13 +1337,15 @@ function RelayProfileEditor({
   // 当前内置匹配条目的「全字段」基线：用来判断面板里的内容是否只是内置的复刻。
   // 与预填走同一管道（同行名、同 slug 文本），并保留窗口/压缩字段——窗口/
   // 压缩偏离内置值同样是用户编辑，保存应落自定义；写 map 仍走白名单过滤。
-  const builtinMetadata = useMemo(() => {
-    if (!builtinMatch?.matched || !builtinMatch.entry) return null;
-    const rowName = activeImportSlug || builtinMatchSlug || builtinMatch.entry.slug;
-    const canonical = modelSlugFromRowName(rowName);
-    const parsed = parseModelMetadataDocument(builtinEntryToImportDocument(builtinMatch.entry, canonical), canonical);
-    return parsed.ok ? parsed.value.documentEntry : null;
+  const builtinDocument = useMemo(() => {
+    if (!builtinMatch?.matched || !builtinMatch.entry || activeImportSlug !== builtinMatchSlug) return undefined;
+    return builtinEntryToImportDocument(builtinMatch.entry, modelSlugFromRowName(activeImportSlug));
   }, [builtinMatch, activeImportSlug, builtinMatchSlug]);
+  const builtinMetadata = useMemo(() => {
+    if (!builtinDocument) return null;
+    const parsed = parseModelMetadataDocument(builtinDocument, modelSlugFromRowName(activeImportSlug));
+    return parsed.ok ? parsed.value.documentEntry : null;
+  }, [builtinDocument, activeImportSlug]);
   // VLM/Strip 对 Chat Completions 与 Responses 协议均可用(注入块类型已按协议适配)。
   const vlmUnsupportedProtocol = false;
   if (isAggregateRelayProfile(profile)) {
@@ -1428,7 +1452,7 @@ function RelayProfileEditor({
     const overIndex = modelWindowRows.findIndex((row) => row.sortId === over.id);
     if (activeIndex < 0 || overIndex < 0) return;
     const nextRows = reorderModelWindowRows(modelWindowRows, activeIndex, overIndex);
-    if (nextRows === modelWindowRows) return;
+    if (nextRows === modelWindowRows || blockPendingModelEdit()) return;
     // 导入面板的身份按行索引保存；排序时关闭它，避免面板跟着错误的行移动。
     if (activeImportDraft) closeModelMetadataImport();
     const nextOrigins = [...modelSlugOriginsRef.current];
@@ -1448,6 +1472,7 @@ function RelayProfileEditor({
     closeModelMetadataImport();
   };
   const beginModelMetadataImport = async (index: number, slug: string) => {
+    if (blockPendingModelEdit()) return;
     // 配置可能还挂在「改名尚未提交」的旧 key 下（resolvePendingModelSlugRenames
     // 的 previousSlug 同源），按行解析而不是按实时名硬查。
     const existingKey = resolveModelMetadataRowKey(importedModelMetadata, {
@@ -1574,7 +1599,6 @@ function RelayProfileEditor({
   };
   // 「重新匹配」：按当前模型名重查内置元数据并重填下方内容（含实时写回行窗口）。
   const rematchBuiltinImport = async (slug: string) => {
-    setImportPrefillSource("builtin");
     if (!slug.trim()) return;
     const querySeq = ++builtinQuerySeqRef.current;
     let match: BuiltinModelMetadataMatch | null = null;
@@ -1596,6 +1620,7 @@ function RelayProfileEditor({
     // 用户把名字改对后按钮状态不更新。
     setBuiltinMatchSlug(slug);
     if (!match?.matched || !match.entry) return;
+    setImportPrefillSource("builtin");
     // 重新匹配只替换当前 draft；窗口后缀是用户显式意图，不能被内置值覆盖。
     const document = builtinEntryToImportDocument(match.entry, modelSlugFromRowName(slug));
     const preview = parseModelMetadataDocument(document, modelSlugFromRowName(slug));
@@ -1622,6 +1647,7 @@ function RelayProfileEditor({
     setMetadataImportError("");
   };
   const removeModelWindowRow = (index: number) => {
+    if (metadataImportTarget?.index === index && blockPendingModelEdit()) return;
     const removedSlug = modelWindowRows[index]?.model.trim() || modelSlugOriginsRef.current[index] || "";
     // 「配置模型」不能被删掉：保存时后端会把 profile.model 合并回 model_list
     // （relay_config::merge_model_into_model_list），删了也会被加回来、看起来像"保存没生效"。
@@ -1689,7 +1715,10 @@ function RelayProfileEditor({
     const kept = modelWindowRows
       .map((row, index) => ({ row, index }))
       .filter(({ row }) => !row.model.trim() || keep.has(row.model.trim()));
-    if (kept.length !== modelWindowRows.length && metadataImportTarget) closeModelMetadataImport();
+    if (kept.length !== modelWindowRows.length && metadataImportTarget) {
+      if (blockPendingModelEdit()) return;
+      closeModelMetadataImport();
+    }
     const base = kept.map(({ row }) => row);
     modelSlugOriginsRef.current = kept.map(({ index }) => modelSlugOriginsRef.current[index] || "");
     const existing = new Set(base.map((row) => row.model.trim()));
@@ -2010,12 +2039,15 @@ function RelayProfileEditor({
                   className="pf-action"
                   disabled={!modelWindowRows.some((row) => row.model.trim())}
                   onClick={() => {
+                    if (blockPendingModelEdit()) return;
                     void appConfirm(t("清空后将移除所有已添加的模型及其窗口配置，保存后生效。确认清空吗？"), {
                       title: t("清空模型列表"),
                       confirmText: t("清空"),
                       danger: true,
                     }).then((ok) => {
-                      if (ok) setModelWindowRows([]);
+                      if (!ok) return;
+                      closeModelMetadataImport();
+                      setModelWindowRows([]);
                     });
                   }}
                   title={t("清空模型")}
@@ -2061,9 +2093,9 @@ function RelayProfileEditor({
                     />
                   </span>
                   <span className="relay-model-head-bulk">
-                    {t("图片处理")}
+                    {t("发图方式")}
                     <AppSelect
-                      ariaLabel={t("全部模型的图片处理方式")}
+                      ariaLabel={t("全部模型的发图方式")}
                       className="relay-model-bulk-select"
                       disabled={vlmUnsupportedProtocol}
                       menuWidth={160}
@@ -2077,7 +2109,7 @@ function RelayProfileEditor({
                       ]}
                       placeholder={t("全部设为…")}
                       size="sm"
-                      title={t("把所有模型设为同一种图片处理方式")}
+                      title={t("把所有模型设为同一种发图方式")}
                       value=""
                     />
                   </span>
@@ -2222,9 +2254,9 @@ function RelayProfileEditor({
                             />
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
-                            <span className="relay-model-cell-label">{t("图片处理方式")}</span>
+                            <span className="relay-model-cell-label">{t("发图方式")}</span>
                             <AppSelect
-                              ariaLabel={t("图片处理方式")}
+                              ariaLabel={t("发图方式")}
                               className="text-xs"
                               value={row.imageHandling}
                               disabled={vlmUnsupportedProtocol}
@@ -2282,6 +2314,24 @@ function RelayProfileEditor({
                         </div>
                         {importing ? (
                           <section className="relay-model-import-workbench">
+                            <p className="field-hint relay-model-save-note">{t("先保存此模型，再保存供应商；取消本次模型编辑不会更改已保存的配置。")}</p>
+                            <Field label={t("上游是否收图")}>
+                              <AppSelect
+                                ariaLabel={t("上游是否收图")}
+                                value={importPrefillSource === "builtin" || !Array.isArray(metadataImportPreview?.metadata.input_modalities)
+                                  ? "inherit" : metadataImportPreview.metadata.input_modalities.includes("image") ? "supported" : "unsupported"}
+                                options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("支持图像输入") }, { value: "unsupported", label: t("不支持图像输入") }]}
+                                onChange={(value) => {
+                                  const changed = synchronizeModelMetadataImageSupport(metadataImportDocument, slug, value as ModelFastSupportMode, builtinDocument);
+                                  if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                  setMetadataImportDocument(changed.document);
+                                  setMetadataImportPreview(changed.preview);
+                                  setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                  setMetadataImportError("");
+                                }}
+                              />
+                              <p className="field-hint">{t("只为能接收图片的上游开启。自动组要求所有成员支持图片，模型组也可单独指定图像输入模型。")}</p>
+                            </Field>
                             <Field label={t("Fast（priority）支持")}>
                               <AppSelect
                                 ariaLabel={t("Fast（priority）支持")}
@@ -2310,11 +2360,19 @@ function RelayProfileEditor({
                                 <AppSelect value={metadataImportPreview?.metadata.use_responses_lite === true ? "supported" : metadataImportPreview?.metadata.use_responses_lite === false ? "unsupported" : "inherit"}
                                   options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("明确支持 Lite") }, { value: "unsupported", label: t("标准 Responses") }]}
                                   onChange={(value) => {
-                                    const changed = synchronizeModelMetadataLiteSupport(metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported");
+                                    const changed = synchronizeModelMetadataLiteSupport(
+                                      metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported",
+                                      builtinDocument,
+                                    );
                                     if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
-                                    setMetadataImportDocument(changed.document); setMetadataImportPreview(changed.preview); setImportPrefillSource("existing"); setMetadataImportError("");
+                                    setMetadataImportDocument(changed.document);
+                                    setMetadataImportPreview(changed.preview);
+                                    setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                    setMetadataImportError("");
                                   }} />
-                                <p className="field-hint">{t("只为已核实支持 Lite 的上游选择支持。")}</p>
+                                <p className="field-hint">{profile.relayMode === "pureApi" && profile.protocol === "responses"
+                                  && metadataImportPreview?.metadata.use_responses_lite == null
+                                  ? t("纯 API 供应商的受管目录默认使用标准 Responses。") : t("只为已核实支持 Lite 的上游选择支持。")}</p>
                               </Field>
                               <Field label={t("Multi Agent 协议")}>
                                 <AppSelect value={modelMultiAgentMode(metadataImportPreview?.metadata)}
@@ -4103,7 +4161,7 @@ function relayCombinedCommonConfig(settings: BackendSettings): string {
 }
 
 /** 直连供应商的独立代理：沿用系统代理（存空）/ 单独代理（存地址）/ 不使用代理（存 `direct`，#3297）。 */
-function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
+export function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
   // 选了「单独代理」但还没填地址时值仍为空，单独记住这个选择，不然会跳回「沿用系统代理」。
   const [pickedCustom, setPickedCustom] = useState(false);
   const mode: GatewayProxyMode = isDirectProxy(proxy.value) ? "direct" : proxy.value.trim() || pickedCustom ? "custom" : "system";
@@ -4115,7 +4173,7 @@ function DirectProxyField({ proxy }: { proxy: { value: string; error: string | n
   };
   return (
     <div className="pf-field relay-field-proxy">
-      <span>{t("直连独立代理")}</span>
+      <span>{t("直连独立代理")} · {t("仅直连")}</span>
       <div aria-label={t("直连独立代理")} className="pf-seg" role="radiogroup">
         {([
           ["system", t("沿用系统代理")],

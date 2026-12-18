@@ -12,11 +12,11 @@ import { matchesManagementQuery, skillRepoKey } from "./management-model";
 import { AgentToggle, Menu, MenuItem, PageButton as Button, PageHeader } from "./ManagementPages";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxRow, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AgentGlyph } from "./hub-shared";
-import { MCP_AGENTS, type McpAgentId } from "./agent-mcp-model";
+import { MCP_AGENTS } from "./agent-mcp-model";
 import { filterVisibleMcpAgents } from "./sidebar-agents";
 import "./ManagementPages.css";
 import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillBundleExportGroups, skillBundleSelections, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName, type SkillGroup, type SkillGroupSortDirection } from "./skill-groups";
-import { mergeSkillAgentResult, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation } from "./skill-agent-batch";
+import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation } from "./skill-agent-batch";
 import { SkillSourceMatchDrawer, type SourceSelection } from "./SkillSourceMatchDrawer";
 import { SkillDuplicatesDrawer } from "./SkillDuplicatesDrawer";
 import { SkillBundleExportDrawer } from "./SkillBundleExportDrawer";
@@ -43,7 +43,7 @@ function SortableSkillGroup({ group, disabled, children }: { group: SkillGroup<S
     style={{ transform: CSS.Transform.toString(transform), transition }}>{children(handle)}</section>;
 }
 /** 分组标题上的批量开关：和行里的 Agent 胶囊同一列，一组全开是实心、部分开是半实心；点一下全开或全关。 */
-function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill, onChange }: { group: SkillGroup<Skill>; agent: McpAgentId; busy: boolean; operations: PendingSkillBatchOperation[]; count?: number; prepareSkill: (skill: Skill, agent: McpAgentId) => Skill; onChange: (enabled: boolean) => void }) {
+function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill, onChange }: { group: SkillGroup<Skill>; agent: string; busy: boolean; operations: PendingSkillBatchOperation[]; count?: number; prepareSkill: (skill: Skill, agent: string) => Skill; onChange: (enabled: boolean) => void }) {
   const pendingById = new Map<string, boolean>();
   for (const operation of operations) {
     if (operation.agent !== agent) continue;
@@ -66,7 +66,7 @@ function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill,
     && skillAgents(skill).includes(agent),
   ).length;
   const shownCount = count ?? checkedCount;
-  const name = agent === "codex" ? "Codex" : agent === "claude" ? "Claude Code" : "Grok";
+  const name = skillAgentLabel(agent);
   const label = tf("{0} · {1} · 全选", [group.label, name]);
   return <button type="button" className="cx-agent-toggle cx-skill-batch" aria-label={label}
     title={tf("{0}（已启用 {1} 个 Skill）", [label, shownCount])}
@@ -83,6 +83,7 @@ const SYNC_COPIES_HINT = "把各 Agent 中内容一致的 Skill 同步到 Codex+
 type SkillRowActions = {
   openDetails: (skill: Skill, locations?: boolean) => void;
   openRepo: (repoKey: string) => void;
+  copyImportLink: (repo: Repo, skillId: string) => Promise<void>;
   setVersionTask: (task: VersionTask) => void;
   assignGroup: (skill: Skill, group: string) => void;
   install: (skill: Skill) => void;
@@ -95,9 +96,10 @@ type SkillRowActions = {
  * 一个 Skill 一行（参照 MCP 页 / Cursor 的 Customize）：右侧是各 Agent 的开关胶囊；
  * 详情、分组、卸载收进行末的三点菜单。`conflict` / `guarded` / `codexToggleSafe` 由页面按全部数据算好传进来。
  */
-function SkillRowView({ skill: s, busy, update, conflict, guarded, codexToggleSafe, agentColumns, batchOperations, customGroupNames, assignment, agentSkillsDirs, actions }: {
+function SkillRowView({ skill: s, repo, busy, update, conflict, guarded, codexToggleSafe, agentColumns, batchOperations, customGroupNames, assignment, agentSkillsDirs, actions }: {
+  repo?: Repo;
   skill: Skill; busy: boolean; update?: ReturnType<SkillBatchRegistry["getUpdates"]>[number]; conflict: boolean; guarded: boolean; codexToggleSafe: boolean;
-  agentColumns: McpAgentId[]; batchOperations: PendingSkillBatchOperation[]; customGroupNames: string[]; assignment: string;
+  agentColumns: string[]; batchOperations: PendingSkillBatchOperation[]; customGroupNames: string[]; assignment: string;
   agentSkillsDirs?: Record<string, string>; actions: SkillRowActions;
 }) {
   const inPlaceUpdate = Boolean(s.originalDir && s.updateOwner !== "manager");
@@ -149,37 +151,12 @@ function SkillRowView({ skill: s, busy, update, conflict, guarded, codexToggleSa
             await actions.run("set_skill_enabled_for", { agent, id: s.id, enabled: backupModifiedCopy ? false : !skillAgents(s).includes(agent) });
           }} />;
       })}
-      {Object.keys(agentSkillsDirs ?? {})
-        .filter((agent) => !agentColumns.includes(agent as McpAgentId))
-        .map((agent) => {
-          const enabled = s.installed && skillAgents(s).includes(agent);
-          const label = agent === "dsh" ? "DeepSeek Harness"
-            : agent === "opencode" ? "OpenCode"
-              : agent === "cursor" ? "Cursor"
-                : agent === "windsurf" ? "Windsurf"
-                  : agent;
-          return (
-            <button
-              aria-pressed={enabled}
-              className={`cx-agent-pill ${enabled ? "on" : ""}`}
-              disabled={busy || !s.installed || s.bundled}
-              key={agent}
-              onClick={(event) => {
-                event.stopPropagation();
-                void actions.run("set_skill_enabled_for", { agent, id: s.id, enabled: !enabled });
-              }}
-              title={agentSkillsDirs?.[agent]}
-              type="button"
-            >
-              {label}
-            </button>
-          );
-        })}
     </div>
     <Menu>
       <MenuItem onClick={() => actions.openDetails(s)}>{t("查看详情")}</MenuItem>
       <MenuItem disabled={!s.installed || s.bundled} onClick={() => actions.openDetails(s, true)}>{t("安装位置与来源")}</MenuItem>
       <MenuItem onClick={() => actions.openRepo(s.repoKey)}>{t("管理仓库")}</MenuItem>
+      {repo && !s.bundled && !conflict && <MenuItem onClick={() => void actions.copyImportLink(repo, s.id)}>{t("复制一键导入链接")}</MenuItem>}
       {needsSync && <MenuItem title={syncCopiesHint} disabled={busy} onClick={() => void actions.syncCopies(s)}>{t("同步工作副本")}</MenuItem>}
       {s.installed && !s.bundled && (guarded || s.managedSourceStatus === "different") && <MenuItem onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("解决冲突")}</MenuItem>}
       {!s.bundled && (!s.conflict || s.instanceKey) && customGroupNames.length ? <>
@@ -374,10 +351,10 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   const [bundleExportOpen, setBundleExportOpen] = useState(false);
   const [updateTarget, setUpdateTarget] = useState<{ id: string; repoKey: string; localPath?: string } | null>(null);
   const [repoSelection, setRepoSelection] = useState<string | null>(null);
-  // 每个 Agent 一列。数组是每个 SkillRow 的属性，用 useMemo 保持引用稳定，避免行的 memo 失效。
-  const agentColumns = useMemo<McpAgentId[]>(
-    () => filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents, showGrok),
-    [hiddenAgents, showGrok],
+  // 每个 Agent 一列（含后端探测到的扩展 Agent，如 DeepSeek Harness / OpenCode）。数组是每个 SkillRow 的属性，用 useMemo 保持引用稳定，避免行的 memo 失效。
+  const agentColumns = useMemo<string[]>(
+    () => resolveSkillAgentColumns(filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents, showGrok), data?.agentSkillsDirs, MCP_AGENTS),
+    [hiddenAgents, showGrok, data?.agentSkillsDirs],
   );
   // 显式折叠/展开记录：分组数 <= 3 时默认展开，更多分组默认折叠。
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
@@ -473,7 +450,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
     for (const skill of skills) if (!queueUpdate("update_skill", { repoKey: skill.repoKey, id: skill.id })) skipped++;
     if (skipped) void notify("Skills", tf("跳过 {0} 个已在操作中的 Skill", [skipped]), "ok");
   };
-  const runBatch = async (group: SkillGroup<Skill>, agent: McpAgentId, enabled: boolean) => {
+  const runBatch = async (group: SkillGroup<Skill>, agent: string, enabled: boolean) => {
     const groupItems = allGroups.find((item) => item.key === group.key)?.items || group.items;
     if (skillBatchHasPending(skillBatchRegistry.getSnapshot(), groupItems, agent)) return;
     const targets = skillBatchTargets(group.items.map((skill) => batchSkill(skill, agent)), agent, enabled);
@@ -736,7 +713,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
       && item.locations?.some((location) => location.rootKind === "codex" || location.rootKind === "shared")).length === 1);
   const canToggleCodex = (skill: Skill) => canToggleSharedCodex(skill)
     || (skill.displayInstances || [skill]).some((instance) => instance.safeToggleAgents?.includes("codex"));
-  const batchSkill = (skill: Skill, agent: McpAgentId): Skill => {
+  const batchSkill = (skill: Skill, agent: string): Skill => {
     if (skill.managedSourceStatus === "needs-sync" && !skillAgents(skill).includes(agent)) return {...skill, conflict: t("请先同步工作副本")};
     if (!guardedIds.has(skill.id)) return skill;
     return { ...skill, conflict: agent === "codex" && canToggleCodex(skill) ? null : skill.conflict || t("请按安装位置管理") };
@@ -745,6 +722,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
     setAssignmentsByIdentity((old) => migrateSkillInstanceAssignments(old, customGroupAssignments, knownSkills, customGroupNames));
   }, [knownSkills, customGroupAssignments, customGroupNames]);
   const knownRepositories = useMemo(() => data?.repos || [], [data]);
+  const reposByKey = useMemo(() => new Map(knownRepositories.map(repo => [skillRepoKey(repo), repo])), [knownRepositories]);
   const builtinGroupLabel = t("内置");
   const userGroupLabel = t("用户");
   const localGroupLabel = t("本地导入");
@@ -825,6 +803,18 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   rowActionImpl.current = {
     openDetails,
     openRepo,
+    copyImportLink: async ({ owner, name, branch, subdir }, skillId) => {
+      try {
+        const result = await invoke<{ url?: string }>("resource_import_request", {
+          action: "buildSkillLink", payload: { owner, name, branch, subdir, skillId },
+        });
+        if (!result.url) throw new Error(t("无法生成 Skill 导入链接"));
+        await navigator.clipboard.writeText(result.url);
+        await notify(t("一键导入链接"), t("已复制。"), "ok");
+      } catch (error) {
+        await notify("Skills", String(error), "failed");
+      }
+    },
     setVersionTask,
     assignGroup: assignSkillGroup,
     install: (skill) => { queueUpdate("install_skill", { repoKey: skill.repoKey, id: skill.id }); },
@@ -845,6 +835,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   const rowActions = useMemo<SkillRowActions>(() => ({
     openDetails: (...args) => rowActionImpl.current!.openDetails(...args),
     openRepo: (...args) => rowActionImpl.current!.openRepo(...args),
+    copyImportLink: (...args) => rowActionImpl.current!.copyImportLink(...args),
     setVersionTask: (...args) => rowActionImpl.current!.setVersionTask(...args),
     assignGroup: (...args) => rowActionImpl.current!.assignGroup(...args),
     install: (...args) => rowActionImpl.current!.install(...args),
@@ -960,7 +951,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
           </header>
           {/* 空分组只留标题（数量 0），不再画一张空卡片。 */}
           {!collapsed && group.items.length ? <CxCard>
-            {shownItems.map((s) => <SkillRow key={skillIdentityKey(s)} skill={s} busy={busy} actions={rowActions} agentColumns={agentColumns}
+            {shownItems.map((s) => <SkillRow key={skillIdentityKey(s)} skill={s} repo={reposByKey.get(s.repoKey)} busy={busy} actions={rowActions} agentColumns={agentColumns}
               update={s.bundled ? undefined : updates.find((item) => item.id === s.id)}
               conflict={Boolean(s.conflict) || conflictIds.has(s.id)} guarded={Boolean(s.conflict) || conflictIds.has(s.id) || guardedIds.has(s.id)}
               codexToggleSafe={canToggleCodex(s)} batchOperations={batchOperations} customGroupNames={customGroupNames}

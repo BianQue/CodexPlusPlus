@@ -12,6 +12,8 @@
 //!
 //! 只跑某个文件的用例：`cargo test -p codex-plus-core --test all relay_config::`
 
+#![deny(duplicate_macro_attributes)]
+
 mod common;
 
 mod ads;
@@ -34,6 +36,7 @@ mod catalog_required_fields;
 mod cdp_bridge;
 mod claude_page_api_contract;
 mod claude_page_extensions;
+mod cloud_sync;
 mod codex_app_state;
 mod codex_sqlite;
 mod composer_readiness;
@@ -73,6 +76,7 @@ mod gateway_agents;
 mod gateway_apply;
 mod gateway_auto_compact;
 mod gateway_breaker;
+mod gateway_capture;
 mod gateway_claude_direct;
 mod gateway_codex_identity;
 mod gateway_codex_link;
@@ -81,6 +85,7 @@ mod gateway_compaction_model;
 mod gateway_credentials;
 mod gateway_custom_headers;
 mod gateway_diagnostics;
+mod gateway_dynamic_route;
 mod gateway_forced_relay;
 mod gateway_key_limits;
 mod gateway_jsonc;
@@ -89,11 +94,13 @@ mod gateway_meta_sync;
 mod gateway_official_window;
 mod gateway_model_sync;
 mod gateway_newapi_access;
+mod gateway_otlp;
 mod gateway_own_models;
 mod gateway_provider_keys;
 mod gateway_provider_probe;
 mod gateway_rate_limit;
 mod gateway_restore;
+mod gateway_tool_compress;
 mod helper_body_limit_settings;
 mod upstream_header_timeout_settings;
 mod history_turn_recovery;
@@ -144,6 +151,7 @@ mod extension_semver;
 mod extension_tool_pipeline;
 mod extension_hooks;
 mod plugin_navigation;
+mod prompt_presets;
 mod protocol_proxy;
 mod protocol_safety;
 mod provider_page;
@@ -156,6 +164,7 @@ mod relay_config_safety;
 mod relay_rotation;
 mod relay_switch;
 mod remote_control;
+mod resource_import_link;
 mod responses_catalog_identity;
 mod responses_exec_compatibility;
 mod retired_layout;

@@ -783,6 +783,40 @@ fn build_catalog_json_falls_back_to_bundled_without_runtime_cache() {
 }
 
 #[test]
+fn native_fast_static_catalog_matches_picker_without_leaking_to_other_models() {
+    let _lock = runtime_cache_env_lock();
+    let home = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(home.path());
+    let entries = collect_catalog_entries(
+        "gpt-5.5[1M]\ngpt-5.4\ngpt-5.5-preview\nother/gpt-5.5\ncustom",
+        &HashMap::new(), &HashMap::new(), "",
+    );
+    let catalog: serde_json::Value =
+        serde_json::from_str(&build_model_catalog_json(&entries, None)).unwrap();
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 5);
+    for entry in models {
+        let slug = entry["slug"].as_str().unwrap();
+        let supports = matches!(slug, "gpt-5.5" | "gpt-5.4");
+        assert_eq!(entry["service_tiers"][0]["id"] == "priority", supports, "{slug}");
+        if supports {
+            assert!(entry["service_tiers"][0]["description"].is_string());
+            assert_eq!(entry["additional_speed_tiers"], serde_json::json!(["fast"]));
+            let ui = model_ui_metadata(slug).unwrap();
+            assert_eq!(ui["serviceTiers"], entry["service_tiers"]);
+            for deny in [serde_json::json!({"service_tiers": []}),
+                         serde_json::json!({"additional_speed_tiers": []}),
+                         serde_json::json!({"codex_plus_fast_support":"unsupported"})] {
+                let ui = model_ui_metadata_with_override(slug, Some(&deny)).unwrap();
+                assert_eq!(ui["prioritySupportOverride"], false);
+                assert_eq!(ui["serviceTiers"], serde_json::json!([]));
+                assert_eq!(ui["additionalSpeedTiers"], serde_json::json!([]));
+            }
+        }
+    }
+}
+
+#[test]
 fn catalog_metadata_matches_slug_case_insensitively() {
     use codex_plus_core::model_suffix::requires_bundled_metadata_catalog;
 
@@ -1667,6 +1701,10 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
         .unwrap();
     assert_eq!(persistent["description"], "Keep working on long-running tasks");
     assert_eq!(model["display_name"], "GPT-6.3-Astra");
+    let inputs = serde_json::json!(["text", "image", "audio"]);
+    assert_eq!(model["input_modalities"], inputs);
+    assert_eq!(ui["inputModalities"], inputs);
+    assert_eq!(ui["input_modalities"], inputs);
     assert_eq!(model["service_tiers"], serde_json::json!([]));
     assert_eq!(model["additional_speed_tiers"], serde_json::json!([]));
     assert_no_official_only_fields(model, "gpt-6.3-astra");

@@ -4,6 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Eye, EyeOff, Globe, ImageIcon, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
@@ -15,6 +16,7 @@ import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type A
 import { filterVisibleMcpAgents } from "./sidebar-agents";
 import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
 import { IMAGE_RATIO_PRESETS, IMAGE_SERVER_ID, IMAGE_SIZE_PRESETS, imageBodies, imageMcpAgents, isImageRow, type ImageExtraParam, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
+import { skillAgentLabel } from "./skill-agent-batch";
 import { Switch } from "./gateway-ui";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
@@ -50,7 +52,7 @@ function IconAction({ children, onClick, label, disabled }: { children: ReactNod
 export function PageHeader({ actions }: { icon?: ReactNode; title?: string; actions?: ReactNode }) {
   return <TopbarActions>{actions}</TopbarActions>;
 }
-export function Menu({ label = t("更多操作"), children }: { label?: string; children: ReactNode }) {
+export function Menu({ label = t("更多操作"), showLabel = false, children }: { label?: string; showLabel?: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -134,13 +136,13 @@ export function Menu({ label = t("更多操作"), children }: { label?: string; 
   ) : null;
   // 单独渲染组件（测试）时没有 document：退回原地渲染。
   const portal = typeof document !== "undefined" && document.body && typeof createPortal === "function";
-  return <div className="mg-menu-wrap" ref={ref}><button ref={triggerRef} type="button" className="mg-icon-button" aria-label={label} aria-expanded={open} aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); pendingFocusRef.current = "first"; setOpen(!open); }} onKeyDown={(event) => {
+  return <div className="mg-menu-wrap" ref={ref}><button ref={triggerRef} type="button" className={showLabel ? "cx-secondary" : "mg-icon-button"} aria-label={label} title={label} aria-expanded={open} aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); pendingFocusRef.current = "first"; setOpen(!open); }} onKeyDown={(event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       pendingFocusRef.current = event.key === "ArrowUp" ? "last" : "first";
       setOpen(true);
     }
-  }}><MoreHorizontal size={17} /></button>{menu && portal ? createPortal(<div className="shell-portal">{menu}</div>, document.body) : menu}</div>;
+  }}>{showLabel ? label : null}<MoreHorizontal size={showLabel ? 14 : 17} /></button>{menu && portal ? createPortal(<div className="shell-portal">{menu}</div>, document.body) : menu}</div>;
 }
 /** 菜单项；传了 `checked` 就是单选项（例如 Skill 的分组），选中的项右侧打勾。 */
 export function MenuItem({ children, onClick, disabled, danger, checked, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; danger?: boolean; checked?: boolean; title?: string }) {
@@ -178,20 +180,37 @@ export function ManagementDrawer({ title, onClose, children, footer, modal, dism
   }, []);
   return <div className={"mg-drawer-backdrop" + (modal ? " mg-modal-backdrop" : "")} onMouseDown={(e) => { if (dismissOnBackdrop && !closeDisabled && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (modal ? ` mg-modal mg-modal-${modal}` : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction disabled={closeDisabled} label={t("关闭窗口")} onClick={onClose}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
 }
-const agentLabel = (agent: McpAgentId) => (agent === "codex" ? "Codex" : agent === "claude" ? "Claude Code" : "Grok");
+const agentLabel = (agent: string) => skillAgentLabel(agent);
 /** 行内的一个 Agent 开关胶囊：图标 + 名字，开了是实心。悬停显示它的配置文件位置。 */
-export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, hint, statusUnknown }: { name: string; enabled: boolean; disabled?: boolean; onToggle: () => void; agent: McpAgentId; title?: string; hint?: string; statusUnknown?: boolean }) {
+export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, hint, statusUnknown }: { name: string; enabled: boolean; disabled?: boolean; onToggle: () => void; agent: string; title?: string; hint?: string; statusUnknown?: boolean }) {
   return <button className="cx-agent-toggle" type="button" aria-pressed={statusUnknown ? undefined : enabled} aria-label={tf("{0} · {1}：{2}", [name, agentLabel(agent), statusUnknown ? t("状态未知") : enabled ? t("已启用") : t("已停用")])} title={hint ? tf("{0}：{1}", [agentLabel(agent), hint]) : title ? `${agentLabel(agent)} · ${title}` : agentLabel(agent)} disabled={disabled} onClick={(event) => { event.stopPropagation(); onToggle(); }}><AgentGlyph agent={agent} /><span>{agentLabel(agent)}</span></button>;
 }
 async function copyValue(text: string, notify: Notify) {
   try { await navigator.clipboard.writeText(text); await notify(t("复制"), t("已复制。"), "ok"); }
   catch (e) { await notify(t("复制失败"), String(e), "failed"); }
 }
+async function copyMcpDeepLink(row: { id: string; body: string; agents?: Record<string, unknown> }, notify: Notify) {
+  try {
+    const enabledAgents = row.agents
+      ? Object.entries(row.agents).filter(([, state]) => Boolean(state && typeof state === "object" && "enabled" in state && (state as { enabled?: boolean }).enabled)).map(([agent]) => agent)
+      : ["codex"];
+    const res = await invoke<{ status: string; url?: string; message?: string }>("resource_import_request", {
+      action: "buildMcpLink",
+      payload: { id: row.id, tomlBody: row.body, agents: enabledAgents.length ? enabledAgents : ["codex"] },
+    });
+    if (res.status !== "ok" || !res.url) throw new Error(res.message || t("生成导入链接失败"));
+    await navigator.clipboard.writeText(res.url);
+    await notify(t("一键导入链接"), t("MCP 一键导入链接已复制。"), "ok");
+  } catch (e) {
+    await notify(t("复制失败"), String(e), "failed");
+  }
+}
 
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, showGrok = false }: {
+export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, showGrok = false }: {
+  imageSettingsRequested?: boolean; onImageRequestHandled?: () => void;
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
   onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[]; showGrok?: boolean;
@@ -272,14 +291,26 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const imageRow: McpRow = allRows.find(isImageRow) ?? { id: IMAGE_SERVER_ID, body: "", byAgent: {} };
   const [image, setImage] = useState<ImageMcpStatus | null>(null);
   const [imageOpen, setImageOpen] = useState(false);
+  const [imageError, setImageError] = useState("");
+  useEffect(() => {
+    if (!imageSettingsRequested) return;
+    setImageOpen(true);
+    onImageRequestHandled?.();
+  }, [imageSettingsRequested, onImageRequestHandled]);
   const imageBodiesKey = JSON.stringify(imageBodies(imageRow));
   useEffect(() => {
     let active = true;
+    setImageError("");
     invoke<ImageMcpStatus>("image_mcp_request", { bodies: JSON.parse(imageBodiesKey) })
       .then((status) => { if (active) setImage(status); })
-      .catch(() => { if (active) setImage(null); });
+      .catch((error) => { if (active) { setImage(null); setImageError(String(error)); } });
     return () => { active = false; };
   }, [imageBodiesKey]);
+  useEffect(() => {
+    if (!imageOpen || !imageError) return;
+    setImageOpen(false);
+    void notify(t("生图设置"), imageError, "failed");
+  }, [imageOpen, imageError, notify]);
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
@@ -324,13 +355,26 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     }
     return true;
   });
+  // 原生生图只改网关开关，绝不向 Codex 写 generate_image MCP。
+  const toggleCodexImage = () => void write(async () => {
+    if (!image) return false;
+    setImage(await invoke<ImageMcpStatus>("image_mcp_request", {
+      action: "save", bodies: JSON.parse(imageBodiesKey), codexEnabled: image.codexEnabled === false,
+    }));
+    return true;
+  });
   const toggleImage = (agent: ImageMcpAgent) => {
     const body = image?.tomlBodies[agent];
     if (!body) return;
-    const on = mcpOn(imageRow, agent);
+    const on = mcpOn(imageRow, agent) && image?.agentModels?.[agent] !== "off";
     // 打开时总用最新的表体，顺带修好挪过位置的启动路径；关掉就是从这个 Agent 的配置里移除。
     void write(async () => {
       const saved = await writeAgent(agent, IMAGE_SERVER_ID, on ? null : enabledBody(body, true));
+      if (saved && !on && image?.agentModels?.[agent] === "off") {
+        setImage(await invoke<ImageMcpStatus>("image_mcp_request", {
+          action: "save", bodies: { ...JSON.parse(imageBodiesKey), [agent]: body }, agentModels: { [agent]: "" },
+        }));
+      }
       if (saved && !on) await notify(t("生图工具"), image?.gatewayReady ? tf("已接入 {0}，新开会话后可用。", [agentLabel(agent)]) : t("已接入。生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式。"), "ok");
       return saved;
     });
@@ -346,22 +390,24 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     return true;
   });
   const imageAgents = imageMcpAgents(agents);
-  const imageVisible = kind === "mcp" && Boolean(image) && imageAgents.length > 0 && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
+  const imageVisible = kind === "mcp" && Boolean(image) && (agents.includes("codex") || imageAgents.length > 0) && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
   const renderImageRow = (status: ImageMcpStatus) => {
-    const on = imageAgents.filter((agent) => mcpOn(imageRow, agent));
+    const on = imageAgents.filter((agent) => mcpOn(imageRow, agent) && status.agentModels?.[agent] !== "off");
+    const nativeOn = agents.includes("codex") && status.codexEnabled !== false;
     const stale = status.staleAgents.filter((agent) => imageAgents.includes(agent));
     const models = status.imageModels.length
       ? tf("可用模型：{0}", [status.imageModels.join(" · ")])
       : t("本地服务里还没有生图模型：给供应商加上生图模型，或登录 ChatGPT 账号");
     return <CxRow
-      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><ImageIcon size={16} /></CxStatusIcon>}
+      icon={<CxStatusIcon tone={nativeOn || on.length ? "ok" : "off"}><ImageIcon size={16} /></CxStatusIcon>}
       title={t("生图工具")}
       badges={<>{!status.gatewayReady ? <CxBadge tone="warn" title={t("生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式")}>{t("本地服务未开启")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
-      detail={[t("把本地服务里的生图模型作为 generate_image 工具交给 Agent"), models, ...(status.config?.defaultSize ? [tf("默认尺寸 {0}", [status.config.defaultSize])] : []), ...(status.config?.defaultAspectRatio ? [tf("比例 {0}", [status.config.defaultAspectRatio])] : []), tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
+      detail={[t("Codex 使用原生生图，其他 Agent 通过 MCP 调用"), models, ...(status.config?.defaultSize ? [tf("默认尺寸 {0}", [status.config.defaultSize])] : []), ...(status.config?.defaultAspectRatio ? [tf("比例 {0}", [status.config.defaultAspectRatio])] : []), tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
       onClick={busy ? undefined : () => setImageOpen(true)}
     >
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
-        {imageAgents.map((agent) => <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={mcpOn(imageRow, agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />)}
+        {agents.includes("codex") && <AgentToggle agent="codex" name={t("生图工具")} enabled={nativeOn} disabled={busy} onToggle={toggleCodexImage} hint={t("仅控制经本地服务转发的 Codex 原生生图")} />}
+        {imageAgents.map((agent) => <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={on.includes(agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />)}
       </div>
       <Menu><MenuItem onClick={() => setImageOpen(true)}>{t("生图设置（模型、尺寸与目录）")}</MenuItem><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
     </CxRow>;
@@ -414,7 +460,12 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
         {agents.map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggle(row, agent)} />)}
       </div>
-      <Menu><MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem><MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem><MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem></Menu>
+      <Menu>
+        <MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem>
+        <MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem>
+        <MenuItem onClick={() => void copyMcpDeepLink(row, notify)}>{t("复制一键导入链接")}</MenuItem>
+        <MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem>
+      </Menu>
     </CxRow>;
   };
   return <div className="mg-page cx-page"><PageHeader icon={<Server size={20} strokeWidth={1.5} />} title={kind === "mcp" ? "MCP" : t("插件配置")} actions={<>
@@ -531,6 +582,7 @@ function DeepseekToolsDrawer({ status, bodies, onClose, onSaved, notify }: { sta
 function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status: ImageMcpStatus; bodies: Record<string, string>; onClose: () => void; onSaved: (status: ImageMcpStatus) => void; notify: Notify }) {
   const [defaultSize, setDefaultSize] = useState(status.config?.defaultSize ?? "");
   const [defaultAspectRatio, setDefaultAspectRatio] = useState(status.config?.defaultAspectRatio ?? "");
+  const [inlineUrls, setInlineUrls] = useState(status.inlineUrls !== false);
   const [outputDir, setOutputDir] = useState(status.config?.outputDir ?? "");
   const [extraParams, setExtraParams] = useState<ImageExtraParam[]>(() => (status.config?.extraParams ?? []).map((item) => ({ ...item })));
   const [agentModels, setAgentModels] = useState<Record<"codex" | "claude" | "grok", string>>({
@@ -540,13 +592,27 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const pickOutputDir = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: outputDir.trim() || status.defaultOutputDir || status.outputDir || undefined,
+        title: t("选择默认图片保存目录"),
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        setOutputDir(selected.trim());
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   const modelOptions = [
     { value: "", label: status.autoChoice ? tf("自动（{0}）", [status.autoChoice]) : t("自动") },
     ...(status.imageOptions ?? []).map((opt) => ({
       value: opt.id,
       label: opt.vendorPicks ? tf("{0}（订阅默认）", [opt.providerName]) : `${opt.providerName} / ${opt.model}`,
     })),
-    { value: "off", label: t("关闭生图") },
   ];
   const sizeOptions = IMAGE_SIZE_PRESETS.map((val) => ({ value: val, label: val || t("自动（第三方默认 1024x1024）") }));
   const ratioOptions = IMAGE_RATIO_PRESETS.map((val) => ({ value: val, label: val || t("不指定（由模型决定）") }));
@@ -568,7 +634,9 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
             .filter((item) => item.key.trim())
             .map((item) => ({ key: item.key.trim(), value: item.value.trim(), enabled: item.enabled })),
         },
-        agentModels,
+        // 旧版关闭状态只能通过行开关恢复，保存目录等操作不能顺带开启。
+        agentModels: Object.fromEntries(Object.entries(agentModels).filter(([, model]) => model !== "off")),
+        inlineUrls,
       });
       onSaved(next);
       await notify(t("生图工具"), t("已保存生图设置，下一次生图立即生效。"), "ok");
@@ -583,25 +651,27 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
     <Action onClick={onClose} disabled={saving}>{t("取消")}</Action>
     <Action primary onClick={() => void save()} disabled={saving}>{saving ? t("保存中…") : t("保存")}</Action>
   </>}>
-    <p className="mg-muted">{t("统一管理 Codex 原生生图与 Claude Code / Grok 生图工具的模型、默认尺寸比例、自定义参数和保存目录。")}</p>
-    <section className="mg-field">
-      <span>{t("各 Agent 生图模型")}</span>
-      {(["codex", "claude", "grok"] as const).map((agent) => (
-        <div className="mg-deepseek-capability" key={agent}>
-          <div>
-            <strong>{agentLabel(agent)}</strong>
-            <small>{agent === "codex" ? t("用于 Codex 原生生图请求") : t("用于 MCP generate_image 工具")}</small>
+    {([["codex"], ["claude", "grok"]] as const).map(group => (
+      <section className="mg-field" key={group[0]}>
+        <span>{group[0] === "codex" ? t("Codex 原生生图") : t("MCP 生图工具")}</span>
+        {group.map((agent) => (
+          <div className="mg-deepseek-capability" key={agent}>
+            <div>
+              <strong>{agentLabel(agent)}</strong>
+              <small>{agentModels[agent] === "off" ? t("已停用，请在生图工具行启用") : agent === "codex" ? t("用于 Codex 原生生图请求") : t("用于 MCP generate_image 工具")}</small>
+            </div>
+            <AppSelect
+              disabled={agentModels[agent] === "off"}
+              ariaLabel={tf("{0} 生图模型", [agentLabel(agent)])}
+              onChange={(value) => setAgentModels((old) => ({ ...old, [agent]: value }))}
+              options={modelOptions}
+              size="sm"
+              value={modelOptions.some((opt) => opt.value === agentModels[agent]) ? agentModels[agent] : ""}
+            />
           </div>
-          <AppSelect
-            ariaLabel={tf("{0} 生图模型", [agentLabel(agent)])}
-            onChange={(value) => setAgentModels((old) => ({ ...old, [agent]: value }))}
-            options={modelOptions}
-            size="sm"
-            value={modelOptions.some((opt) => opt.value === agentModels[agent]) ? agentModels[agent] : ""}
-          />
-        </div>
-      ))}
-    </section>
+        ))}
+      </section>
+    ))}
     <div className="mg-mcp-row">
       <section className="mg-field">
         <span>{t("默认尺寸 / 分辨率")}</span>
@@ -653,9 +723,14 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
         </div>
       ))}
     </section>
+    <div className="mg-deepseek-capability">
+      <div><strong>{t("图片链接转成图片数据")}</strong><small>{t("上游只返回图片链接时，本地服务把图下载下来转成图片数据再交给 Agent（Codex 只认图片数据）。关掉后原样转发链接。")}</small></div>
+      <Switch label={t("图片链接转成图片数据")} on={inlineUrls} onToggle={() => setInlineUrls(!inlineUrls)} />
+    </div>
     <Field label={t("默认图片保存目录")} hint={tf("MCP 生图未指定 output_dir 时写入此处；留空使用系统默认：{0}", [status.defaultOutputDir ?? status.outputDir])}>
       <div className="mg-input-action">
         <input spellCheck={false} value={outputDir} onChange={(e) => setOutputDir(e.target.value)} placeholder={status.defaultOutputDir ?? status.outputDir} />
+        <Action disabled={saving} onClick={() => void pickOutputDir()}>{t("选择目录")}</Action>
         {outputDir.trim() ? <Action disabled={saving} onClick={() => setOutputDir("")}>{t("恢复默认")}</Action> : null}
       </div>
     </Field>
